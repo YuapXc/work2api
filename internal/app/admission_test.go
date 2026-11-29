@@ -2174,6 +2174,7 @@ type routeProtocolProbe struct {
 	status  int
 	partial bool
 	calls   int
+	failure map[string]any
 }
 
 func (*routeProtocolProbe) Ready() bool { return true }
@@ -2187,7 +2188,11 @@ func (p *routeProtocolProbe) Serve(ctx context.Context, req provider.ServeReques
 		return provider.UsageReport{}, err
 	}
 	if p.status >= 400 {
-		writeJSON(req.Writer, p.status, map[string]any{"error": map[string]any{"message": "fixture failure"}})
+		detail := p.failure
+		if detail == nil {
+			detail = map[string]any{"message": "fixture failure"}
+		}
+		writeJSON(req.Writer, p.status, map[string]any{"error": detail})
 		return provider.UsageReport{Status: "error"}, nil
 	}
 	if p.empty {
@@ -2212,6 +2217,30 @@ func (p *routeProtocolProbe) Serve(ctx context.Context, req provider.ServeReques
 	}
 	return provider.UsageReport{Status: "ok"}, nil
 }
+func TestUnifiedRouteUsesExplicitProviderRejections(t *testing.T) {
+	for _, tc := range []struct {
+		model  string
+		status int
+		detail string
+		want   bool
+	}{
+		{"test-workbuddy", 400, `{"error":{"code":11133}}`, true},
+		{"workbuddy/test", 400, `{"error":{"code":"11133"}}`, true},
+		{"workbuddy/test", 400, `{"error":{"message":"11133"}}`, false},
+		{"workbuddy/test", 403, `{"error":{"code":11133}}`, false},
+		{"trae/test", 403, `{"error":{"code":1005,"type":"model_unavailable"}}`, true},
+		{"trae/test", 403, `{"error":{"code":1005,"type":"permission_error"}}`, false},
+		{"other/test", 403, `{"error":{"code":1005,"type":"model_unavailable"}}`, false},
+		{"other/test", 400, `{"error":{"code":11133}}`, false},
+	} {
+		w := &routeWriter{status: tc.status}
+		w.errorBody.WriteString(tc.detail)
+		if w.canTryNext(tc.model) != tc.want {
+			t.Fatal(tc)
+		}
+	}
+}
+
 func TestUnifiedRouteFallbackAndNoReplayAfterOutput(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -2220,11 +2249,15 @@ func TestUnifiedRouteFallbackAndNoReplayAfterOutput(t *testing.T) {
 		second  int
 		code    int
 	}{
-		{"retry-before-response", 503, false, 1, 200}, {"request-rejection", 400, false, 0, 400}, {"partial-output", 0, true, 0, 200}, {"empty-success", 0, false, 1, 200},
+		{"retry-before-response", 503, false, 1, 200}, {"request-rejection", 400, false, 0, 400}, {"partial-output", 0, true, 0, 200}, {"empty-success", 0, false, 1, 200}, {"trae-plan-rejection", 403, false, 1, 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, _ := newDNSFailoverOrch(t, &failingUpstream{})
 			first := &routeProtocolProbe{registryProbe: registryProbe{name: "first", prefix: "first/"}, status: tc.status, partial: tc.partial, empty: tc.name == "empty-success"}
+			if tc.name == "trae-plan-rejection" {
+				first.registryProbe = registryProbe{name: "trae", prefix: "trae/"}
+				first.failure = map[string]any{"type": "model_unavailable", "code": 1005}
+			}
 			second := &routeProtocolProbe{registryProbe: registryProbe{name: "second", prefix: "second/"}}
 			if err := o.runtimes.Register(first); err != nil {
 				t.Fatal(err)
@@ -2232,7 +2265,7 @@ func TestUnifiedRouteFallbackAndNoReplayAfterOutput(t *testing.T) {
 			if err := o.runtimes.Register(second); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := o.db.SaveModelRoute(store.ModelRoute{Model: "my-route", Name: "Mine", Enabled: true, Members: []string{"first/model", "second/model"}}); err != nil {
+			if _, err := o.db.SaveModelRoute(store.ModelRoute{Model: "my-route", Name: "Mine", Enabled: true, Members: []string{first.prefix + "model", "second/model"}}); err != nil {
 				t.Fatal(err)
 			}
 			appID, err := o.db.CreateApp("route-caller", o.hashKey("route-fixture-key"), "", "", "", "", 0)

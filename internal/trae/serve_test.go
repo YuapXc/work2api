@@ -1953,6 +1953,8 @@ func TestTraeModelPlanRejectionLeavesOtherModelsUsable(t *testing.T) {
 	identity := &auth.Auth{AccessToken: "fixture", UID: "model-plan", Variant: "cn", ExpiresAt: time.Now().Add(time.Hour).Unix()}
 	id := accountID(identity.UID)
 	models := []upstream.ModelInfo{{ID: "denied", Name: "Denied"}, {ID: "allowed", Name: "Allowed", ContextWindow: 116000, SupportsMaxMode: true, MaxContextWindow: 1000000}}
+	plan := 5
+	models[0].AccountPlan = &plan
 	state := &accountState{Auth: identity, Enabled: true, Identities: map[string]*auth.Auth{"cn": identity}, Models: models, Catalogs: map[string][]upstream.ModelInfo{"cn": models}}
 	r.accounts[id] = state
 	for _, model := range []string{"denied", "allowed"} {
@@ -1970,7 +1972,7 @@ func TestTraeModelPlanRejectionLeavesOtherModelsUsable(t *testing.T) {
 	if !state.Cooldown.IsZero() || state.Failures != 0 || sent.Load() != 2 {
 		t.Fatal("model refusal penalized account", state.Cooldown, state.Failures, sent.Load())
 	}
-	if got := r.Models(t.Context()); len(got) != 2 {
+	if got := r.Models(t.Context()); len(got) != 1 || got[0].ID != "trae/allowed" {
 		t.Fatal(got)
 	} else {
 		for _, m := range got {
@@ -2002,6 +2004,22 @@ func TestTraeModelPlanRejectionLeavesOtherModelsUsable(t *testing.T) {
 	}
 	if sent.Load() != 3 {
 		t.Fatal("blocked model reached upstream", sent.Load())
+	}
+	solo := &auth.Auth{UID: identity.UID, Variant: "solo"}
+	state.Identities["solo"], state.Catalogs["solo"] = solo, models
+	if got := r.Models(t.Context()); len(got) != 2 {
+		t.Fatal("one identity hid another identity's model", got)
+	}
+	delete(state.Identities, "solo")
+	delete(state.Catalogs, "solo")
+	upgraded := append([]upstream.ModelInfo(nil), models...)
+	newPlan := 3
+	upgraded[0].AccountPlan = &newPlan
+	if err := r.commitCatalog(id, "cn", identity, upgraded); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Models(t.Context()); len(got) != 2 || len(state.ModelCooldowns[identity]) != 0 {
+		t.Fatal("known plan change did not reopen catalog", got)
 	}
 
 }

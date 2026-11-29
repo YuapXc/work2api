@@ -286,6 +286,24 @@ func TestToolNamesTransportRoundTrip(t *testing.T) {
 	}
 }
 
+func TestCollectStreamKeepsCompleteToolsWhenOutputEndsAtLimit(t *testing.T) {
+	result, err := upstream.CollectStream("fixture", func(yield upstream.LineFunc) error {
+		if err := yield(`data: {"choices":[{"delta":{"content":"partial reply","tool_calls":[{"index":0,"id":"good","type":"function","function":{"name":"echo","arguments":"{}"}},{"index":1,"id":"bad","type":"function","function":{"name":"echo","arguments":"{\"value\":"}}]},"finish_reason":"length"}]}`); err != nil {
+			return err
+		}
+		return yield("data: [DONE]")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	choice := result["choices"].([]any)[0].(map[string]any)
+	msg := choice["message"].(map[string]any)
+	calls := msg["tool_calls"].([]any)
+	if choice["finish_reason"] != "length" || msg["content"] != "partial reply" || len(calls) != 1 || calls[0].(map[string]any)["id"] != "good" {
+		t.Fatal(result)
+	}
+}
+
 func TestCollectStreamKeepsInterleavedToolArguments(t *testing.T) {
 	var first, second strings.Builder
 	reply, err := upstream.CollectStream("test", func(yield upstream.LineFunc) error {

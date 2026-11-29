@@ -339,7 +339,18 @@ func (r *Runtime) modelsLocked(requested map[string]bool) []provider.CatalogMode
 		if !a.Enabled {
 			continue
 		}
+		now := time.Now()
 		for _, m := range a.Models {
+			if len(a.ModelCooldowns) > 0 {
+				key := strings.ToLower(m.ID)
+				identity, _ := a.modelIdentityFor(m.ID, false, func(identity *auth.Auth) bool {
+					return identity.EnterpriseConsole || upstream.IsIntlVariant(identity.Variant) ||
+						!now.Before(a.ModelCooldowns[identity][key])
+				})
+				if identity == nil {
+					continue
+				}
+			}
 			m = m.WithMaxMode(maxMode)
 			m.ContextWindow = m.EffectiveContextWindow()
 			name := "trae/" + strings.ToLower(m.ID)

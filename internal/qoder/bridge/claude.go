@@ -79,14 +79,15 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
-		w.WriteHeader(200)
 		callCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		var writeErr error
+		opened := false
 		send := func(text string) {
 			if writeErr != nil {
 				return
 			}
+			opened = true
 			_, writeErr = io.WriteString(w, text)
 			if writeErr == nil {
 				writeErr = http.NewResponseController(w).Flush()
@@ -107,23 +108,26 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 
 		callCtx = withQueueHeartbeat(callCtx, func() { send(": queued\n\n") })
 
-		writeSse("message_start", map[string]interface{}{
-			"type": "message_start",
-			"message": map[string]interface{}{
-				"id": msgId, "type": "message", "role": "assistant", "model": model,
-				"stop_reason": nil, "stop_sequence": nil,
-				"content": []interface{}{},
-				"usage":   map[string]interface{}{"input_tokens": 0, "output_tokens": 0},
-			},
-		})
-		writeSse("content_block_start", map[string]interface{}{
-			"type": "content_block_start", "index": 0,
-			"content_block": map[string]interface{}{"type": "text", "text": ""},
-		})
-		writeSse("ping", map[string]interface{}{"type": "ping"})
-
-		if writeErr != nil {
-			return result, writeErr
+		begun := false
+		begin := func() {
+			if begun {
+				return
+			}
+			begun = true
+			writeSse("message_start", map[string]interface{}{
+				"type": "message_start",
+				"message": map[string]interface{}{
+					"id": msgId, "type": "message", "role": "assistant", "model": model,
+					"stop_reason": nil, "stop_sequence": nil,
+					"content": []interface{}{},
+					"usage":   map[string]interface{}{"input_tokens": 0, "output_tokens": 0},
+				},
+			})
+			writeSse("content_block_start", map[string]interface{}{
+				"type": "content_block_start", "index": 0,
+				"content_block": map[string]interface{}{"type": "text", "text": ""},
+			})
+			writeSse("ping", map[string]interface{}{"type": "ping"})
 		}
 
 		// toolCallMerged: key=index, value=merged tool call
@@ -142,6 +146,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 			if d.Err != nil {
 				return
 			}
+			begin()
 			result.updateUsage(d, &totalInputTokens, &totalOutputTokens)
 			if d.Reasoning != "" && opts.IsReasoning {
 				if !thinkingBlockOpen {
@@ -191,22 +196,21 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 		}
 		if err != nil {
 			logger.Error("[Claude][%s] stream 请求失败: %v (耗时 %dms)", reqID, err, time.Since(startTime).Milliseconds())
-			// Claude SSE 协议要求 error 事件的 data 为 JSON；纯文本会被客户端解析失败
-			errMsg, errType := FriendlyError(err)
-			if errType == "" || errType == "qoder_error" {
-				errType = "api_error"
+			detail := wireError(err, "api_error")
+			if !opened && detail["type"] == ErrTypeContentFilter {
+				WriteClaudeErr(w, err)
+				return result, err
 			}
+			// Claude SSE 协议要求 error 事件的 data 为 JSON；纯文本会被客户端解析失败
 			payload, _ := json.Marshal(map[string]interface{}{
-				"type": "error",
-				"error": map[string]interface{}{
-					"type":    errType,
-					"message": errMsg,
-				},
+				"type":  "error",
+				"error": detail,
 			})
 			send("event: error\ndata: " + string(payload) + "\n\n")
 			return result, err
 		}
 
+		begin()
 		// Close text block
 		writeSse("content_block_stop", map[string]interface{}{"type": "content_block_stop", "index": contentBlockIndex})
 
@@ -393,17 +397,11 @@ func (b *Bridge) HandleListModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func WriteClaudeErr(w http.ResponseWriter, err error) {
+	w.Header().Set("Content-Type", "application/json")
 	// 友好中文消息 + 分类类型（内容审核/瞬时/普通）
-	errMsg, errType := FriendlyError(err)
-	if errType == "" || errType == "qoder_error" {
-		errType = "api_error"
-	}
 	body, _ := json.Marshal(map[string]interface{}{
-		"type": "error",
-		"error": map[string]interface{}{
-			"type":    errType,
-			"message": errMsg,
-		},
+		"type":  "error",
+		"error": wireError(err, "api_error"),
 	})
 	writeErrorHeaders(w, err)
 	w.WriteHeader(ErrorStatus(err))

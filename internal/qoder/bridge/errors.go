@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,6 +24,7 @@ import (
 // 错误类型（透传给客户端的 error.type 字段）
 const (
 	ErrTypeContentPolicy  = "content_policy_rejected"
+	ErrTypeContentFilter  = "content_filter"
 	ErrTypeTransient      = "upstream_transient_error"
 	ErrTypeUpstream       = "upstream_error"
 	ErrTypeWorkspaceQuota = "workspace_quota"
@@ -114,6 +116,9 @@ func IsTransientUpstream(code int, detail string) bool {
 	if code == 401 || code == 403 || code == 429 {
 		return false
 	}
+	if sessionBlocked(code, detail) {
+		return false
+	}
 	if containsAny(detail, clientFaultMarkers) {
 		return false
 	}
@@ -201,6 +206,16 @@ func FriendlyUpstreamError(code int, detail string) (string, string) {
 		}
 		return "上游模型资源或权益受限，请核实账号套餐及模型可用性", kind
 	}
+	if sessionBlocked(code, detail) {
+		if detail == "" {
+			detail = "Session blocked"
+		}
+		var envelope map[string]any
+		if json.Unmarshal([]byte(detail), &envelope) == nil {
+			detail = describeUpstreamError(envelope)
+		}
+		return truncateRunes(detail, 300) + "。Qoder 拒绝了本次会话（406），请开启新会话。", ErrTypeContentFilter
+	}
 	// 1) 内容安全审核（确定性拒绝，先于瞬时判断——重试无效）
 	if IsContentPolicy(detail) {
 		return "上游内容安全审核未通过 (DataInspectionFailed)：输入可能含不当内容，" +
@@ -237,11 +252,40 @@ func NewStreamBusinessError(detail string) *UpstreamError {
 		}
 		return &UpstreamError{Status: status, Detail: detail, ErrType: kind, Message: msg}
 	}
+	if sessionBlocked(0, detail) {
+		return NewUpstreamError(0, detail)
+	}
 	if IsContentPolicy(detail) {
 		msg, et := FriendlyUpstreamError(502, detail)
 		return &UpstreamError{Status: 502, Detail: detail, ErrType: et, Message: msg}
 	}
 	return &UpstreamError{Status: 0, Detail: detail, ErrType: ErrTypeUpstream, Message: detail}
+}
+
+func sessionBlocked(status int, detail string) bool {
+	var doc map[string]any
+	if len(detail) <= 65536 {
+		_ = json.Unmarshal([]byte(detail), &doc)
+	}
+	nested, _ := doc["error"].(map[string]any)
+	for _, entry := range []map[string]any{doc, nested} {
+		if code, err := strconv.Atoi(businessCode(entry["code"])); err == nil {
+			return code == 406
+		}
+	}
+	return status == 406
+}
+
+func wireError(err error, defaultType string) map[string]interface{} {
+	message, kind := FriendlyError(err)
+	if kind == "" || kind == "qoder_error" {
+		kind = defaultType
+	}
+	detail := map[string]interface{}{"message": message, "type": kind}
+	if kind == ErrTypeContentFilter {
+		detail["code"] = 406
+	}
+	return detail
 }
 
 // Preserve explicit authentication/payment failures even if their body also
@@ -367,7 +411,7 @@ func ErrorStatus(err error) int {
 	var ue *UpstreamError
 	if errors.As(err, &ue) {
 		switch ue.ErrType {
-		case ErrTypeContentPolicy:
+		case ErrTypeContentPolicy, ErrTypeContentFilter:
 			return 400
 		case ErrTypeTransient:
 			return 502

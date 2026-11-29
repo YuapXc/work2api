@@ -68,6 +68,8 @@ Qoder 在确认排队时登记对应请求租约，结束、取消或放弃后�
 
 Trae 企业 Token 的 SaaS 标记可位于顶层或 `data.scope`，顶层明确值优先。只有与预设重名的企业模型使用 `provider//config_name` 区分，发往上游的仍是原配置名及企业来源；未重名模型不批量改名。明确 4026 窗口拒绝时，可在原尝试预算内换其他有权账号，保留完整历史；不冷却整个账号，也不把其他账号的实测窗口统一当成固定上限。
 
+Trae 国内个人账号的目录按上游套餐限制展示模型，Max 窗口随模型一起过滤。套餐或模型限制未知时沿用上游目录。明确的套餐拒绝只影响对应账号身份和模型，最多 6 小时，确认套餐变更后提前解除。参考 [Trae 插件](https://github.com/magpie-community/plugins/commit/f43ec7301aba6a075a8222170f3643f004717e91)。
+
 Trae 的「回填已结算用量」默认关闭，仅用于国内个人网关，不用于企业席位金额或专用端点直连。开启后，流式查询预算为 400 毫秒，非流式为 2.5 秒，单次查询最多 2 秒；拒绝不重试，未更新账单有限等待。按账号、产品和会话保存有界累计基线，只在能归属当前调用时回填积分和缓存；并发重叠、回退、未结算及缺失字段保留未知，不把它们记为零消耗。正的上游缓存读数优先。查询失败不影响已生成回答，关闭时不发账单请求。
 
 
@@ -77,7 +79,11 @@ WorkBuddy Chat 按官方客户端规则合并 `extra_fields`。客户端下一�
 
 WorkBuddy 语音接口、WAV 封装、PCM 采样转换及 Chat 签名合并参考 [magpie-community/plugins](https://github.com/magpie-community/plugins)，对应提交 [6495fb6095a0](https://github.com/magpie-community/plugins/commit/6495fb6095a0) 与 [d06585946264](https://github.com/magpie-community/plugins/commit/d06585946264)。接口参数见 [API 文档](api.md)。这些实现使用 Go 标准库，并复用网关现有的媒体授权、账号凭据和任务记录。
 
+WorkBuddy 提前续期拿到相同的访问令牌时会延后再次尝试。凭据没有实质变化时沿用原文件。结构化拒绝保留业务码和请求编号，从扩展详情中读取原因、参数及模型侧错误码。Chat 的非流式回复达到输出上限时保留 `length`，并去掉参数尚未写完的工具调用。
+
 Qoder 目录按 [buddy-proxy 的视图合并规则](https://github.com/jsongo/buddy-proxy/commit/d174f2b) 补充上游系统模型，保留当前设备身份。部分视图失败且没有可展示的模型时，保留上次目录；所有视图均成功时接受空目录。调用明确返回 `billable:false` 时，日志记录实扣为零；其余依次读取 `credit`、`credits`、`original_credits`，缺失时保留未知。精确的 Kimi Code CLI 身份开场兼容参考 [buddy-proxy](https://github.com/jsongo/buddy-proxy/commit/30fa431)，只应用于首条系统消息，保留用户内容和工具结果。
+
+Qoder 的会话拒绝使用 `content_filter` 和业务码 `406`。尚未发出流式事件时返回 HTTP 400，排队心跳或其他事件已发出时则在流内返回同类错误。
 
 ### magpie-community/plugins 许可
 

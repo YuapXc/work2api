@@ -37,6 +37,7 @@ const (
 	ErrChannelDenied  ErrKind = "channel_denied"  // 11128 请求风控 → 有限兼容/换授权账号，不施加共享冷却
 	ErrContentBlocked ErrKind = "content_blocked" // 内容策略拦截 → 不罚号，透传
 	ErrBadParams      ErrKind = "bad_params"      // 请求体畸形（11101）→ 不罚号，仍轮转
+	ErrModelState     ErrKind = "model_state"
 	ErrAccountFault   ErrKind = "account_fault"   // 账号级授权/配额故障（11140 / 14017）
 	ErrModelBlocked   ErrKind = "model_blocked"   // 11102 该后端无此模型 → (账号,模型) 负缓存
 	ErrWAFBlock       ErrKind = "waf_block"       // 403 无业务信封（WAF 拦截）→ 软冷却 + 抖动
@@ -300,6 +301,8 @@ func ClassifyUpstream(status int, raw []byte, _ http.Header) ErrKind {
 		return ErrChannelDenied
 	case IsModelBlocked(status, text, lower):
 		return ErrModelBlocked
+	case status == 400 && fault.Code == "11133":
+		return ErrModelState
 	case status >= 500 && fault.Code == "11134":
 		return ErrModelProvider
 	case status == 429 && fault.Code == "6004":
@@ -376,6 +379,8 @@ func ActionFor(kind ErrKind, raw []byte, headers http.Header, now float64) ErrAc
 		return ErrAction{Rotate: false, Cooldown: 0, FailFast: true}
 	case ErrModelBlocked:
 		return ErrAction{Rotate: true, Cooldown: ModelBlockBaseTTL, ModelScoped: true, Reason: "模型在该账号不可用（11102）"}
+	case ErrModelState:
+		return ErrAction{Rotate: true, Reason: "上游模型暂时拒绝（11133）"}
 	case ErrBadParams:
 		return ErrAction{Rotate: true, Cooldown: 0, Reason: "请求体畸形（不罚号）"}
 	default: // ErrClient / ErrNone：只换号不罚

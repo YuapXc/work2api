@@ -356,6 +356,7 @@ func (c *Client) ChatPreparedStreamWithHeaders(a *auth.Auth, prepared []byte, co
 }
 
 type ModelInfo struct {
+	AccountPlan            *int             `json:"-"`
 	ConfigName             string           `json:"config_name,omitempty"`
 	SupportsMaxMode        bool             `json:"supports_max_mode,omitempty"`
 	MaxContextWindow       int64            `json:"max_context_window,omitempty"`
@@ -476,6 +477,8 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 		return nil, fmt.Errorf("models api response missing catalog")
 	}
 	out := make([]ModelInfo, 0, len(*resp.ConfigInfoList))
+	var plan *int
+	planRead := false
 	for _, cfg := range *resp.ConfigInfoList {
 		if cfg.ConfigName == "" {
 			continue
@@ -510,6 +513,19 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 		}
 		if configIsSoloAgentOnly(cfg.ConfigName) {
 			continue
+		}
+		if !a.EnterpriseConsole && !IsIntlVariant(a.Variant) {
+			if identities := modelPlanIDs(cfg.Contact); len(identities) > 0 {
+				if !planRead {
+					planRead = true
+					if usage, err := c.UserEntUsage(a); err == nil {
+						plan = usage.cnPlan()
+					}
+				}
+				if plan != nil && !slices.Contains(identities, *plan) {
+					continue
+				}
+			}
 		}
 		maxTokens := int64(0)
 		selected := -1
@@ -577,6 +593,7 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 		}
 	}
 	for i := range out {
+		out[i].AccountPlan = plan
 		if out[i].Enterprise != nil && presets[strings.ToLower(out[i].ID)] {
 			out[i].ID = out[i].EnterpriseID()
 		}
@@ -933,6 +950,46 @@ type EntUsageResult struct {
 	UserEntitlementPackList []EntitlementPack `json:"user_entitlement_pack_list"`
 }
 
+func modelPlanIDs(raw json.RawMessage) []int {
+	var contact struct {
+		Access struct {
+			Data struct {
+				IDs []json.RawMessage `json:"identity_list"`
+			} `json:"data"`
+		} `json:"access"`
+	}
+	if json.Unmarshal(catalogObject(raw), &contact) != nil {
+		return nil
+	}
+	var ids []int
+	for _, value := range contact.Access.Data.IDs {
+		text := string(value)
+		if len(value) > 0 && value[0] == '"' {
+			if json.Unmarshal(value, &text) != nil {
+				continue
+			}
+		}
+		if id, err := strconv.ParseFloat(strings.TrimSpace(text), 64); err == nil && id >= 0 && id <= math.MaxInt32 && id == math.Trunc(id) {
+			ids = append(ids, int(id))
+		}
+	}
+	return ids
+}
+
+func (r *EntUsageResult) cnPlan() *int {
+	if r.UserEntitlementPackList == nil {
+		return nil
+	}
+	for _, plan := range [][2]int{{100, 100}, {6, 3}, {4, 2}, {1, 1}, {8, 5}} {
+		for _, pack := range r.UserEntitlementPackList {
+			if !pack.Excluded() && pack.EntitlementBaseInfo.ProductType == plan[0] {
+				return new(plan[1])
+			}
+		}
+	}
+	return new(int)
+}
+
 func (c *Client) UserEntUsage(a *auth.Auth) (*EntUsageResult, error) {
 	req, err := http.NewRequest(http.MethodPost, c.ugBase()+EpEntUsage, bytes.NewReader([]byte("{}")))
 	if err != nil {
@@ -943,9 +1000,20 @@ func (c *Client) UserEntUsage(a *auth.Auth) (*EntUsageResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if code := BusinessCode(data); code != 0 {
+		return nil, &Error{Kind: Classify(http.StatusOK, string(data)), Status: http.StatusOK, BizCode: int32(code)}
+	}
 	var resp EntUsageResult
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return nil, fmt.Errorf("ent usage parse: %w", err)
+	}
+	if resp.UserEntitlementPackList == nil {
+		var wrapped struct {
+			Data *EntUsageResult `json:"data"`
+		}
+		if json.Unmarshal(data, &wrapped) == nil && wrapped.Data != nil {
+			resp = *wrapped.Data
+		}
 	}
 	return &resp, nil
 }

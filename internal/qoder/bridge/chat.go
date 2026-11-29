@@ -131,14 +131,15 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
-		w.WriteHeader(200)
 		callCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		var writeErr error
+		opened := false
 		send := func(text string) {
 			if writeErr != nil {
 				return
 			}
+			opened = true
 			_, writeErr = io.WriteString(w, text)
 			if writeErr == nil {
 				writeErr = http.NewResponseController(w).Flush()
@@ -197,10 +198,12 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 		}
 		if err != nil {
 			logger.Error("[Chat][%s] stream 请求失败: %v (耗时 %dms)", reqID, err, time.Since(startTime).Milliseconds())
-			errMsg, errType := FriendlyError(err)
-			errData, _ := json.Marshal(map[string]interface{}{
-				"error": map[string]interface{}{"message": errMsg, "type": errType},
-			})
+			detail := wireError(err, "qoder_error")
+			if !opened && detail["type"] == ErrTypeContentFilter {
+				WriteErr(w, err)
+				return result, err
+			}
+			errData, _ := json.Marshal(map[string]interface{}{"error": detail})
 			send("data: " + string(errData) + "\n\n")
 			return result, err
 		}
@@ -320,13 +323,10 @@ func WriteJSON(w http.ResponseWriter, v interface{}) {
 }
 
 func WriteErr(w http.ResponseWriter, err error) {
+	w.Header().Set("Content-Type", "application/json")
 	// 结构化上游错误 → 友好中文消息 + 分类类型（内容审核/瞬时/普通）
-	errMsg, errType := FriendlyError(err)
-	if errType == "" {
-		errType = "qoder_error"
-	}
 	body, _ := json.Marshal(map[string]interface{}{
-		"error": map[string]interface{}{"message": errMsg, "type": errType},
+		"error": wireError(err, "qoder_error"),
 	})
 	writeErrorHeaders(w, err)
 	w.WriteHeader(ErrorStatus(err))

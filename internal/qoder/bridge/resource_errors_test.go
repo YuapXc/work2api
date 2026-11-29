@@ -351,8 +351,8 @@ func TestQueueStateProgressAndBounds(t *testing.T) {
 func TestQueuedRequestsAcrossPublicProtocols(t *testing.T) {
 	for _, proto := range []string{"chat", "messages", "responses"} {
 		for _, streaming := range []bool{false, true} {
-			for _, recover := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/stream=%v/recover=%v", proto, streaming, recover), func(t *testing.T) {
+			for _, outcome := range []string{"queue-failure", "ok", "queued-406", "http-406", "sse-406", "partial-406"} {
+				t.Run(fmt.Sprintf("%s/stream=%v/%s", proto, streaming, outcome), func(t *testing.T) {
 					var sends atomic.Int32
 					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						if strings.Contains(r.URL.Path, "/ask/finish") {
@@ -360,7 +360,7 @@ func TestQueuedRequestsAcrossPublicProtocols(t *testing.T) {
 							return
 						}
 						if r.Method == "GET" {
-							if recover {
+							if outcome == "ok" || outcome == "queued-406" {
 								fmt.Fprint(w, `{"isQueued":false}`)
 							} else {
 								w.WriteHeader(404)
@@ -370,7 +370,22 @@ func TestQueuedRequestsAcrossPublicProtocols(t *testing.T) {
 						w.Header().Set("Content-Type", "text/event-stream")
 						var raw string
 						if sends.Add(1) == 1 {
-							_, raw, _ = queueErrorFixture()
+							if outcome == "http-406" {
+								w.WriteHeader(406)
+								fmt.Fprint(w, "Session blocked")
+								return
+							}
+							if outcome == "partial-406" {
+								first, _ := json.Marshal(map[string]any{"statusCodeValue": 200, "body": `{"choices":[{"delta":{"content":"partial"}}]}`})
+								fmt.Fprintf(w, "data: %s\n\n", first)
+							}
+							if outcome == "sse-406" || outcome == "partial-406" {
+								raw = `{"code":"406","msg":"Session blocked"}`
+							} else {
+								_, raw, _ = queueErrorFixture()
+							}
+						} else if outcome == "queued-406" {
+							raw = `{"code":"406","msg":"Session blocked"}`
 						} else {
 							raw = `{"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}`
 						}
@@ -394,20 +409,40 @@ func TestQueuedRequestsAcrossPublicProtocols(t *testing.T) {
 						_, err = b.ServeCodex(t.Context(), w, req)
 					}
 					text := w.Body.String()
-					if recover {
+					switch outcome {
+					case "ok":
 						if err != nil || !strings.Contains(text, "OK") || sends.Load() != 2 {
 							t.Fatal(err, text, sends.Load())
 						}
-					} else {
+					case "queued-406", "http-406", "sse-406", "partial-406":
+						var rejected *UpstreamError
+						wantSends, wantStatus := int32(1), 400
+						if outcome == "queued-406" {
+							wantSends = 2
+							if streaming {
+								wantStatus = 200
+							}
+						}
+						if outcome == "partial-406" && streaming {
+							wantStatus = 200
+							if !strings.Contains(text, "partial") {
+								t.Fatal("delivered content lost", text)
+							}
+						}
+						if !errors.As(err, &rejected) || rejected.ErrType != ErrTypeContentFilter || w.Code != wantStatus ||
+							sends.Load() != wantSends || !strings.Contains(text, `"type":"content_filter"`) || !strings.Contains(text, `"code":406`) {
+							t.Fatal(outcome, err, w.Code, sends.Load(), text)
+						}
+					default:
 						if err == nil || sends.Load() != 1 {
 							t.Fatal("queue refusal became success", err, text)
 						}
 					}
-					if streaming {
+					if streaming && (outcome == "ok" || outcome == "queued-406" || outcome == "queue-failure") {
 						if !strings.Contains(text, ": queued\n\n") {
 							t.Fatal("missing queue heartbeat", text)
 						}
-					} else {
+					} else if !streaming {
 						if strings.Contains(text, ": queued") {
 							t.Fatal("SSE in JSON", text)
 						}
@@ -439,6 +474,23 @@ func TestQuota112AcrossErrorEnvelopes(t *testing.T) {
 	}
 	if resourceFailure(`{"message":"code 112 quota exhausted"}`, 0) != "" {
 		t.Fatal("matched free text")
+	}
+}
+
+func TestQoderContentFilterFromErrorEnvelope(t *testing.T) {
+	for _, raw := range []string{
+		`{"statusCodeValue":406,"body":"Session blocked"}`,
+		`{"statusCodeValue":200,"body":"{\"code\":406,\"msg\":\"Session blocked\"}"}`,
+	} {
+		d := ExtractDelta(raw)
+		got := wireError(d.Err, "qoder_error")
+		if got["type"] != ErrTypeContentFilter || got["code"] != 406 || ErrorStatus(d.Err) != 400 || isRetryableStreamError(d.Err) {
+			t.Fatal(raw, got, d.Err)
+		}
+	}
+	err := NewUpstreamError(406, `{"code":416,"message":"another refusal"}`)
+	if err.ErrType == ErrTypeContentFilter {
+		t.Fatal("HTTP status hid another business code")
 	}
 }
 

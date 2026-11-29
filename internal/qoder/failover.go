@@ -45,7 +45,7 @@ func canFailover(err error) bool {
 		if upstream.ErrType == "upstream_queued" || upstream.ErrType == "resource_limit" || upstream.ErrType == bridge.ErrTypeWorkspaceQuota {
 			return false
 		}
-		if bridge.IsContentPolicy(upstream.Detail) {
+		if upstream.ErrType == bridge.ErrTypeContentFilter || bridge.IsContentPolicy(upstream.Detail) {
 			return false
 		}
 		return upstream.Status == 429 || bridge.IsTransientUpstream(upstream.Status, upstream.Detail)

@@ -552,6 +552,21 @@ func TestChatSignatureStorageIsBoundedAndSkipsOversizedCapture(t *testing.T) {
 	}
 }
 
+func TestWorkBuddyModelStatePreservesSafeErrorDetails(t *testing.T) {
+	raw := []byte(`{"code":11133,"msg":"参数错误","requestId":"fixture-id","extError":{"message":"缺少工具 ID","param":"call_id","code":400001,"Request":{"body":"private request"},"Response":{"body":"private response"}}}`)
+	if kind := ClassifyUpstream(400, raw, nil); kind != ErrModelState {
+		t.Fatal(kind)
+	}
+	result := SafeErr(raw, 400)["error"].(map[string]any)
+	msg, _ := result["message"].(string)
+	if result["code"] != 11133 || result["request_id"] != "fixture-id" || !strings.Contains(msg, "缺少工具 ID") || !strings.Contains(msg, "call_id") || !strings.Contains(msg, "400001") || strings.Contains(msg, "private") {
+		t.Fatal(result)
+	}
+	if msg := UpstreamErrorText(400, raw); strings.Contains(msg, "private") || !strings.Contains(msg, "11133") || !strings.Contains(msg, "缺少工具 ID") {
+		t.Fatal(msg)
+	}
+}
+
 func TestSpeechAndSignatureUpstreamEdges(t *testing.T) {
 	for _, tc := range []struct{ line, reasoning string }{
 		{`{"choices":[{"delta":{"reasoning":"a"},"message":{"reasoning":"b","extra_fields":{"signature":"s"}}}]}`, "ab"},

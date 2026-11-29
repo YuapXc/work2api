@@ -198,7 +198,11 @@ func (c *ResponsesStreamConverter) CompletionStatus() string { return completion
 
 // Fail ends the stream as failed per the Responses protocol.
 func (c *ResponsesStreamConverter) Fail(message string, code int) string {
-	c.errObj = map[string]any{"type": "upstream_error", "code": itoa(code), "message": message}
+	return c.FailWithError(map[string]any{"type": "upstream_error", "code": itoa(code), "message": message})
+}
+
+func (c *ResponsesStreamConverter) FailWithError(detail map[string]any) string {
+	c.errObj = detail
 	return c.evt("response.failed", map[string]any{"response": c.responseObj("failed")})
 }
 

@@ -57,6 +57,10 @@ func DailyModelLimit(raw []byte, now float64) (float64, string, bool) {
 
 // UpstreamErrorText extracts a searchable error summary for usage logs.
 func UpstreamErrorText(status int, raw []byte) string {
+	if detail := workBuddyErrorDetail(raw); detail != nil {
+		code, _ := detail["code"].(int)
+		return "HTTP " + Itoa(status) + " code=" + Itoa(code) + " " + ToStr(detail["message"])
+	}
 	var data map[string]any
 	if json.Unmarshal(raw, &data) == nil {
 		code := data["code"]
@@ -105,6 +109,15 @@ func ErrAnthropic(status int, message string) string {
 
 // SafeErr builds an error detail body from a raw upstream error.
 func SafeErr(raw []byte, status int) map[string]any {
+	if len(raw) > 1<<20 {
+		return errBody(status, "WorkBuddy 上游错误详情过大", "upstream_error").Body
+	}
+	if detail := workBuddyErrorDetail(raw); detail != nil {
+		if detail["code"] == nil {
+			detail["code"] = status
+		}
+		return map[string]any{"error": detail}
+	}
 	var data any
 	if json.Unmarshal(raw, &data) == nil {
 		if m, ok := data.(map[string]any); ok {
@@ -118,6 +131,83 @@ func SafeErr(raw []byte, status int) map[string]any {
 		msg = "upstream error"
 	}
 	return map[string]any{"error": map[string]any{"message": msg, "type": "upstream_error", "code": status}}
+}
+
+func workBuddyErrorDetail(raw []byte) map[string]any {
+	if len(raw) > 1<<20 {
+		return nil
+	}
+	fault := upstream.ParseBusinessFault(raw)
+	var root map[string]any
+	if json.Unmarshal(raw, &root) != nil {
+		return nil
+	}
+	inner, _ := root["error"].(map[string]any)
+	data, _ := root["data"].(map[string]any)
+	innerData, _ := inner["data"].(map[string]any)
+	extra, _ := root["extError"].(map[string]any)
+	for _, obj := range []map[string]any{inner, innerData, data} {
+		if extra == nil {
+			extra, _ = obj["extError"].(map[string]any)
+		}
+	}
+	if fault.Code == "" && extra == nil {
+		return nil
+	}
+	clip := func(value any) string {
+		s := strings.Join(strings.Fields(ToStr(value)), " ")
+		if chars := []rune(s); len(chars) > 300 {
+			return string(chars[:300]) + "…"
+		}
+		return s
+	}
+	message := clip(fault.Message)
+	if message == "" {
+		for _, v := range []any{inner["message"], innerData["msg"], root["msg"], root["message"], data["msg"]} {
+			if message = clip(v); message != "" {
+				break
+			}
+		}
+	}
+	if message == "" {
+		message = "WorkBuddy 上游拒绝请求"
+	}
+	reason, _ := extra["message"].(string)
+	parameter, _ := extra["param"].(string)
+	said, param := clip(reason), clip(parameter)
+	if said != "" && strings.Contains(strings.ToLower(message), strings.ToLower(said)) {
+		said = ""
+	}
+	if said != "" {
+		message += "：" + said
+	}
+	var fields []string
+	if param != "" {
+		fields = append(fields, "参数 "+param)
+	}
+	if (said != "" || param != "") && clip(extra["code"]) != "" && clip(extra["code"]) != fault.Code {
+		fields = append(fields, "模型侧错误码 "+clip(extra["code"]))
+	}
+	if len(fields) > 0 {
+		message += "（" + strings.Join(fields, "，") + "）"
+	}
+	typ, _ := inner["type"].(string)
+	if typ == "" {
+		typ = "upstream_error"
+	}
+	detail := map[string]any{"message": message, "type": typ}
+	if code, err := strconv.Atoi(fault.Code); err == nil {
+		detail["code"] = code
+	}
+	for _, obj := range []map[string]any{root, inner, innerData, data} {
+		for _, name := range []string{"requestId", "request_id"} {
+			if id, ok := obj[name].(string); ok && strings.TrimSpace(id) != "" {
+				detail["request_id"] = clip(id)
+				return detail
+			}
+		}
+	}
+	return detail
 }
 
 // ConvUsage maps converter usage (prompt/completion or input/output) to a

@@ -834,12 +834,34 @@ func (s *Server) dispatchModelRoute(w http.ResponseWriter, r *http.Request, prot
 			}
 			return true
 		}
-		if i == len(members)-1 || proxy.status != 429 && proxy.status < 500 {
+		if i == len(members)-1 || !proxy.canTryNext(attempt.EffectiveModel) {
 			proxy.finish()
 			return true
 		}
 	}
 	return true
+}
+
+func (w *routeWriter) canTryNext(model string) bool {
+	if w.status == 429 || w.status >= 500 {
+		return true
+	}
+	var body struct {
+		Error struct {
+			Type string          `json:"type"`
+			Code json.RawMessage `json:"code"`
+		} `json:"error"`
+	}
+	channel, _, _ := strings.Cut(physicalModel(model), "/")
+	if (w.status != 400 || channel != "workbuddy") && (w.status != 403 || channel != "trae") {
+		return false
+	}
+	if json.Unmarshal(w.errorBody.Bytes(), &body) != nil {
+		return false
+	}
+	code := strings.Trim(string(body.Error.Code), `"`)
+	return channel == "workbuddy" && code == "11133" ||
+		channel == "trae" && code == "1005" && body.Error.Type == "model_unavailable"
 }
 
 type routeAttemptResultKey struct{}

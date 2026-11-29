@@ -319,6 +319,41 @@ func TestModelPlanRejectionAndMaxModeCatalog(t *testing.T) {
 	}
 }
 
+func TestCNModelCatalogFiltersOnlyKnownPersonalPlans(t *testing.T) {
+	catalog := `{"config_info_list":[{"config_name":"baseline","display_config":{"display_name":"Base"}},{"config_name":"restricted","display_config":{"display_name":"Wide","max_mode":true},"display_contact_config":"{\"access\":{\"data\":{\"identity_list\":[\"3\"]}}}","context_window_tokens":{"dev":116000,"max":1000000}}]}`
+	for _, tc := range []struct {
+		name, packs, variant     string
+		enterprise, unrestricted bool
+		wantReads                int
+	}{
+		{"lite", `{"user_entitlement_pack_list":[{"entitlement_base_info":{"product_type":8}}]}`, "cn", false, false, 1},
+		{"ultra", `{"data":{"user_entitlement_pack_list":[{"entitlement_base_info":{"product_type":8}},{"entitlement_base_info":{"product_type":6}}]}}`, "solo", false, true, 1},
+		{"unknown", `{}`, "cn", false, true, 1},
+		{"unavailable", `{"code":1005,"user_entitlement_pack_list":[]}`, "cn", false, true, 1},
+		{"enterprise", `{}`, "cn", true, true, 0},
+		{"intl", `{}`, "intl", false, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == EpEntUsage {
+					reads++
+					io.WriteString(w, tc.packs)
+					return
+				}
+				io.WriteString(w, catalog)
+			}))
+			defer srv.Close()
+			client := New()
+			client.AgentHost, client.EnterpriseHost, client.UgHost = srv.URL, srv.URL, srv.URL
+			models, err := client.FetchModels(&auth.Auth{Variant: tc.variant, EnterpriseConsole: tc.enterprise, AccessToken: "fixture"})
+			if err != nil || len(models) == 0 || models[0].ID != "baseline" || (len(models) == 2) != tc.unrestricted || reads != tc.wantReads {
+				t.Fatal(models, err, reads)
+			}
+		})
+	}
+}
+
 func TestEnterpriseTwinIDsPreservePhysicalConfig(t *testing.T) {
 	for _, reverse := range []bool{false, true} {
 		preset := `{"config_name":"kimi","config_source":1,"display_config":{"display_name":"Preset"},"model_detail_list":[{"model_name":"preset__dev"}]}`

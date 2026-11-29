@@ -94,7 +94,8 @@ func (o *Runtime) serveChat(w http.ResponseWriter, r *http.Request, payload map[
 			}
 			if ue, ok := err.(*upstream.UpstreamError); ok {
 				o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: served, T0: t0, Status: "error", ErrStr: UpstreamErrorText(ue.StatusCode, ue.Raw), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: usage, UpdatePool: false})
-				writeChunk("data: " + JsonError(ue.StatusCode, string(ue.Raw)) + "\n\n")
+				encoded, _ := json.Marshal(SafeErr(ue.Raw, ue.StatusCode))
+				writeChunk("data: " + string(encoded) + "\n\n")
 			} else {
 				o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: served, T0: t0, Status: "error", ErrStr: err.Error(), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: usage, UpdatePool: false})
 				status, detail := ErrToHTTP(err)
@@ -298,7 +299,14 @@ func (o *Runtime) serveConverted(w http.ResponseWriter, r *http.Request, payload
 		// 账号池处罚已在 openUpstream 统一处理，这里只记日志（UpdatePool:false）。
 		o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: protocol, Model: model, Acc: served, T0: t0, Status: "error", ErrStr: errStr, Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: conv.Usage(), UpdatePool: false})
 		if streamMode && opened {
-			if protocol == "anthropic" {
+			if fault, ok := detail["error"].(map[string]any); ok {
+				if protocol == "anthropic" {
+					raw, _ := json.Marshal(map[string]any{"type": "error", "error": fault})
+					writeChunk("event: error\ndata: " + string(raw) + "\n\n")
+				} else if responses, ok := conv.(*chatstream.ResponsesStreamConverter); ok {
+					writeChunk(responses.FailWithError(fault))
+				}
+			} else if protocol == "anthropic" {
 				writeChunk(ErrAnthropic(st, errStr))
 			} else if responses, ok := conv.(*chatstream.ResponsesStreamConverter); ok {
 				writeChunk(responses.Fail(errStr, st))

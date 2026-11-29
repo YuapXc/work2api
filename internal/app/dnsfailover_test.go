@@ -152,6 +152,44 @@ func newDNSFailoverOrch(t *testing.T, client *failingUpstream) (*Orchestrator, *
 	}
 	return o, acc
 }
+
+func TestWorkBuddy11133UnifiedFallbackStopsAfterOutput(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprint(partial), func(t *testing.T) {
+			up := &failingUpstream{emit: partial, err: &upstream.UpstreamError{StatusCode: 400, Raw: []byte(`{"code":11133,"msg":"model state","requestId":"fixture-11133"}`)}}
+			o, account := newDNSFailoverOrch(t, up)
+			o.wb.Catalog = models.NewWithCatalogClient(o.wb.Pool, o.db, &http.Client{Transport: catalogTransport{}})
+			o.wb.Catalog.Refresh()
+			catalog := o.wb.Models(t.Context())
+			if len(catalog) == 0 {
+				t.Fatal("empty test catalog")
+			}
+			first := catalog[0].ID
+			second := &routeProtocolProbe{registryProbe: registryProbe{name: "second", prefix: "second/"}}
+			if err := o.runtimes.Register(second); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := o.db.SaveModelRoute(store.ModelRoute{Model: "my-route", Name: "Mine", Enabled: true, Members: []string{physicalModel(first), "second/model"}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := o.db.CreateApp("route-caller", o.hashKey("fixture-key"), "", "", "", "", 0); err != nil {
+				t.Fatal(err)
+			}
+			s := NewServer(o)
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"my-route","stream":true,"messages":[{"role":"user","content":"hello"}]}`))
+			req.Header.Set("Authorization", "Bearer fixture-key")
+			s.handleChat(w, req)
+			if w.Code != 200 || up.calls != 1 || (second.calls == 1) == partial || o.wb.Pool.Get(account.UID).CooldownUntil != 0 {
+				t.Fatal(w.Code, up.calls, second.calls, w.Body.String())
+			}
+			if partial && (!strings.Contains(w.Body.String(), `"content":"partial"`) || !strings.Contains(w.Body.String(), `"request_id":"fixture-11133"`)) {
+				t.Fatal(w.Body.String())
+			}
+		})
+	}
+}
+
 func TestWorkBuddyToolFinishNormalization(t *testing.T) {
 	for _, reason := range []string{"stop", "length", "content_filter", ""} {
 		tool := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"shell","arguments":"{}"}}]}}]}`

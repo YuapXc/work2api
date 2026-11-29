@@ -105,8 +105,13 @@ func (b *Bridge) ServeCodex(ctx context.Context, w http.ResponseWriter, req map[
 	}
 	if err != nil {
 		if opened {
-			message, _ := FriendlyError(err)
-			send(conv.Fail(message, ErrorStatus(err)))
+			detail := wireError(err, "server_error")
+			if detail["type"] == ErrTypeContentFilter {
+				send(conv.FailWithError(detail))
+			} else {
+				message, _ := FriendlyError(err)
+				send(conv.Fail(message, ErrorStatus(err)))
+			}
 		} else {
 			WriteCodexErr(w, err)
 		}
@@ -218,12 +223,8 @@ func ConvertResponsesToolsToOpenAI(raw interface{}) interface{} {
 
 func WriteCodexErr(w http.ResponseWriter, err error) {
 	// 友好中文消息 + 分类类型（内容审核/瞬时/普通）
-	errMsg, errType := FriendlyError(err)
-	if errType == "" || errType == "qoder_error" {
-		errType = "server_error"
-	}
 	body, _ := json.Marshal(map[string]interface{}{
-		"error": map[string]interface{}{"message": errMsg, "type": errType},
+		"error": wireError(err, "server_error"),
 	})
 	writeErrorHeaders(w, err)
 	w.WriteHeader(ErrorStatus(err))

@@ -500,6 +500,9 @@ func CollectStream(fallbackModel string, produce func(yield LineFunc) error) (ma
 		calls := make([]any, 0, len(order))
 		for _, idx := range order {
 			slot := state.tools[idx]
+			if finishReason == "length" && slot.args.Len() != 0 && !json.Valid([]byte(slot.args.String())) {
+				continue
+			}
 			var id any
 			if slot.id != "" {
 				id = slot.id
@@ -507,7 +510,9 @@ func CollectStream(fallbackModel string, produce func(yield LineFunc) error) (ma
 			calls = append(calls, map[string]any{"index": idx, "id": id, "type": "function",
 				"function": map[string]any{"name": slot.name, "arguments": slot.args.String()}})
 		}
-		message["tool_calls"] = calls
+		if len(calls) > 0 {
+			message["tool_calls"] = calls
+		}
 	}
 	if model == "" {
 		model = fallbackModel

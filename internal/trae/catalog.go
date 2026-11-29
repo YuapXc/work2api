@@ -109,6 +109,16 @@ func (r *Runtime) commitCatalog(id, product string, identity *auth.Auth, models 
 	}
 	at := time.Now()
 	err := r.writeCatalog(id, product, models, at, consoleRoute)
+	if old := a.Catalogs[product]; len(old) > 0 && len(models) > 0 {
+		previous, current := old[0].AccountPlan, models[0].AccountPlan
+		if previous != nil {
+			if current == nil {
+				models[0].AccountPlan = previous
+			} else if *previous != *current {
+				delete(a.ModelCooldowns, identity)
+			}
+		}
+	}
 	a.Catalogs[product] = models
 	if a.CatalogTimes == nil {
 		a.CatalogTimes = map[string]time.Time{}

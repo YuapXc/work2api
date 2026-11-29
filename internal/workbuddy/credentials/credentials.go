@@ -260,6 +260,8 @@ func (m *Manager) Endpoint() string {
 	return ep
 }
 
+var errRefreshUnchanged = errors.New("上游未返回新的凭据")
+
 func (m *Manager) refreshContext(ctx context.Context) error {
 	m.mu.Lock()
 	if m.retired {
@@ -346,6 +348,9 @@ func (m *Manager) refreshContext(ctx context.Context) error {
 	if empty(newAuth["domain"]) {
 		newAuth["domain"] = s.Auth["domain"]
 	}
+	if empty(newAuth["tokenType"]) {
+		newAuth["tokenType"] = s.Auth["tokenType"]
+	}
 	now := time.Now().UnixMilli()
 	newAuth["lastRefreshTime"] = now
 	if empty(newAuth["expiresAt"]) {
@@ -376,6 +381,15 @@ func (m *Manager) refreshContext(ctx context.Context) error {
 	}
 	if !bytes.Equal(currentRaw, original) {
 		return ErrCredentialsChanged
+	}
+	changed := false
+	for _, key := range []string{"accessToken", "refreshToken", "domain", "tokenType"} {
+		before, _ := s.Auth[key].(string)
+		after, _ := newAuth[key].(string)
+		changed = changed || before != after
+	}
+	if !changed {
+		return errRefreshUnchanged
 	}
 	s.Auth = newAuth
 	s.raw["auth"] = newAuth
@@ -463,6 +477,7 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 		sharedCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		task = &refreshTask{done: make(chan struct{}), cancel: cancel, proactive: early}
 		m.flight = task
+		oldToken, _ := s.Auth["accessToken"].(string)
 		if len(rejected) > 0 {
 			m.deniedToken = rejectedHash
 			m.deniedAt = time.Now()
@@ -474,8 +489,13 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 			defer cancel()
 			err := m.refreshContext(sharedCtx)
 			m.mu.Lock()
+			currentAccess := ""
+			if m.cached != nil {
+				currentAccess, _ = m.cached.Auth["accessToken"].(string)
+			}
+			sameAccess := currentAccess == oldToken
 			if early {
-				if err != nil {
+				if err != nil || sameAccess {
 					m.aheadFailures = min(m.aheadFailures+1, 6)
 					m.aheadAt = time.Now().Add(min(time.Minute*time.Duration(1<<uint(m.aheadFailures-1)), 30*time.Minute))
 				} else {
@@ -486,6 +506,9 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 				if current, e := m.session(); e == nil && maintenanceIdentity(current) == identity {
 					guard.Observe(key, identity, "authorization_expired", true)
 				}
+			}
+			if len(rejected) > 0 && err == nil && sameAccess {
+				err = errRefreshUnchanged
 			}
 			task.err = err
 			if len(rejected) > 0 && m.deniedToken == rejectedHash {
@@ -504,7 +527,17 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if early && task.proactive && task.err != nil && !errors.Is(task.err, ErrCredentialsChanged) {
+		if len(rejected) > 0 && task.err == nil {
+			m.mu.Lock()
+			sameAccess := m.cached != nil && m.cached.Auth["accessToken"] == rejected[0]
+			m.mu.Unlock()
+			if sameAccess {
+				return errRefreshUnchanged
+			}
+		}
+		canKeepAccess := len(rejected) == 0 && errors.Is(task.err, errRefreshUnchanged) ||
+			early && task.proactive && task.err != nil && !errors.Is(task.err, ErrCredentialsChanged)
+		if canKeepAccess {
 			m.mu.Lock()
 			usable := !m.retired && !m.isExpired()
 			m.mu.Unlock()

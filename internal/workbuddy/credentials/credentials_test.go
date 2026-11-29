@@ -323,7 +323,7 @@ func TestEnterpriseRenewalRetainsAccountOrigin(t *testing.T) {
 }
 
 func TestLongLivedSignInRefreshesBeforeExpiryAndBacksOff(t *testing.T) {
-	for _, fail := range []bool{false, true} {
+	for _, result := range []string{"new", "failed", "same"} {
 		path := filepath.Join(t.TempDir(), "account.info")
 		now := time.Now().Unix()
 		jwt := func(iat, exp int64) string {
@@ -343,8 +343,11 @@ func TestLongLivedSignInRefreshesBeforeExpiryAndBacksOff(t *testing.T) {
 		var calls atomic.Int32
 		mgr.client = &http.Client{Transport: refreshTransport(func(req *http.Request) (*http.Response, error) {
 			calls.Add(1)
-			if fail {
+			if result == "failed" {
 				return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header)}, nil
+			}
+			if result == "same" {
+				return refreshResponse(req, fmt.Sprintf(`{"code":0,"data":{"accessToken":%q,"expiresIn":2419200}}`, token)), nil
 			}
 			return refreshResponse(req, fmt.Sprintf(`{"code":0,"data":{"accessToken":%q,"refreshToken":%q,"expiresIn":2419200}}`, jwt(now, now+28*86400), jwt(now, now+30*86400))), nil
 		})}
@@ -356,10 +359,22 @@ func TestLongLivedSignInRefreshesBeforeExpiryAndBacksOff(t *testing.T) {
 		if calls.Load() != 1 {
 			t.Fatal("renewal not shared/backed off", calls.Load())
 		}
-		if !fail {
+		if result == "new" {
 			s, err := mgr.RawSession()
 			if err != nil || s.Auth["refreshExpiresAt"] != float64((now+30*86400)*1000) {
 				t.Fatal("new refresh expiry not used", s, err)
+			}
+		}
+		if result == "same" {
+			if err := mgr.KeepaliveErrorContext(t.Context()); err != nil {
+				t.Fatal("a valid unchanged token failed ordinary keepalive", err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || string(after) != string(raw) {
+				t.Fatal("unchanged credentials were persisted", err)
+			}
+			if err := mgr.RecoverChatAuthorization(t.Context(), "Bearer "+token); !errors.Is(err, errRefreshUnchanged) {
+				t.Fatal("rejected token would be reused", err)
 			}
 		}
 	}

@@ -524,7 +524,7 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 		if started {
 			if upstreamErr {
 				kind := ClassifyUpstream(ue.StatusCode, ue.Raw, ue.Header)
-				if kind == ErrEmptyText {
+				if kind == ErrEmptyText || kind == ErrModelState {
 					return acc, err
 				}
 				if kind == ErrModelProvider || kind == ErrModelRate {

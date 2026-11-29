@@ -97,7 +97,11 @@ func rejectionError(kind upstream.ErrKind, status int, code int64) error {
 	if code != 0 {
 		message += fmt.Sprintf("（上游 code=%d）", code)
 	}
-	return provider.NewAPIError(status, message, errorType)
+	e := provider.NewAPIError(status, message, errorType)
+	if kind == upstream.ErrModelPlan {
+		e.Body["error"].(map[string]any)["code"] = code
+	}
+	return e
 }
 
 func (r *Runtime) forceRefresh(ctx context.Context, id string, identity *auth.Auth) error {
@@ -216,5 +220,9 @@ func (r *Runtime) coolRejection(id, model string, identity *auth.Auth, kind upst
 		}
 		delete(values, oldest)
 	}
-	values[strings.ToLower(model)] = time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
+	until := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
+	if !identity.EnterpriseConsole && !upstream.IsIntlVariant(identity.Variant) {
+		until = now.Add(6 * time.Hour)
+	}
+	values[strings.ToLower(model)] = until
 }
