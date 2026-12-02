@@ -690,6 +690,41 @@ func TestMergedMetadataRetainsTierLimitsAndNativeAuthority(t *testing.T) {
 	}
 }
 
+func TestDiscoveryRetiresOnlyTheNamedTier(t *testing.T) {
+	client := &http.Client{Transport: fallbackTransport(func(r *http.Request) (*http.Response, error) {
+		body := "| Probe | `m` | `/v1/chat/completions` |"
+		if r.URL.Host == "models.invalid" {
+			body = `{"opencode":{"npm":"@ai-sdk/openai","models":{"m":{}}},"opencode-go":{"npm":"@ai-sdk/openai","models":{"m":{"status":"deprecated"}}}}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}, Request: r}, nil
+	})}
+	caps, err := FetchCapabilities(t.Context(), client, "https://models.invalid/catalog")
+	if err != nil || !caps.Metadata[TierGo]["m"].Deprecated || caps.Metadata[TierZen]["m"].Deprecated || caps.Protocols[TierZen]["m"] == "" {
+		t.Fatal(caps, err)
+	}
+	c := NewCatalog(TierGo, map[string]string{"m": "chat"})
+	c.ReplaceWithCapabilities([]string{"m"}, []string{"m"}, caps.Protocols, caps.Unsupported, caps.Metadata)
+	if route, err := c.Route("m", true, true, false); err != nil || len(route.KeyTiers) != 1 || route.KeyTiers[0] != TierZen {
+		t.Fatal("deprecated model remained available through override", route, err)
+	}
+	prices, err := decodeModelsDev([]byte(`{"opencode":{"models":{"m":{"status":"deprecated"}}},"opencode-go":{"models":{"m":{}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pricing := &PricingStore{models: prices}
+	if !pricing.deprecatedFor("m", TierZen) || pricing.deprecatedFor("m", TierGo) {
+		t.Fatal("models.dev retirement crossed tiers", prices)
+	}
+	c.setModelOrigins("https://opencode.ai/zen", "https://custom.invalid/go", "https://opencode.ai/inference")
+	if route, err := c.Route("m", true, true, false); err != nil || route.Tier != TierGo {
+		t.Fatal("official catalog disabled a custom endpoint", route, err)
+	}
+	c.rejectModel("m", TierGo, "")
+	if route, err := c.Route("m", true, true, false); err != nil || route.Tier != TierZen {
+		t.Fatal("custom endpoint rejection was ignored", route, err)
+	}
+}
+
 func TestDiscoveryUsesPublishedEffortsAndTierPrices(t *testing.T) {
 	var raw capabilityModel
 	if err := json.Unmarshal([]byte(`{"reasoning":true,"reasoning_options":[{"type":"toggle"},{"type":"effort","values":["low","high","high"]},{"type":"budget_tokens","min":1024}],"cost":{"input":0,"output":2,"cache_read":0,"cache_write":-1}}`), &raw); err != nil {

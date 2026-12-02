@@ -173,8 +173,9 @@ func routeDiscoveryCapabilities(out map[string]any, members []string, catalog ma
 	var def string
 	allOnly, allReasoning := true, true
 	for i, member := range members {
-		l, d, only, supported := discoveryReasoning(catalog[member])
-		n := discoveryNativeEndpoints(catalog[member])
+		entry := step5RouteEntry(catalog, member)
+		l, d, only, supported := discoveryReasoning(entry)
+		n := discoveryNativeEndpoints(entry)
 		allOnly = allOnly && only
 		allReasoning = allReasoning && supported != nil && *supported
 		if i == 0 {

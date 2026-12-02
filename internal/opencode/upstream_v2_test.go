@@ -297,6 +297,24 @@ func TestSubscriptionDeviceAuthorizationAndPersistence(t *testing.T) {
 		t.Fatal("credential file retained", err)
 	}
 }
+func TestSubscriptionRetirementDoesNotMoveToPaidZen(t *testing.T) {
+	cat := NewCatalog(TierGo, map[string]string{"m": "chat"})
+	cat.ReplaceWithCapabilities([]string{"m"}, nil, nil, nil, nil)
+	connection := subscriptionFixtureConnection()
+	rt := &Runtime{cfg: Config{Prefer: TierGo}, zenNodes: &nodePool{nodes: []*upstreamNode{{}}}, catalog: cat,
+		goSubscription: &subscriptionState{active: true, connection: connection}}
+	cat.rejectModel("m", TierGo, subscriptionUID(connection))
+	if route, err := rt.resolveRoute("m", provider.Caller{}); err == nil {
+		t.Fatal("retired subscription model switched to a paid tier", route)
+	}
+	if out := rt.subscriptionModels([]provider.CatalogModel{{ID: "opencode/m"}}, nil); len(out) != 0 {
+		t.Fatal("retired subscription model was published as paid", out)
+	}
+	if cat.subscriptionModelRejected("m", "another-subscription") {
+		t.Fatal("subscription retirement leaked across organizations")
+	}
+}
+
 func TestSubscriptionInvalidFileDoesNotEnableManualFallback(t *testing.T) {
 	rt := subscriptionTestRuntime(t, func(*http.Request) (*http.Response, error) { t.Fatal("unexpected upstream"); return nil, nil })
 	if err := os.WriteFile(rt.subscriptionPath(), []byte(`{"credential":"broken"}`), 0600); err != nil {

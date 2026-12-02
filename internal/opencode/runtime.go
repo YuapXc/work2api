@@ -161,6 +161,7 @@ func newConfigured(cfg Config, path string, logger *slog.Logger) (*Runtime, erro
 		pricing:    pricing,
 		ready:      true,
 	}
+	catalog.setModelOrigins(cfg.Upstream.Zen, cfg.Upstream.Go, rt.anonymousBase())
 
 	pricing.SetClientProvider(rt.healthyClients)
 

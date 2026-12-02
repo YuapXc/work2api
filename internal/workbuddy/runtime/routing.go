@@ -793,7 +793,13 @@ func ErrPoolExhausted(model string, tried map[string]bool) *apiError {
 func (o *Runtime) accountUnavailable(model string, allowed, tried map[string]bool) *apiError {
 	counts := map[string]int{}
 	now := nowSec()
-	for uid := range allowed {
+	earliest := math.Inf(1)
+	eligible := 0
+	for uid, permitted := range allowed {
+		if !permitted {
+			continue
+		}
+		eligible++
 		a := o.Pool.Get(uid)
 		reason := "unavailable"
 		switch {
@@ -807,16 +813,22 @@ func (o *Runtime) accountUnavailable(model string, allowed, tried map[string]boo
 			reason = "authorization_invalid"
 		case !a.CallableFor(o.ModelFree(a, model)):
 			reason = "quota_exhausted"
-		case o.ModelCooldownUntil(uid, model) > now:
-			reason = "model_cooldown"
-		case a.CooldownUntil > now:
-			reason = "account_cooldown"
+		default:
+			modelUntil := o.ModelCooldownUntil(uid, model)
+			if modelUntil > now {
+				reason = "model_cooldown"
+			} else if a.CooldownUntil > now {
+				reason = "account_cooldown"
+			}
+			if until := max(modelUntil, a.CooldownUntil); until > now {
+				earliest = min(earliest, until)
+			}
 		}
 		counts[reason]++
 	}
 	status, kind := 503, "account_unavailable"
 	cooldown := counts["model_cooldown"] + counts["account_cooldown"]
-	if len(tried) == 0 && cooldown > 0 && cooldown == len(allowed) {
+	if len(tried) == 0 && cooldown > 0 && cooldown == eligible {
 		status, kind = 429, "rate_limit_error"
 	}
 	parts := []string{}
@@ -830,6 +842,9 @@ func (o *Runtime) accountUnavailable(model string, allowed, tried map[string]boo
 		message += "（" + strings.Join(parts, "；") + "）"
 	}
 	result := errBody(status, message, kind)
+	if status == 429 && !math.IsInf(earliest, 0) {
+		result.RetryAfter = int(min(300, math.Ceil(earliest-now)))
+	}
 	if len(counts) > 0 {
 		if detail, ok := result.Body["error"].(map[string]any); ok {
 			detail["availability"] = counts

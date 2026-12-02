@@ -708,6 +708,11 @@ func decodeResponseRequest(data []byte) (map[string]any, error) {
 		if !slices.ContainsFunc(items, needsResponseArgument) {
 			return body, nil
 		}
+		// The ordinary decode already owns the history. Read raw arguments only
+		// for the items that need them instead of decoding that history again.
+		if patchResponseArguments(data, body, items) {
+			return body, nil
+		}
 	} else {
 		var numberErr *json.UnmarshalTypeError
 		if !errors.As(err, &numberErr) || !strings.HasPrefix(numberErr.Value, "number ") {
@@ -731,6 +736,62 @@ func decodeResponseRequest(data []byte) (map[string]any, error) {
 		values[i] = item.v
 	}
 	return responseFieldsWith(fields, "input", values)
+}
+
+func patchResponseArguments(data []byte, body map[string]any, items []any) bool {
+	for key := range body {
+		if key != "input" && strings.EqualFold(key, "input") {
+			return false
+		}
+	}
+	patch := struct {
+		Input responseArgumentList `json:"input"`
+	}{Input: responseArgumentList{items: items}}
+	if json.Unmarshal(data, &patch) != nil || len(patch.Input.values) != len(items) {
+		return false
+	}
+	for i, value := range patch.Input.values {
+		if value.wanted && value.raw == "" {
+			return false
+		}
+		if value.raw != "" {
+			items[i].(map[string]any)["arguments"] = value.raw
+		}
+	}
+	return true
+}
+
+type responseArgumentList struct {
+	items  []any
+	values []responseArgument
+}
+
+func (l *responseArgumentList) UnmarshalJSON(data []byte) error {
+	l.values = make([]responseArgument, len(l.items))
+	for i, item := range l.items {
+		l.values[i].wanted = needsResponseArgument(item)
+	}
+	// A duplicate input key is handled by the last value, as in map decoding.
+	if err := json.Unmarshal(data, &l.values); err != nil {
+		l.values = nil
+	}
+	return nil
+}
+
+type responseArgument struct {
+	wanted bool
+	raw    string
+}
+
+func (a *responseArgument) UnmarshalJSON(data []byte) error {
+	if a.wanted && len(data) > 0 && data[0] == '{' {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return err
+		}
+		a.raw = string(fields["arguments"])
+	}
+	return nil
 }
 
 type responseInputValue struct{ v any }

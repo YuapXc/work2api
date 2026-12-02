@@ -28,6 +28,11 @@ func upstreamReset(err error, now time.Time) (time.Time, bool) {
 	return time.Time{}, false
 }
 func setRetryHints(w http.ResponseWriter, err error) {
+	var apiErr *apiError
+	if errors.As(err, &apiErr) && apiErr.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(apiErr.RetryAfter))
+		return
+	}
 	now := time.Now().UTC()
 	if reset, ok := upstreamReset(err, now); ok {
 		seconds := int64(math.Ceil(reset.Sub(now).Seconds()))

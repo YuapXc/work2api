@@ -2070,6 +2070,30 @@ func TestPortableCallIDsAndLateInstructions(t *testing.T) {
 	}
 }
 
+func TestResponsesThinkingFitsMessagesDefault(t *testing.T) {
+	for _, tc := range []struct {
+		effort      string
+		limit, want int
+	}{
+		{"low", 0, 4096}, {"high", 0, 9192}, {"max", 0, 33768}, {"high", 9000, 9000}, {"high", 8192, 0},
+	} {
+		input := map[string]any{"model": "claude-test", "input": "hi", "reasoning": map[string]any{"effort": tc.effort}}
+		if tc.limit > 0 {
+			input["max_output_tokens"] = tc.limit
+		}
+		out, err := PrepareRequest(Responses, Anthropic, input, "")
+		if tc.want == 0 {
+			if err == nil || !strings.Contains(err.Error(), "max_output_tokens") {
+				t.Fatal("explicit limit was not preserved", out, err)
+			}
+			continue
+		}
+		if err != nil || jsonutil.IntAt(out, "max_tokens") != tc.want {
+			t.Fatal(tc, out, err)
+		}
+	}
+}
+
 func TestResponsesObjectArgumentsPreserveContract(t *testing.T) {
 	for _, value := range []any{map[string]any{"value": "keep", "large": json.Number("9007199254740993")}, `{"value":"keep","large":9007199254740993}`} {
 		input := map[string]any{"model": "m", "input": []any{map[string]any{"type": "function_call", "call_id": "a", "name": "echo", "arguments": value}, map[string]any{"type": "function_call_output", "call_id": "a", "output": "ok"}}}

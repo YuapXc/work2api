@@ -344,6 +344,30 @@ func TestLiveTraeProtocols(t *testing.T) {
 	call(protocol.Anthropic, request)
 }
 
+func TestStep5AliasUsesVisibleDomesticConsumerCatalog(t *testing.T) {
+	cn := &auth.Auth{Variant: "cn"}
+	enterprise := &auth.Auth{Variant: "cn", EnterpriseConsole: true}
+	r := &Runtime{accounts: map[string]*accountState{}}
+	for id, identity := range map[string]*auth.Auth{"personal": cn, "business": enterprise} {
+		r.accounts[id] = &accountState{Auth: identity, Enabled: true, Identities: map[string]*auth.Auth{"cn": identity},
+			Catalogs: map[string][]upstream.ModelInfo{"cn": {{ID: "step-5-preview", ConfigName: "step-5-preview", Name: "Step-5"}}}}
+	}
+	target, known, err := r.ResolveCatalogName(provider.ProtocolResponses, "trae/step-5", func(m, uid string) bool {
+		return m == "trae/step-5-preview" && uid == "personal"
+	})
+	if err != nil || !known || target != "trae/step-5-preview" {
+		t.Fatal(target, known, err)
+	}
+	target, known, err = r.ResolveCatalogName(provider.ProtocolResponses, "trae/step-5", func(_, uid string) bool { return uid == "business" })
+	if err != nil || known || target != "trae/step-5" {
+		t.Fatal("personal alias crossed account scope", target, known, err)
+	}
+	r.accounts["personal"].Catalogs["cn"] = append(r.accounts["personal"].Catalogs["cn"], upstream.ModelInfo{ID: "step-5"})
+	if target, known, _ = r.ResolveCatalogName(provider.ProtocolChat, "trae/step-5", nil); !known || target != "trae/step-5" {
+		t.Fatal("live model lost to legacy alias", target, known)
+	}
+}
+
 func TestAdminProjectionIncludesModelsAndStatus(t *testing.T) {
 	r := &Runtime{accounts: map[string]*accountState{"test": {Auth: &auth.Auth{Variant: "cn"}, Enabled: true, Models: []upstream.ModelInfo{{ID: "CaseSensitive-ID", Name: "Test model"}}}}}
 	data := r.AdminData(context.Background())

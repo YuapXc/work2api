@@ -36,6 +36,7 @@ type capabilityProvider struct {
 
 type capabilityModel struct {
 	ID               string                     `json:"id"`
+	Status           string                     `json:"status"`
 	Provider         *capabilityModelProvider   `json:"provider"`
 	Limit            *capabilityModelLimit      `json:"limit"`
 	Reasoning        bool                       `json:"reasoning"`
@@ -129,7 +130,9 @@ func FetchCapabilities(ctx context.Context, client *http.Client, endpoint string
 			} else {
 				result.Unsupported[tier][modelID] = true
 			}
-			result.Metadata[tier][modelID] = model.metadata()
+			metadata := model.metadata()
+			metadata.Deprecated = result.Metadata[tier][modelID].Deprecated || strings.EqualFold(strings.TrimSpace(model.Status), "deprecated")
+			result.Metadata[tier][modelID] = metadata
 		}
 	}
 	for _, doc := range []struct {

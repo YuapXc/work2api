@@ -2,15 +2,19 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"work2api/internal/core/protocol"
+	"work2api/internal/core/provider"
+	"work2api/internal/jsonutil"
 	"work2api/internal/streamwatch"
 )
 
@@ -108,6 +112,121 @@ func TestTierTransportFailurePreservesRealUpstreamError(t *testing.T) {
 		_ = resp.Body.Close()
 		if calls != 2 || resp.StatusCode != status || resp.Header.Get("Retry-After") != "37" || string(body) != `{"error":"busy"}` || !effective.Anonymous || uid != "opencode:anonymous" {
 			t.Fatalf("wrong retained response calls=%d status=%d route=%+v uid=%s body=%s", calls, resp.StatusCode, effective, uid, body)
+		}
+	}
+}
+
+func TestModelRetirementUsesOnlyEligibleTier(t *testing.T) {
+	transports, err := newTransportPool([]string{"direct"}, PerformanceConfig{}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transports.items[0].checking.Store(true)
+	var calls []string
+	transports.items[0].client = &http.Client{Transport: fallbackTransport(func(r *http.Request) (*http.Response, error) {
+		calls = append(calls, r.URL.Host)
+		status, body := 200, `{"choices":[{"message":{"content":"ok"}}]}`
+		if r.URL.Host == "go.invalid" {
+			status, body = 400, `{"error":{"message":"Model probe isn’t included in OpenCode Go. See the models list."}}`
+		}
+		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+	zen, _ := newNodePool([]string{"zen-key"}, transports, time.Second)
+	goNodes, _ := newNodePool([]string{"go-key-1", "go-key-2"}, transports, time.Second)
+	cat := NewCatalog(TierGo, map[string]string{"probe": "chat"})
+	cat.ReplaceWithCapabilities([]string{"probe"}, []string{"probe"}, nil, nil, nil)
+	rt := &Runtime{cfg: Config{Retry: RetryConfig{MaxAttempts: 4}}, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), transports: transports, zenNodes: zen, goNodes: goNodes, catalog: cat, goSubscription: &subscriptionState{}}
+	rt.cfg.Upstream.Go, rt.cfg.Upstream.Zen = "https://go.invalid", "https://zen.invalid"
+	route, err := cat.Route("probe", true, true, false)
+	if err != nil || route.Tier != TierGo {
+		t.Fatal(route, err)
+	}
+	body := []byte(`{"model":"probe","messages":[]}`)
+	resp, effective, used, err := rt.doUpstreamTiers(t.Context(), route, fixtureRouteBodies(map[Tier][]byte{TierZen: body, TierGo: body}), RequestIDs{Session: "probe"}, 0)
+	if err != nil || resp == nil || resp.StatusCode != 200 || effective.Tier != TierZen || used != 2 || strings.Join(calls, ",") != "go.invalid,zen.invalid" {
+		t.Fatal(effective, used, calls, err)
+	}
+	defer resp.Body.Close()
+	cat.ReplaceWithCapabilities([]string{"probe"}, []string{"probe"}, nil, nil, nil)
+	route, err = cat.Route("probe", true, true, false)
+	if err != nil || len(route.KeyTiers) != 1 || route.KeyTiers[0] != TierZen {
+		t.Fatal("stale catalog restored refused tier", route, err)
+	}
+	if routes, _ := cat.AvailableModels(false, true, false); len(routes) != 0 {
+		t.Fatal("refused model was published for Go", routes)
+	}
+	for _, tc := range []struct {
+		status  int
+		tier    Tier
+		message string
+		wanted  bool
+	}{
+		{410, TierZen, "Model probe has been deprecated. Use step-5 instead.", true},
+		{410, TierZen, "Model another has been deprecated.", false},
+		{410, TierZen, "Session has been retired", false},
+		{400, TierZen, "Model probe is not included in OpenCode Go.", false},
+		{400, TierGo, "Model probe is not included in OpenCode.", true},
+		{400, TierGo, "Model probe is not included in OpenCode GoTeam.", false},
+	} {
+		raw := `{"message":"` + tc.message + `"}`
+		reject := &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(raw))}
+		got := modelTierRejection(reject, tc.tier, "probe")
+		kept, _ := io.ReadAll(reject.Body)
+		_ = reject.Body.Close()
+		if got != tc.wanted || string(kept) != raw {
+			t.Fatal(tc, got, string(kept))
+		}
+	}
+}
+
+func TestRetiredModelDoesNotDisableAnotherZenLane(t *testing.T) {
+	const model = "probe-free"
+	old := NewCatalog(TierZen, map[string]string{model: "chat"})
+	old.ReplaceWithCapabilities([]string{model}, nil, nil, nil, nil)
+	old.rejectModel(model, TierZen, anonymousModelScope)
+	if route, err := old.Route(model, true, false, true); err != nil || route.Anonymous || len(route.KeyTiers) != 1 {
+		t.Fatal("anonymous rejection affected Zen keys", route, err)
+	}
+	old.rejectModel(model, TierZen, "")
+	current := NewCatalog(TierZen, map[string]string{model: "chat"})
+	current.CopyState(old)
+	current.clearModelRejections(TierZen, anonymousModelScope)
+	if route, err := current.Route(model, true, false, true); err != nil || !route.Anonymous || len(route.KeyTiers) != 0 {
+		t.Fatal("new endpoint inherited an unrelated rejection", route, err)
+	}
+}
+
+func TestResponsesThinkingBudgetReachesNativeMessages(t *testing.T) {
+	transports, err := newTransportPool([]string{"direct"}, PerformanceConfig{}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transports.items[0].checking.Store(true)
+	posts := 0
+	transports.items[0].client = &http.Client{Transport: fallbackTransport(func(r *http.Request) (*http.Response, error) {
+		posts++
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || r.URL.Path != "/v1/messages" ||
+			jsonutil.IntAt(payload, "thinking", "budget_tokens") != 8192 || jsonutil.IntAt(payload, "max_tokens") != 9192 {
+			t.Fatalf("invalid Messages request: path=%s body=%v err=%v", r.URL.Path, payload, err)
+		}
+		body := `{"id":"msg_fixture","type":"message","role":"assistant","model":"claude-fixture","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}`
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+	zen, _ := newNodePool([]string{"fixture-key"}, transports, time.Second)
+	cfg := Config{Retry: RetryConfig{MaxAttempts: 1, TimeoutSeconds: 5}}
+	cfg.Upstream.Zen = "https://zen.invalid"
+	rt := &Runtime{cfg: cfg, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), transports: transports, zenNodes: zen, goNodes: &nodePool{}, catalog: NewCatalog(TierZen, map[string]string{"claude-fixture": "anthropic"}), goSubscription: &subscriptionState{}, ready: true}
+	for _, max := range []int{0, 8192} {
+		payload := map[string]any{"model": "opencode/claude-fixture", "input": "Reply OK", "reasoning": map[string]any{"effort": "high"}}
+		if max > 0 {
+			payload["max_output_tokens"] = max
+		}
+		w := httptest.NewRecorder()
+		_, err := rt.Serve(t.Context(), provider.ServeRequest{Protocol: provider.ProtocolResponses, Writer: w, Payload: payload})
+		if err != nil || posts != 1 || max == 0 && (w.Code != 200 || !strings.Contains(w.Body.String(), `"text":"OK"`)) ||
+			max > 0 && (w.Code != 400 || !strings.Contains(w.Body.String(), "max_output_tokens")) {
+			t.Fatalf("limit=%d status=%d posts=%d body=%s err=%v", max, w.Code, posts, w.Body, err)
 		}
 	}
 }

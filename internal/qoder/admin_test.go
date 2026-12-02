@@ -196,6 +196,17 @@ func TestCatalogNameResolvesOnlyOneVisiblePhysicalModel(t *testing.T) {
 	if key, _, err := r.ResolveCatalogName(provider.ProtocolAnthropic, "qoder/Qwen4-Max-Preview", nil); err != nil || key != "qoder/manual" {
 		t.Fatal(key, err)
 	}
+	add("fresh-step", "jmodel", "Step-5")
+	if key, known, err := r.ResolveCatalogName(provider.ProtocolResponses, "qoder/hmodel", visible); err != nil || known || key != "qoder/hmodel" {
+		t.Fatal("replacement escaped scope", key, known, err)
+	}
+	if key, known, err := r.ResolveCatalogName(provider.ProtocolResponses, "qoder/hmodel", nil); err != nil || !known || key != "qoder/jmodel" {
+		t.Fatal("old physical key did not follow Step-5", key, known, err)
+	}
+	add("old-step", "hmodel", "HungerG")
+	if key, known, err := r.ResolveCatalogName(provider.ProtocolResponses, "qoder/hmodel", nil); err != nil || !known || key != "qoder/hmodel" {
+		t.Fatal("live old key lost to the alias", key, known, err)
+	}
 }
 
 func TestQuotaEntryIncludesEveryCreditBucket(t *testing.T) {

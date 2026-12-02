@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -633,6 +634,7 @@ func (r *Runtime) ResolveCatalogName(proto provider.Protocol, model string, visi
 	}
 	key, name := strings.ToLower(bare), bridge.DisplayNameKey(bare)
 	var target string
+	step5Replacement := false
 	ambiguous, haveLowerKey := false, false
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -640,10 +642,14 @@ func (r *Runtime) ResolveCatalogName(proto provider.Protocol, model string, visi
 		if snap.generation != r.bridgeGeneration[snap.accountID] {
 			continue
 		}
-		if snap.models[bare] {
+		legacyVisible := key != "hmodel" || visible == nil || visible(runtimePrefix+key, PortalAccountUID(snap.accountID))
+		if snap.models[bare] && legacyVisible {
 			return runtimePrefix + bare, true, nil
 		}
-		haveLowerKey = haveLowerKey || snap.models[key]
+		haveLowerKey = haveLowerKey || snap.models[key] && legacyVisible
+		if key == "hmodel" && slices.Contains(snap.names["step5"], "jmodel") && (visible == nil || visible(runtimePrefix+"jmodel", PortalAccountUID(snap.accountID))) {
+			step5Replacement = true
+		}
 		for _, matched := range snap.names[name] {
 			if visible != nil && !visible(runtimePrefix+matched, PortalAccountUID(snap.accountID)) {
 				continue
@@ -663,6 +669,9 @@ func (r *Runtime) ResolveCatalogName(proto provider.Protocol, model string, visi
 	}
 	if target != "" {
 		return runtimePrefix + target, true, nil
+	}
+	if step5Replacement {
+		return runtimePrefix + "jmodel", true, nil
 	}
 	if target := bridge.BuiltinModelAlias(bare); target != "" {
 		return runtimePrefix + target, true, nil

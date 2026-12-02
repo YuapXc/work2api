@@ -332,6 +332,33 @@ func (r *Runtime) Models(context.Context) []provider.CatalogModel {
 	return r.modelsLocked(nil)
 }
 
+func (r *Runtime) ResolveCatalogName(_ provider.Protocol, model string, visible func(string, string) bool) (string, bool, error) {
+	if model != "trae/step-5" {
+		return model, false, nil
+	}
+	const legacy = "trae/step-5-preview"
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	found := false
+	for id, account := range r.accounts {
+		if !account.Enabled {
+			continue
+		}
+		if identity, _ := account.modelIdentity("step-5"); identity != nil && (visible == nil || visible(model, id)) {
+			return model, true, nil
+		}
+		if identity, _ := account.modelIdentityFor("step-5-preview", false, func(a *auth.Auth) bool {
+			return !a.EnterpriseConsole && !upstream.IsIntlVariant(a.Variant)
+		}); identity != nil && (visible == nil || visible(legacy, id)) {
+			found = true
+		}
+	}
+	if found {
+		return legacy, true, nil
+	}
+	return model, false, nil
+}
+
 func (r *Runtime) modelsLocked(requested map[string]bool) []provider.CatalogModel {
 	maxMode := r.maxModeEnabled()
 	merged := map[string]provider.CatalogModel{}

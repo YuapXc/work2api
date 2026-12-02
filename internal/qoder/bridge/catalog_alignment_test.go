@@ -24,6 +24,14 @@ func TestAppSceneEnrichesWithoutOverridingPrimary(t *testing.T) {
 	}
 }
 
+func TestStep5NamesResolveToExistingPhysicalModel(t *testing.T) {
+	for _, name := range []string{"Step-5", "Step-5-Preview", "HungerG"} {
+		if got := BuiltinModelAlias(name); got != "jmodel" {
+			t.Fatalf("%s mapped to %q", name, got)
+		}
+	}
+}
+
 func TestContextTiersUseDeterministicDefaults(t *testing.T) {
 	var raw map[string]any
 	json.Unmarshal([]byte(`{"assistant":[{"key":"m","enable":true,"context_config":{"1M":{"token_count":1000000},"200K":{"token_count":200000,"is_default":true},"400K":{"token_count":400000}}}]}`), &raw)

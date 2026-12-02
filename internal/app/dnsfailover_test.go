@@ -1540,6 +1540,7 @@ func TestUnavailableAccountReasonsAreScopedAndNotAuthenticationFailures(t *testi
 				o.wb.Pool.SetCredits(a.UID, &zero, &zero, nil, nil)
 			case "model_cooldown":
 				o.wb.Cooldowns[a.UID+"|test-model"] = wbruntime.CooldownEntry{Until: float64(time.Now().Unix() + 60)}
+				o.wb.Pool.OnFailure(a.UID, 120)
 				want = 429
 			case "account_cooldown":
 				o.wb.Pool.OnFailure(a.UID, 60)
@@ -1552,6 +1553,10 @@ func TestUnavailableAccountReasonsAreScopedAndNotAuthenticationFailures(t *testi
 				t.Helper()
 				if e == nil || e.Status != want {
 					t.Fatal("wrong unavailable status", e, want)
+				}
+				if reason == "model_cooldown" && (e.RetryAfter < 115 || e.RetryAfter > 120) ||
+					reason == "account_cooldown" && (e.RetryAfter < 55 || e.RetryAfter > 60) || want != 429 && e.RetryAfter != 0 {
+					t.Fatal("wrong cooldown retry hint", e.RetryAfter)
 				}
 				raw, _ := json.Marshal(e.Body)
 				if strings.Contains(string(raw), a.UID) || strings.Contains(string(raw), "共享池") || strings.Contains(string(raw), "auth_error") {

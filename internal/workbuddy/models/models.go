@@ -164,6 +164,24 @@ func (r *Registry) CachedModel(model string) (map[string]any, bool) {
 	return cloneMap(entry), true
 }
 
+func (r *Registry) ResolveStep5(model string) string {
+	if model != "step-5-preview" && model != "step-5" {
+		return model
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.modelLocked(model) != nil {
+		return model
+	}
+	if model == "step-5-preview" && r.modelLocked("step-5") != nil {
+		return "step-5"
+	}
+	if model == "step-5" && r.modelLocked("step-5-preview") != nil {
+		return "step-5-preview"
+	}
+	return model
+}
+
 func (r *Registry) modelLocked(model string) map[string]any {
 	if r.modelIndex == nil {
 		r.modelIndex = make(map[string]map[string]any, len(r.models))

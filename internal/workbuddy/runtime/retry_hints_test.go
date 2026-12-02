@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"testing"
 	"time"
+	"work2api/internal/core/provider"
 	"work2api/internal/workbuddy/upstream"
 )
 
@@ -32,6 +33,16 @@ func TestRetryHintsAreUpstreamEvidenceOnly(t *testing.T) {
 				t.Fatal(w.Header())
 			}
 		}
+	}
+}
+
+func TestPoolCooldownResponseCarriesRetryAfter(t *testing.T) {
+	w := httptest.NewRecorder()
+	e := provider.NewAPIError(429, "pool cooling", "rate_limit_error")
+	e.RetryAfter = 37
+	writeAPIErr(w, e)
+	if w.Code != 429 || w.Header().Get("Retry-After") != "37" || w.Header().Get("X-RateLimit-Reset") != "" {
+		t.Fatal(w.Code, w.Header())
 	}
 }
 

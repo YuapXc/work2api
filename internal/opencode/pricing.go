@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -27,14 +28,15 @@ const (
 )
 
 type Price struct {
-	ID         string               `json:"id"`
-	Input      *float64             `json:"input_cost,omitempty"`
-	Output     *float64             `json:"output_cost,omitempty"`
-	CacheRead  *float64             `json:"cache_read_cost,omitempty"`
-	CacheWrite *float64             `json:"cache_write_cost,omitempty"`
-	SourceTier Tier                 `json:"source_tier,omitempty"`
-	Limits     map[Tier]ModelLimits `json:"limits,omitempty"`
-	Deprecated bool                 `json:"deprecated"`
+	ID              string               `json:"id"`
+	Input           *float64             `json:"input_cost,omitempty"`
+	Output          *float64             `json:"output_cost,omitempty"`
+	CacheRead       *float64             `json:"cache_read_cost,omitempty"`
+	CacheWrite      *float64             `json:"cache_write_cost,omitempty"`
+	SourceTier      Tier                 `json:"source_tier,omitempty"`
+	Limits          map[Tier]ModelLimits `json:"limits,omitempty"`
+	Deprecated      bool                 `json:"deprecated"`
+	DeprecatedTiers map[Tier]bool        `json:"deprecated_tiers,omitempty"`
 }
 type ModelLimits struct {
 	ContextWindow int `json:"context_window,omitempty"`
@@ -261,7 +263,15 @@ func (store *PricingStore) Price(model string) (Price, bool) {
 		}
 		price.Limits = limits
 	}
+	price.DeprecatedTiers = maps.Clone(price.DeprecatedTiers)
 	return price, ok
+}
+
+func (store *PricingStore) deprecatedFor(model string, tier Tier) bool {
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	p := store.models[model]
+	return p.DeprecatedTiers[tier] || p.SourceTier == tier && p.Deprecated
 }
 
 func (store *PricingStore) Snapshot() MetadataSnapshot {
@@ -344,13 +354,19 @@ func decodeModelsDev(data []byte) (map[string]Price, error) {
 			limit := jsonutil.MapAt(model, "limit")
 			price, exists := result[modelID]
 			if !exists || price.SourceTier == TierGo && tier == TierZen {
-				price = Price{ID: modelID, Input: numberPointer(cost, "input"), Output: numberPointer(cost, "output"), CacheRead: numberPointer(cost, "cache_read"), CacheWrite: numberPointer(cost, "cache_write"), Deprecated: metadataDeprecated(model), SourceTier: tier, Limits: price.Limits}
+				price = Price{ID: modelID, Input: numberPointer(cost, "input"), Output: numberPointer(cost, "output"), CacheRead: numberPointer(cost, "cache_read"), CacheWrite: numberPointer(cost, "cache_write"), Deprecated: metadataDeprecated(model), SourceTier: tier, Limits: price.Limits, DeprecatedTiers: price.DeprecatedTiers}
 			}
 			if price.Limits == nil {
 				price.Limits = make(map[Tier]ModelLimits)
 			}
 			if _, exists := price.Limits[tier]; !exists {
 				price.Limits[tier] = ModelLimits{max(0, jsonutil.IntAt(limit, "context")), max(0, jsonutil.IntAt(limit, "input")), max(0, jsonutil.IntAt(limit, "output"))}
+				if metadataDeprecated(model) {
+					if price.DeprecatedTiers == nil {
+						price.DeprecatedTiers = make(map[Tier]bool)
+					}
+					price.DeprecatedTiers[tier] = true
+				}
 			}
 			result[modelID] = price
 		}

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -401,11 +402,15 @@ func (rt *Runtime) resolveRoute(model string, caller provider.Caller) (Route, er
 		return base, nil
 	}
 	remote, ok := c.Routes[model]
-	if !ok || caller.UserID > 0 && !caller.AccountScope[subscriptionUID(c)] {
+	uid := subscriptionUID(c)
+	if !ok || caller.UserID > 0 && !caller.AccountScope[uid] {
 		return base, err
 	}
 	if err == nil && rt.cfg.Prefer == TierZen {
 		return base, nil
+	}
+	if rt.catalog.subscriptionModelRejected(model, uid) {
+		return Route{}, provider.NewAPIError(400, "该模型暂不可用于当前 Go 订阅", "model_unavailable")
 	}
 	return Route{ID: model, Tier: TierGo, Protocol: remote.Protocol, KeyTiers: []Tier{TierGo}}, nil
 }
@@ -415,23 +420,31 @@ func (rt *Runtime) subscriptionModels(base []provider.CatalogModel, requested ma
 	if !active || c == nil {
 		return base
 	}
+	uid := subscriptionUID(c)
+	if rt.cfg.Prefer != TierZen {
+		base = slices.DeleteFunc(base, func(m provider.CatalogModel) bool {
+			model := strings.TrimPrefix(m.ID, runtimePrefix)
+			_, servedBySubscription := c.Routes[model]
+			return servedBySubscription && !rt.catalog.IsFreeModel(model) && rt.catalog.subscriptionModelRejected(model, uid)
+		})
+	}
 	indexes := make(map[string]int, len(base))
 	for i, m := range base {
 		indexes[m.ID] = i
 	}
 	for model, route := range c.Routes {
 		id := runtimePrefix + model
-		if requested != nil && !requested[id] {
+		if requested != nil && !requested[id] || rt.catalog.subscriptionModelRejected(model, uid) {
 			continue
 		}
 		if i, exists := indexes[id]; exists {
 			old, _ := base[i].Extra["account_uids"].([]string)
-			base[i].Extra["account_uids"] = append(old, subscriptionUID(c))
+			base[i].Extra["account_uids"] = append(old, uid)
 			continue
 		}
 		md := rt.catalog.MetadataForTier(model, TierGo)
 		base = append(base, provider.CatalogModel{ID: id, Name: model, Vision: hasImageModality(md.InputModalities), Modalities: md.InputModalities, Context: md.ContextWindow, MaxOutput: md.MaxOutput,
-			Extra: map[string]any{"account_uids": []string{subscriptionUID(c)}, "tier": "go", "native_protocol": string(route.Protocol), "free": false, "upstream_free": false, "pricing_known": false, "subscription": true, "reasoning": md.Reasoning, "tool_call": md.ToolCall, "structured_output": md.StructuredOutput}})
+			Extra: map[string]any{"account_uids": []string{uid}, "tier": "go", "native_protocol": string(route.Protocol), "free": false, "upstream_free": false, "pricing_known": false, "subscription": true, "reasoning": md.Reasoning, "tool_call": md.ToolCall, "structured_output": md.StructuredOutput}})
 	}
 	sort.Slice(base, func(i, j int) bool { return base[i].ID < base[j].ID })
 	return base
@@ -548,6 +561,9 @@ func (rt *Runtime) doSubscriptionUpstream(ctx context.Context, route Route, bodi
 			rt.markSubscriptionUnauthorized(c)
 		}
 		if resp != nil {
+			if err == nil && modelTierRejection(resp, TierGo, remote.ModelID) {
+				rt.catalog.rejectModel(route.ID, TierGo, uid)
+			}
 			sanitizeSubscriptionResponse(resp, c.Credential, initialCredential)
 		}
 		if err != nil {

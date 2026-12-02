@@ -22,10 +22,7 @@ func (o *Orchestrator) defaultModelAccessIn(settings map[string]string, excluded
 	policy := store.DefaultPolicy(settings)
 	aliases := parseModelAliases(settings["model_aliases"])
 	resolve := func(m string) string {
-		if v, ok := aliases[m]; ok {
-			m = v
-		}
-		return strings.TrimPrefix(m, "workbuddy/")
+		return o.resolveModelWithAliases(m, aliases)
 	}
 	defaults := map[string]bool{}
 	catalog := map[string]map[string]bool{}

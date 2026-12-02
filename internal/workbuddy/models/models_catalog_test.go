@@ -173,6 +173,18 @@ func TestCachedModelIndexRefreshAndSnapshot(t *testing.T) {
 	}
 }
 
+func TestStep5AliasFollowsCatalog(t *testing.T) {
+	for _, tc := range []struct{ listed, request, want string }{
+		{"step-5", "step-5-preview", "step-5"}, {"step-5-preview", "step-5", "step-5-preview"},
+		{"step-5", "step-5", "step-5"}, {"another-model", "step-5-preview", "step-5-preview"},
+	} {
+		r := &Registry{models: []map[string]any{{"id": tc.listed}}}
+		if got := r.ResolveStep5(tc.request); got != tc.want {
+			t.Fatal(tc, got)
+		}
+	}
+}
+
 func BenchmarkCatalogLookup(b *testing.B) {
 	r := &Registry{}
 	for i := 0; i < 300; i++ {

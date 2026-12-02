@@ -461,7 +461,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 }
-func writeAPIErr(w http.ResponseWriter, e *apiError) { writeJSON(w, e.Status, e.Body) }
+func writeAPIErr(w http.ResponseWriter, e *apiError) {
+	setRetryHints(w, e)
+	writeJSON(w, e.Status, e.Body)
+}
 func (o *Runtime) pickForCaller(p *provider.Caller, model, key string) (*pool.Account, *apiError) {
 	if p != nil && (p.UserID > 0 || p.TestAccount != "") {
 		return o.PickAccountExcludingIn(model, key, nil, p.AccountScope)

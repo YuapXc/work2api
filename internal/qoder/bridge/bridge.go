@@ -978,7 +978,7 @@ func DisplayNameKey(name string) string {
 var upstreamDisplayAliases = map[string]string{
 	"qwen4maxpreview": "qmodel_latest", "qwen4max": "qmodel_latest",
 	"qwen3.8max": "qmodel_38max", "qwen3.8maxpreview": "qmodel_38max", "qwen3.8flash": "qfmodel",
-	"step5preview": "jmodel", "step5": "jmodel",
+	"step5preview": "jmodel", "step5": "jmodel", "hungerg": "jmodel",
 	"deepseekv4pro": "dmodel", "deepseekflash": "dfmodel",
 	"glm5.4": "gmodel_latest", "glm5.3": "gmodel", "glm5.3flash": "gfmodel",
 	"kimik3.1pro": "kmodel_latest", "kimik2.8preview": "kmodel", "minimaxm3.1flash": "mmodel",

@@ -2520,6 +2520,33 @@ func TestRouteVisionReflectsAuthorizedCapableMembers(t *testing.T) {
 	}
 }
 
+func TestStep5RouteKeepsLegacyGrantAndRealCatalog(t *testing.T) {
+	o, _ := newDNSFailoverOrch(t, &failingUpstream{})
+	o.wb.Catalog = models.NewWithCatalogClient(o.wb.Pool, o.db, &http.Client{Transport: mediaAppTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Request: r, Body: io.NopCloser(strings.NewReader(`{"data":{"models":[{"id":"step-5","name":"Step-5"}],"agents":[{"name":"cli","models":["step-5"]}]}}`))}, nil
+	})})
+	o.wb.Catalog.Refresh()
+	s := NewServer(o)
+	legacy, live := "workbuddy/step-5-preview", "workbuddy/step-5"
+	route := store.ModelRoute{Model: "combined", Name: "Combined", Enabled: true, Members: []string{legacy, live}}
+	catalog := s.physicalCatalogForMembers(route.Members)
+	app, err := o.db.CreateApp("legacy-step", "hash-legacy-step", "", "", "", `["workbuddy/step-5-preview"]`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	members, fault := s.routeCandidatesIn(&Principal{AppID: app, AllowedModels: []string{legacy}}, route, nil, catalog)
+	if fault != nil || len(members) != 1 || members[0] != legacy || routeCatalogEntry(route, members, catalog) == nil || o.resolveModel(legacy) != "step-5" {
+		t.Fatal(members, fault, catalog)
+	}
+	if members, _ := s.routeCandidatesIn(&Principal{}, route, nil, catalog); len(members) != 1 {
+		t.Fatal("resolved alias would send twice", members)
+	}
+	defaults, _ := o.defaultModelAccessIn(map[string]string{"portal_model_policy": `{"mode":"manual","include":["step-5"],"exclude":["step-5-preview"]}`}, nil, nil, []string{legacy})
+	if defaults["step-5"] {
+		t.Fatal("renaming bypassed the legacy exclusion")
+	}
+}
+
 func TestRouteEmptyReplyGateNeverReplaysOutput(t *testing.T) {
 	for _, tc := range []struct {
 		name, body    string
@@ -2658,6 +2685,12 @@ func TestResponseObjectArgumentsKeepWireNumbers(t *testing.T) {
 	items := out["input"].([]any)
 	if items[0] != nil || items[1] != "hello" || items[2].(map[string]any)["arguments"].(map[string]any)["x"] != 3.0 || items[3].(map[string]any)["arguments"] != `[2.0, false]` {
 		t.Fatal("unrelated item or arguments changed", items)
+	}
+	for _, prefix := range []string{`"input":[{"type":"function_call","arguments":{"wrong":1}}],`, `"input":null,`, `"Input":[{"type":"function_call","arguments":{"wrong":1}}],`} {
+		out, err := decodeResponseRequest([]byte(`{` + prefix + `"input":[{"arguments": {"n":9007199254740993, "why":2.0},"type":"function_call"}]}`))
+		if err != nil || out["input"].([]any)[0].(map[string]any)["arguments"] != `{"n":9007199254740993, "why":2.0}` {
+			t.Fatal("wrong input value or wire arguments", out, err)
+		}
 	}
 	for _, invalid := range []string{mixed + ` {}`, `{"temperature":1e400,"input":[{"type":"function_call","arguments":{}}]}`} {
 		if _, err := decodeResponseRequest([]byte(invalid)); err == nil {

@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"work2api/internal/jsonutil"
@@ -139,7 +140,18 @@ func ConvertRequest(from, to Protocol, input map[string]any) (map[string]any, er
 	if err != nil {
 		return nil, err
 	}
-	return encodeBridgeRequest(to, request)
+	out, err := encodeBridgeRequest(to, request)
+	if err == nil && from == Responses && to == Anthropic {
+		thinking, _ := out["thinking"].(map[string]any)
+		budget := jsonutil.IntAt(thinking, "budget_tokens")
+		if thinking["type"] == "enabled" && budget > 0 && jsonutil.IntAt(out, "max_tokens") <= budget {
+			if request.MaxTokens != nil {
+				return nil, fmt.Errorf("max_output_tokens must exceed the thinking budget of %d for this Messages endpoint", budget)
+			}
+			out["max_tokens"] = budget + 1000
+		}
+	}
+	return out, err
 }
 
 // A foreign protocol cannot resolve an upstream-owned response identifier.

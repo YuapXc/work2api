@@ -254,10 +254,7 @@ func (o *Orchestrator) attachPortalScopeForModels(p *Principal, models []string)
 	defaults, catalog := o.defaultModelAccessIn(settings, excluded, nil, models)
 	aliases := parseModelAliases(settings["model_aliases"])
 	resolve := func(model string) string {
-		if real, ok := aliases[model]; ok {
-			model = real
-		}
-		return strings.TrimPrefix(model, "workbuddy/")
+		return o.resolveModelWithAliases(model, aliases)
 	}
 	grantsByModel := make(map[string][]store.ModelGrant, len(grants))
 	for _, grant := range grants {
@@ -501,18 +498,26 @@ func (s *Server) catalogNameVisibility(p *Principal, requested string) func(stri
 		return func(id, _ string) bool { return modelAllowed(p, requested, id) }
 	}
 	var fixed map[string]bool
-	if p.ModelPolicy != "follow" {
-		settings, _ := s.o.db.GetSettings()
-		aliases := parseModelAliases(settings["model_aliases"])
-		fixed = make(map[string]bool, len(p.AllowedModels))
-		for _, id := range p.AllowedModels {
-			if target, ok := aliases[id]; ok {
-				id = target
-			}
-			fixed[strings.TrimPrefix(id, "workbuddy/")] = true
+	return func(id, uid string) bool {
+		if !p.ModelScopes[id][uid] {
+			return false
 		}
+		if p.ModelPolicy == "follow" {
+			return true
+		}
+		if fixed == nil {
+			settings, _ := s.o.db.GetSettings()
+			aliases := parseModelAliases(settings["model_aliases"])
+			fixed = make(map[string]bool, len(p.AllowedModels))
+			for _, allowed := range p.AllowedModels {
+				if target, ok := aliases[allowed]; ok {
+					allowed = target
+				}
+				fixed[strings.TrimPrefix(allowed, "workbuddy/")] = true
+			}
+		}
+		return fixed[id]
 	}
-	return func(id, uid string) bool { return p.ModelScopes[id][uid] && (fixed == nil || fixed[id]) }
 }
 
 func (o *Orchestrator) limiter(uid string) *ratelimit.Limiter {
@@ -572,11 +577,18 @@ func (o *Orchestrator) expiryWindowDays() float64 { return o.wb.ExpiryWindowDays
 
 func (o *Orchestrator) resolveModel(model string) string {
 	s, _ := o.db.GetSettings()
-	aliases := parseModelAliases(s["model_aliases"])
+	return o.resolveModelWithAliases(model, parseModelAliases(s["model_aliases"]))
+}
+
+func (o *Orchestrator) resolveModelWithAliases(model string, aliases map[string]string) string {
 	if real, ok := aliases[model]; ok {
-		return strings.TrimPrefix(real, "workbuddy/")
+		model = real
 	}
-	return strings.TrimPrefix(model, "workbuddy/")
+	model = strings.TrimPrefix(model, "workbuddy/")
+	if o.wb != nil && o.wb.Catalog != nil {
+		return o.wb.Catalog.ResolveStep5(model)
+	}
+	return model
 }
 
 func (o *Orchestrator) enhanceBody(body map[string]any) map[string]any {

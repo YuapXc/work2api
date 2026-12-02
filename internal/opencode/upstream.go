@@ -327,6 +327,10 @@ func (rt *Runtime) doAnonymousUpstream(ctx context.Context, route Route, bodies 
 		if ctx.Err() != nil {
 			return nil, ctx.Err(), attempts
 		}
+		if err == nil && modelTierRejection(resp, TierZen, route.ID) {
+			rt.catalog.rejectModel(route.ID, TierZen, anonymousModelScope)
+			return resp, nil, attempts
+		}
 		if err == nil && deterministicRequestRejection(resp) {
 			// A malformed/oversized request says nothing about this exit's health.
 			return resp, nil, attempts
@@ -580,6 +584,10 @@ func (rt *Runtime) doKeyUpstream(ctx context.Context, route Route, bodies routeB
 		if ctx.Err() != nil {
 			return nil, ctx.Err(), attempts
 		}
+		if err == nil && modelTierRejection(resp, route.Tier, route.ID) {
+			rt.catalog.rejectModel(route.ID, route.Tier, "")
+			return resp, nil, attempts
+		}
 		rt.observeKeyResult(ctx, nodes, node, proxy, baseURL, resp, err)
 		if err == nil && resp.StatusCode/100 == 2 {
 			return resp, nil, attempts
@@ -688,6 +696,35 @@ func isNonRetryableClientResponse(resp *http.Response, err error) bool {
 	return err == nil && resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests
 }
 
+func modelTierRejection(resp *http.Response, tier Tier, model string) bool {
+	if resp == nil || resp.Body == nil || (resp.StatusCode != http.StatusGone && (tier != TierGo || resp.StatusCode != http.StatusBadRequest)) {
+		return false
+	}
+	var envelope map[string]any
+	if !readRejectionPrefix(resp, &envelope) {
+		return false
+	}
+	message, _ := envelope["error"].(string)
+	if inner, ok := envelope["error"].(map[string]any); ok {
+		envelope = inner
+	}
+	message = strings.ToLower(strings.TrimSpace(jsonutil.FirstString(jsonutil.StringAt(envelope, "message"), jsonutil.StringAt(envelope, "msg"), message)))
+	name, rest, ok := strings.Cut(strings.TrimPrefix(message, "model "), " ")
+	if !strings.HasPrefix(message, "model ") || !ok || strings.Trim(name, "\"'`") != strings.ToLower(model) {
+		return false
+	}
+	if resp.StatusCode == http.StatusGone {
+		return strings.HasPrefix(rest, "has been deprecated") || strings.HasPrefix(rest, "has been retired")
+	}
+	for _, prefix := range []string{"isn't included in opencode", "isn’t included in opencode", "is not included in opencode"} {
+		if tail, ok := strings.CutPrefix(rest, prefix); ok {
+			tail = strings.TrimPrefix(tail, " go")
+			return tail == "" || strings.ContainsRune(".,:!;", rune(tail[0]))
+		}
+	}
+	return false
+}
+
 // Only explicit payload/context errors stop cross-tier fallback. In particular,
 // unknown 400s and model/tool availability can differ between tiers. Inspect a
 // bounded error prefix and replay it exactly; successful SSE is never buffered.
@@ -701,14 +738,8 @@ func deterministicRequestRejection(resp *http.Response) bool {
 	if (resp.StatusCode != 400 && resp.StatusCode != 422) || resp.Body == nil {
 		return false
 	}
-	original := resp.Body
-	prefix, err := io.ReadAll(io.LimitReader(original, 16<<10))
-	resp.Body = &replayedErrorBody{Reader: io.MultiReader(bytes.NewReader(prefix), original), Closer: original}
-	if err != nil {
-		return false
-	}
 	var envelope map[string]any
-	if json.Unmarshal(prefix, &envelope) != nil {
+	if !readRejectionPrefix(resp, &envelope) {
 		return false
 	}
 	if inner, ok := envelope["error"].(map[string]any); ok {
@@ -731,6 +762,13 @@ func deterministicRequestRejection(resp *http.Response) bool {
 		}
 	}
 	return false
+}
+
+func readRejectionPrefix(resp *http.Response, envelope *map[string]any) bool {
+	original := resp.Body
+	prefix, err := io.ReadAll(io.LimitReader(original, 16<<10))
+	resp.Body = &replayedErrorBody{Reader: io.MultiReader(bytes.NewReader(prefix), original), Closer: original}
+	return err == nil && json.Unmarshal(prefix, envelope) == nil
 }
 
 type replayedErrorBody struct {

@@ -80,6 +80,15 @@ func (rt *Runtime) SaveConfigDoc(patch map[string]any) error {
 	// that would send Responses/Anthropic models as Chat).
 	if rt.ready && rt.catalog != nil {
 		newRt.catalog.CopyState(rt.catalog)
+		if newRt.cfg.Upstream.Zen != rt.cfg.Upstream.Zen {
+			newRt.catalog.clearModelRejections(TierZen, "")
+		}
+		if newRt.cfg.Upstream.Go != rt.cfg.Upstream.Go {
+			newRt.catalog.clearModelRejections(TierGo, "")
+		}
+		if newRt.anonymousBase() != rt.anonymousBase() {
+			newRt.catalog.clearModelRejections(TierZen, anonymousModelScope)
+		}
 	}
 	newRt.subscriptionMu.Lock()
 	newRt.goSubscription = rt.subscription()

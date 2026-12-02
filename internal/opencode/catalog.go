@@ -2,6 +2,8 @@ package opencode
 
 import (
 	"fmt"
+	"maps"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -12,6 +14,7 @@ import (
 
 // Metadata carries per-model capability fields surfaced through the catalog.
 type Metadata struct {
+	Deprecated       bool              `json:"deprecated,omitempty"`
 	ContextWindow    int               `json:"context_window,omitempty"`
 	MaxInput         int               `json:"max_input,omitempty"`
 	MaxOutput        int               `json:"max_output,omitempty"`
@@ -71,6 +74,25 @@ type Catalog struct {
 	cacheSource     string
 	stale           bool
 	refreshAfter    time.Duration
+	rejected        map[rejectedModel]time.Time
+	customZen       bool
+	customGo        bool
+	customAnonymous bool
+}
+
+type rejectedModel struct {
+	model, scope string
+	tier         Tier
+}
+
+const anonymousModelScope = "anonymous"
+
+func (c *Catalog) setModelOrigins(zen, goBase, anonymous string) {
+	custom := func(raw string) bool {
+		base, err := url.Parse(raw)
+		return err != nil || base.Scheme != "https" || !strings.EqualFold(base.Hostname(), "opencode.ai")
+	}
+	c.customZen, c.customGo, c.customAnonymous = custom(zen), custom(goBase), custom(anonymous)
 }
 
 type CatalogSnapshot struct {
@@ -131,11 +153,13 @@ func (c *Catalog) CopyState(source *Catalog) {
 	updatedAt := source.updatedAt
 	cacheSource := source.cacheSource
 	stale := source.stale
+	rejected := maps.Clone(source.rejected)
 	source.mu.RUnlock()
 
 	c.mu.Lock()
 	c.zen, c.goModels, c.nativeProtocols, c.unsupported = zen, goModels, native, unsupported
 	c.modelMeta, c.updatedAt, c.cacheSource, c.stale = meta, updatedAt, cacheSource, stale
+	c.rejected = rejected
 	c.mu.Unlock()
 }
 
@@ -223,7 +247,7 @@ func (c *Catalog) Route(model string, hasZenKeys, hasGoKeys, hasAnonymous bool) 
 func (c *Catalog) routeLocked(model string, hasZenKeys, hasGoKeys, hasAnonymous bool) (Route, error) {
 	keyTiers := c.keyTierOrderLocked(model, hasZenKeys, hasGoKeys)
 	decision := c.anonymousDecision(model)
-	if hasAnonymous && decision.Allowed && (c.protocols[model] != "" || !c.unsupported[TierZen][model]) &&
+	if hasAnonymous && decision.Allowed && !c.modelRejectedLocked(model, TierZen, anonymousModelScope) && (c.protocols[model] != "" || !c.unsupported[TierZen][model]) &&
 		(len(c.zen) == 0 && len(c.goModels) == 0 || c.zen[model] || c.goModels[model]) {
 		protocols := c.protocolsForLocked(model, keyTiers, true)
 		return Route{ID: model, Tier: TierZen, Protocol: protocols[TierZen], Protocols: protocols, Anonymous: true, KeyTiers: keyTiers}, nil
@@ -261,9 +285,9 @@ func (c *Catalog) keyTierOrderLocked(model string, hasZenKeys, hasGoKeys bool) [
 	available := func(tier Tier) bool {
 		switch tier {
 		case TierZen:
-			return hasZenKeys && (catalogPending || c.zen[model]) && c.tierSupportedLocked(model, TierZen)
+			return hasZenKeys && (catalogPending || c.zen[model]) && c.tierSupportedLocked(model, TierZen) && !c.modelRejectedLocked(model, TierZen, "")
 		case TierGo:
-			return hasGoKeys && (catalogPending || c.goModels[model]) && c.tierSupportedLocked(model, TierGo)
+			return hasGoKeys && (catalogPending || c.goModels[model]) && c.tierSupportedLocked(model, TierGo) && !c.modelRejectedLocked(model, TierGo, "")
 		default:
 			return false
 		}
@@ -415,6 +439,59 @@ func (c *Catalog) tierSupportedLocked(model string, tier Tier) bool {
 		return true
 	}
 	return len(c.zen) == 0 && len(c.goModels) == 0
+}
+
+func (c *Catalog) modelRejectedLocked(model string, tier Tier, scope string) bool {
+	until, rejected := c.rejected[rejectedModel{model, scope, tier}]
+	if rejected && time.Now().Before(until) {
+		return true
+	}
+	if scope == anonymousModelScope && c.customAnonymous || scope == "" && (tier == TierZen && c.customZen || tier == TierGo && c.customGo) {
+		return false
+	}
+	return c.modelMeta[tier][model].Deprecated ||
+		c.pricing != nil && c.pricing.deprecatedFor(model, tier)
+}
+
+func (c *Catalog) subscriptionModelRejected(model, subscription string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.modelRejectedLocked(model, TierGo, subscription)
+}
+
+func (c *Catalog) rejectModel(model string, tier Tier, scope string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rejected == nil {
+		c.rejected = make(map[rejectedModel]time.Time)
+	}
+	now := time.Now()
+	for key, until := range c.rejected {
+		if !now.Before(until) {
+			delete(c.rejected, key)
+		}
+	}
+	if len(c.rejected) >= 512 {
+		var oldest rejectedModel
+		var deadline time.Time
+		for key, until := range c.rejected {
+			if deadline.IsZero() || until.Before(deadline) {
+				oldest, deadline = key, until
+			}
+		}
+		delete(c.rejected, oldest)
+	}
+	c.rejected[rejectedModel{model, scope, tier}] = now.Add(6 * time.Hour)
+}
+
+func (c *Catalog) clearModelRejections(tier Tier, scope string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key := range c.rejected {
+		if key.tier == tier && key.scope == scope {
+			delete(c.rejected, key)
+		}
+	}
 }
 
 func toSet(items []string) map[string]bool {

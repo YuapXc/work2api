@@ -28,6 +28,19 @@ func physicalModel(id string) string {
 	return id
 }
 
+func step5RouteEntry(catalog map[string]map[string]any, member string) map[string]any {
+	if entry := catalog[member]; entry != nil {
+		return entry
+	}
+	switch member {
+	case "workbuddy/step-5-preview":
+		return catalog["workbuddy/step-5"]
+	case "workbuddy/step-5":
+		return catalog["workbuddy/step-5-preview"]
+	}
+	return nil
+}
+
 func (o *Orchestrator) modelRoute(model string) (*store.ModelRoute, error) {
 	if o.db == nil {
 		return nil, nil
@@ -58,6 +71,9 @@ func (s *Server) physicalCatalogForMembers(members []string) map[string]map[stri
 	var runtimes []provider.Runtime
 	for _, member := range members {
 		selected[member] = true
+		if member == "workbuddy/step-5-preview" || member == "workbuddy/step-5" {
+			selected["workbuddy/step-5-preview"], selected["workbuddy/step-5"] = true, true
+		}
 		if rt, ok := s.o.runtimes.Resolve(member); ok && !channels[rt.Name()] {
 			channels[rt.Name()] = true
 			runtimes = append(runtimes, rt)
@@ -97,7 +113,7 @@ func routeCatalogEntry(route store.ModelRoute, members []string, catalog map[str
 	contextLimit, outputLimit := 0, 0
 	contextKnown, outputKnown := true, true
 	for _, member := range members {
-		m := catalog[member]
+		m := step5RouteEntry(catalog, member)
 		if m == nil || m["model_type"] == "image" || m["model_type"] == "video" || m["model_type"] == "audio" {
 			continue
 		}
@@ -168,10 +184,7 @@ func (s *Server) routeCandidatesWithFacts(p *Principal, route store.ModelRoute, 
 	}
 	aliases := parseModelAliases(settings["model_aliases"])
 	resolve := func(model string) string {
-		if real, ok := aliases[model]; ok {
-			model = real
-		}
-		return strings.TrimPrefix(model, "workbuddy/")
+		return s.o.resolveModelWithAliases(model, aliases)
 	}
 	if p.UserID > 0 {
 		for _, m := range parseJSONStringArray(settings["portal_disabled_models"]) {
@@ -194,6 +207,7 @@ func (s *Server) routeCandidatesWithFacts(p *Principal, route store.ModelRoute, 
 		}
 	}
 	out := []string{}
+	step5Members := map[string]bool{}
 	explicitMembers := map[string]bool{}
 	for _, allowed := range p.AllowedModels {
 		if allowed != route.Model {
@@ -201,11 +215,16 @@ func (s *Server) routeCandidatesWithFacts(p *Principal, route store.ModelRoute, 
 		}
 	}
 	for _, member := range route.Members {
-		entry := catalog[member]
+		entry := step5RouteEntry(catalog, member)
 		if entry == nil || entry["model_type"] == "image" || entry["model_type"] == "video" || entry["model_type"] == "audio" {
 			continue
 		}
 		resolved := resolve(member)
+		if catalog[member] == nil {
+			if physicalModel(resolved) != physicalModel(str2(entry["id"])) {
+				continue
+			}
+		}
 		rt, ok := s.o.runtimes.Resolve(resolved)
 		if !ok || !rt.Ready() {
 			continue
@@ -235,6 +254,12 @@ func (s *Server) routeCandidatesWithFacts(p *Principal, route store.ModelRoute, 
 			if facts.requestedOutput > max {
 				continue
 			}
+		}
+		if member == "workbuddy/step-5-preview" || member == "workbuddy/step-5" {
+			if step5Members[resolved] {
+				continue
+			}
+			step5Members[resolved] = true
 		}
 		out = append(out, member)
 	}
