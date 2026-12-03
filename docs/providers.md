@@ -35,6 +35,8 @@ Qoder 返回可查询的排队状态时，网关可等待放行后继续调用�
 
 官方匿名入口自动使用 `/inference`；自定义端点保持原地址，也可通过 `upstream.anonymous` 单独指定。可选的 `performance.attempt_timeout_seconds` 只限制连接至首次有效流事件的等待，默认不额外限制，流开始后沿用整次请求超时。
 
+配置官方 OpenCode Go Key 时，即使手动匿名开关关闭，目录也会列出 Zen 仍有效的免费文本模型。Zen 免费请求使用官方匿名入口和 `public` 凭据，Go 自有模型仍可用 Go Key 调用。免费入口仍受网关 Key 和账号范围限制。
+
 管理员可在账号页的 OpenCode 配置中使用官方设备授权登录 Go 订阅，并选择订阅所在组织。授权、续期和凭据保存由后端完成；配置重载无需重新登录。启用订阅登录时暂停手动 Go Key 备用，断开后恢复；订阅调用失败不会自动切换到按量付费通道。
 
 Go 订阅只发布官方授权返回的模型与接口，额度显示为未知，不推算剩余订阅量。凭据保存在 OpenCode 配置旁的 `.go-oauth.json` 文件中，在线备份会包含该文件。
@@ -46,6 +48,8 @@ Go 订阅只发布官方授权返回的模型与接口，额度显示为未知�
 ## Trae
 
 国内 IDE 与 Work/SOLO 分别授权、读取各自模型目录，同一上游用户共用账号归属和余额资源。国际版尚未接入。
+
+个人目录批量读取聊天、SOLO 和 Builder 模型，批量无条目时再分别读取。两次均无原始条目时保留该授权身份上一次成功的目录。调用使用选中条目所属的函数；开启 Max 时，目录明确给出的 `__max` 模型使用其所属函数和输出上限。
 
 个人目录仍使用 `step-5-preview` 时，可用 `trae/step-5` 调用，实际请求使用目录中的原模型 ID。
 
@@ -92,6 +96,8 @@ WorkBuddy 提前续期拿到相同的访问令牌时会延后再次尝试。凭�
 Qoder 目录按 [buddy-proxy 的视图合并规则](https://github.com/jsongo/buddy-proxy/commit/d174f2b) 补充上游系统模型，保留当前设备身份。部分视图失败且没有可展示的模型时，保留上次目录；所有视图均成功时接受空目录。调用明确返回 `billable:false` 时，日志记录实扣为零；其余依次读取 `credit`、`credits`、`original_credits`，缺失时保留未知。精确的 Kimi Code CLI 身份开场兼容参考 [buddy-proxy](https://github.com/jsongo/buddy-proxy/commit/30fa431)，只应用于首条系统消息，保留用户内容和工具结果。
 
 Qoder 的会话拒绝使用 `content_filter` 和业务码 `406`。尚未发出流式事件时返回 HTTP 400，排队心跳或其他事件已发出时则在流内返回同类错误。
+
+WorkBuddy、Qoder 和 Trae 在续期被明确拒绝后，会短暂重读本地凭据，允许接手其他进程刚写入的同一身份的新令牌。服务进程中已生效的续期如果暂时无法保存，会在下次使用时尝试补写。
 
 ### magpie-community/plugins 许可
 

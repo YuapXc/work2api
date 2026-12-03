@@ -2229,6 +2229,8 @@ func TestUnifiedRouteUsesExplicitProviderRejections(t *testing.T) {
 		{"workbuddy/test", 400, `{"error":{"message":"11133"}}`, false},
 		{"workbuddy/test", 403, `{"error":{"code":11133}}`, false},
 		{"trae/test", 403, `{"error":{"code":1005,"type":"model_unavailable"}}`, true},
+		{"trae/test", 400, `{"error":{"code":4001,"type":"model_unavailable"}}`, true},
+		{"trae/test", 400, `{"error":{"code":4001,"type":"invalid_request_error"}}`, false},
 		{"trae/test", 403, `{"error":{"code":1005,"type":"permission_error"}}`, false},
 		{"other/test", 403, `{"error":{"code":1005,"type":"model_unavailable"}}`, false},
 		{"other/test", 400, `{"error":{"code":11133}}`, false},
@@ -2250,13 +2252,18 @@ func TestUnifiedRouteFallbackAndNoReplayAfterOutput(t *testing.T) {
 		code    int
 	}{
 		{"retry-before-response", 503, false, 1, 200}, {"request-rejection", 400, false, 0, 400}, {"partial-output", 0, true, 0, 200}, {"empty-success", 0, false, 1, 200}, {"trae-plan-rejection", 403, false, 1, 200},
+		{"trae-model-rejection", 400, false, 1, 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, _ := newDNSFailoverOrch(t, &failingUpstream{})
 			first := &routeProtocolProbe{registryProbe: registryProbe{name: "first", prefix: "first/"}, status: tc.status, partial: tc.partial, empty: tc.name == "empty-success"}
-			if tc.name == "trae-plan-rejection" {
+			if tc.name == "trae-plan-rejection" || tc.name == "trae-model-rejection" {
 				first.registryProbe = registryProbe{name: "trae", prefix: "trae/"}
-				first.failure = map[string]any{"type": "model_unavailable", "code": 1005}
+				code := 1005
+				if tc.name == "trae-model-rejection" {
+					code = 4001
+				}
+				first.failure = map[string]any{"type": "model_unavailable", "code": code}
 			}
 			second := &routeProtocolProbe{registryProbe: registryProbe{name: "second", prefix: "second/"}}
 			if err := o.runtimes.Register(first); err != nil {

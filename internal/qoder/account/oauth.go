@@ -289,7 +289,15 @@ func fetchPlan(ctx context.Context, token string, ep Endpoints) string {
 	if err != nil {
 		return ""
 	} // Optional metadata must not invalidate a valid account.
-	return strGet(result, "plan_tier_name")
+	plan := strGet(result, "plan_tier_name")
+	if plan == "personal_standard" || plan == "" && strGet(result, "userType") == "personal_standard" {
+		return "Free"
+	}
+	return plan
+}
+
+func FetchPlanContext(ctx context.Context, token string, region Region) string {
+	return fetchPlan(ctx, token, GetEndpoints(region))
 }
 
 func pkce() (verifier, challenge string, err error) {

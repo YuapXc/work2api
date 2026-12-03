@@ -139,6 +139,8 @@ SystemOne 仅用于 OpenCode 目录标记为 `native_protocol=systemone` 的模�
 
 Chat 转 Messages 时，已发生回复或工具结果之后的系统／开发者提醒保留在原轮次，并以 `system-reminder` 内容表达；前导系统指令保留在顶层，避免后续提醒不断改变缓存前缀。原生 Chat 透传不提升或搬动这些消息。
 
+Qoder 支持读取 Chat 的 `response_format`、Responses 的 `text.format` 和 Messages 的 `output_config.format`。给定对象 JSON Schema 且没有启用客户端工具时，网关使用内部 `StructuredOutput` 工具，把参数作为回复正文。上游未调用该工具时保留原文字回复。其他结构化格式及自带工具的请求使用系统指令约束格式，保留客户端工具。
+
 
 ## WorkBuddy 语音
 

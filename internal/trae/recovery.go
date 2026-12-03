@@ -98,7 +98,7 @@ func rejectionError(kind upstream.ErrKind, status int, code int64) error {
 		message += fmt.Sprintf("（上游 code=%d）", code)
 	}
 	e := provider.NewAPIError(status, message, errorType)
-	if kind == upstream.ErrModelPlan {
+	if kind == upstream.ErrModelPlan || kind == upstream.ErrModelUnavailable {
 		e.Body["error"].(map[string]any)["code"] = code
 	}
 	return e

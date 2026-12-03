@@ -11,6 +11,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -598,6 +599,7 @@ func (r *Registry) fetchFromUpstreamContext(ctx context.Context) []fetchedModel 
 		}
 		out = append(out, fm)
 	}
+	labelAlikeModels(out)
 	// ensure "auto"
 	wbProfiles := map[string]struct{}{}
 	var wbUIDs []string
@@ -624,6 +626,39 @@ func (r *Registry) fetchFromUpstreamContext(ctx context.Context) []fetchedModel 
 		out = append([]fetchedModel{{id: "auto", entry: autoEntry, reasoning: map[string]any{"supportsReasoning": true, "onlyReasoning": true}}}, out...)
 	}
 	return out
+}
+
+func labelAlikeModels(models []fetchedModel) {
+	groups := map[string][]fetchedModel{}
+	for _, m := range models {
+		if name := str(m.entry["name"]); name != "" {
+			groups[name] = append(groups[name], m)
+		}
+	}
+	for name, group := range groups {
+		if len(group) < 2 {
+			continue
+		}
+		base := group[0].id
+		for _, candidate := range group {
+			if slices.ContainsFunc(group, func(other fetchedModel) bool {
+				return other.id != candidate.id && !strings.HasPrefix(other.id, candidate.id+"-")
+			}) {
+				continue
+			}
+			base = candidate.id
+			break
+		}
+		for _, m := range group {
+			if m.id != base {
+				suffix := m.id
+				if rest, ok := strings.CutPrefix(m.id, base+"-"); ok && rest != "" {
+					suffix = strings.ToUpper(rest)
+				}
+				m.entry["name"] = name + " (" + suffix + ")"
+			}
+		}
+	}
 }
 
 // RefreshAccount verifies only this account and merges its confirmed model IDs.

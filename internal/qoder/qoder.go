@@ -291,6 +291,13 @@ func (r *Runtime) bridgeFor(ctx context.Context, acct *account.Account, secret s
 		_ = json.Unmarshal([]byte(tmpl), &templateBase)
 
 		b, err := bridge.NewBridgeContext(ctx, secret, acct.Region, templateBase, acct.CheckinFingerprint)
+		if acct.AuthMode == "oauth" && !strings.HasPrefix(acct.ID, "qoder-local-") && qoderRenewalRefused(err) {
+			if renewed := newQoderSecret(ctx, acct.ID, secret); renewed != "" {
+				secret = renewed
+				key = sha256.Sum256([]byte(string(acct.Region) + "\x00" + secret))
+				b, err = bridge.NewBridgeContext(ctx, secret, acct.Region, templateBase, acct.CheckinFingerprint)
+			}
+		}
 		// Re-read native credentials before publishing; external imports may change
 		// the secret while the network initialization is in progress.
 		if err == nil && !strings.HasPrefix(acct.ID, "qoder-local-") {
@@ -802,6 +809,9 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (provide
 	if err := accountAllowed(ctx, acct.ID, permissionModel); err != nil {
 		writeServeError(req, err)
 		return provider.UsageReport{Status: "error", Error: err.Error()}, err
+	}
+	if !strings.HasPrefix(acct.ID, "qoder-local-") {
+		account.FlushPendingRenewal(acct.ID)
 	}
 	b, err := r.bridgeFor(ctx, acct, secret)
 	if err != nil && ctx.Err() == nil {

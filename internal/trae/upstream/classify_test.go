@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"work2api/internal/trae/auth"
 )
@@ -28,6 +30,94 @@ func TestClassifyLongContext5xxAsInputTooLarge(t *testing.T) {
 	}
 	if got := Classify(502, `{"error":"bad gateway"}`); got != ErrServer {
 		t.Fatalf("plain 502: got %v, want ErrServer", got)
+	}
+}
+
+func TestPersonalCatalogUsesBuilderAndPreservesWireFunction(t *testing.T) {
+	const entry = `{"config_name":"kuka","display_config":{"display_name":"Kuka"},"model_detail_list":[{"model_name":"kuka__dev","max_tokens":2048}]}`
+	for _, mode := range []string{"batch", "fallback", "empty", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			var individual atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					Function  string   `json:"function"`
+					Functions []string `json:"functions"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&request)
+				if strings.HasSuffix(r.URL.Path, "/batch_get_detail_param") {
+					if !slices.Equal(request.Functions, modelFunctions) {
+						t.Error("batch function order mismatch", request.Functions)
+					}
+					switch mode {
+					case "batch":
+						fmt.Fprint(w, `{"data":{"function_configs":[{"function":"builder_v3","config_info_list":[`+entry+`]}]}}`)
+					case "expired":
+						fmt.Fprint(w, `{"code":1001}`)
+					default:
+						fmt.Fprint(w, `{"function_configs":[{"function":"builder","config_info_list":[]}]}`)
+					}
+					return
+				}
+				individual.Add(1)
+				if mode == "fallback" && request.Function == "builder" {
+					fmt.Fprint(w, `{"config_info_list":[`+entry+`]}`)
+					return
+				}
+				fmt.Fprint(w, `{"config_info_list":[]}`)
+			}))
+			defer srv.Close()
+			c := New()
+			c.AgentHost = srv.URL
+			models, err := c.FetchModels(&auth.Auth{Variant: "cn", AccessToken: "fixture"})
+			if mode == "empty" || mode == "expired" {
+				if err == nil || len(models) != 0 || mode == "expired" && individual.Load() != 0 {
+					t.Fatal("empty/expired catalog accepted", models, err, individual.Load())
+				}
+				return
+			}
+			function := "builder_v3"
+			if mode == "fallback" {
+				function = "builder"
+			}
+			if err != nil || len(models) != 1 || models[0].Function != function || models[0].NativeModel != "kuka__dev" {
+				t.Fatal(models, err)
+			}
+			body, _ := PrepareBodyResolvedWithLimits([]byte(`{"model":"kuka","max_tokens":4096,"messages":[]}`), "cn", "kuka", models[0])
+			var wire map[string]any
+			if json.Unmarshal(body, &wire) != nil || wire["function"] != function || wire["model_name"] != "kuka__dev" || wire["config_name"] != "kuka" || wire["max_tokens"] != float64(2048) {
+				t.Fatal("catalog function or native model lost", string(body))
+			}
+		})
+	}
+}
+
+func TestPersonalMaxUsesFunctionFromMaxEntry(t *testing.T) {
+	const catalog = `{"function_configs":[
+		{"function":"chat_v3","config_info_list":[{"config_name":"kuka","display_config":{"display_name":"Kuka"},"context_window_tokens":{"dev":16000,"max":32000},"model_detail_list":[{"model_name":"kuka__dev","max_tokens":2048}]}]},
+		{"function":"builder_v3","config_info_list":[{"config_name":"kuka","display_config":{"display_name":"Kuka"},"model_detail_list":[{"model_name":"kuka__max","max_tokens":4096}]}]}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, catalog)
+	}))
+	defer srv.Close()
+	c := New()
+	c.AgentHost = srv.URL
+	models, err := c.FetchModels(&auth.Auth{Variant: "cn", AccessToken: "fixture"})
+	if err != nil || len(models) != 1 {
+		t.Fatal(models, err)
+	}
+	for _, enabled := range []bool{false, true} {
+		m := models[0].WithMaxMode(enabled)
+		fn, native, window, tokens := "chat_v3", "kuka__dev", int64(16000), float64(2048)
+		if enabled {
+			fn, native, window, tokens = "builder_v3", "kuka__max", 32000, 4096
+		}
+		body, _ := PrepareBodyResolvedWithLimits([]byte(`{"model":"kuka","messages":[]}`), "cn", "kuka", m)
+		var wire map[string]any
+		if json.Unmarshal(body, &wire) != nil || wire["function"] != fn || wire["model_name"] != native ||
+			wire["config_name"] != "kuka" || wire["max_tokens"] != tokens || (wire["is_max_mode"] == true) != enabled ||
+			m.EffectiveContextWindow() != window {
+			t.Fatal(enabled, string(body), m.EffectiveContextWindow())
+		}
 	}
 }
 

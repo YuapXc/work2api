@@ -91,6 +91,28 @@ func refreshResponse(r *http.Request, body string) *http.Response {
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: r}
 }
 
+func TestRefreshRefusalAdoptsOtherProcessToken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shared.info")
+	writeTestCredential(t, path, "expired")
+	m := NewManager(path)
+	var sends int
+	m.client = &http.Client{Transport: refreshTransport(func(r *http.Request) (*http.Response, error) {
+		sends++
+		doc := map[string]any{"auth": map[string]any{"accessToken": "new-access", "refreshToken": "new-refresh", "expiresAt": time.Now().Add(time.Hour).UnixMilli(), "domain": "www.workbuddy.cn"}, "account": map[string]any{"uid": "test"}}
+		raw, _ := json.Marshal(doc)
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Error(err)
+		}
+		resp := refreshResponse(r, "{}")
+		resp.StatusCode = 401
+		return resp, nil
+	})}
+	headers, err := m.GetChatHeadersContext(t.Context())
+	if err != nil || !strings.Contains(headers["Authorization"], "new-access") || sends != 1 {
+		t.Fatal("concurrent refresh not adopted", err, sends)
+	}
+}
+
 func TestRefreshSharedCancellationAndBackup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.info")
 	writeTestCredential(t, path, "old")

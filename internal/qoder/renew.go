@@ -63,6 +63,9 @@ func (r *Runtime) renewTokens(ctx context.Context) {
 func (r *Runtime) renewToken(ctx context.Context, a *account.Account) error {
 	leave := statebackup.Enter()
 	defer leave()
+	if account.FlushPendingRenewal(a.ID) {
+		return nil
+	}
 	old, e := account.GetSecret(a.ID)
 	if e != nil {
 		return e
@@ -82,6 +85,13 @@ func (r *Runtime) renewToken(ctx context.Context, a *account.Account) error {
 	}
 	result, e := exchangeRenewal(ctx, credential, mid, mt, typ, account.GetEndpoints(a.Region).JobTokenURL)
 	if e != nil && credential == rt && dt != "" && strings.HasPrefix(e.Error(), "HTTP 401 at jobToken") && ctx.Err() == nil {
+		if newQoderSecret(ctx, a.ID, old) != "" {
+			r.invalidateRenewedAccount(a.ID)
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		seed = cosy.FingerprintSeed("", dt)
 		if a.CheckinFingerprint == nil {
 			mid, mt, typ = cosy.DeriveMachineID(seed), cosy.DeriveMachineToken(seed), cosy.DeriveMachineType(seed)
@@ -89,6 +99,10 @@ func (r *Runtime) renewToken(ctx context.Context, a *account.Account) error {
 		result, e = exchangeRenewal(ctx, dt, mid, mt, typ, account.GetEndpoints(a.Region).JobTokenURL)
 	}
 	if e != nil {
+		if qoderRenewalRefused(e) && newQoderSecret(ctx, a.ID, old) != "" {
+			r.invalidateRenewedAccount(a.ID)
+			return nil
+		}
 		return e
 	}
 	if nested, ok := result["data"].(map[string]any); ok {
@@ -117,13 +131,40 @@ func (r *Runtime) renewToken(ctx context.Context, a *account.Account) error {
 	if e = account.RotateSecret(a.ID, old, string(raw)); e != nil {
 		return e
 	}
+	r.invalidateRenewedAccount(a.ID)
+	return nil
+}
+
+func (r *Runtime) invalidateRenewedAccount(id string) {
 	r.mu.Lock()
-	delete(r.bridges, a.ID)
-	r.bridgeGeneration[a.ID]++
+	delete(r.bridges, id)
+	r.bridgeGeneration[id]++
 	r.modelCacheStale = true
 	r.mu.Unlock()
 	r.quotaMu.Lock()
-	delete(r.quotaCache, a.ID)
+	delete(r.quotaCache, id)
 	r.quotaMu.Unlock()
-	return nil
+}
+
+func qoderRenewalRefused(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "HTTP 401") || strings.Contains(err.Error(), "HTTP 403"))
+}
+
+func newQoderSecret(ctx context.Context, id, old string) string {
+	for _, delay := range []time.Duration{0, 250 * time.Millisecond, 500 * time.Millisecond, 750 * time.Millisecond} {
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-time.After(delay):
+		}
+		current, err := account.GetSecret(id)
+		if err != nil || current == old {
+			continue
+		}
+		dt, refresh := bridge.ParseOAuthSecret(current)
+		if strings.HasPrefix(dt, "dt-") && (refresh == "" || strings.HasPrefix(refresh, "drt-")) {
+			return current
+		}
+	}
+	return ""
 }

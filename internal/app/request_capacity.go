@@ -225,22 +225,24 @@ func jsonWithinComplexity(body []byte, itemsLimit, depthLimit int) bool {
 	if len(trimmed) == 0 || trimmed[0] != '{' && trimmed[0] != '[' {
 		return true
 	}
-	inString, escaped := false, false
 	depth, items := 0, 0
-	for _, c := range trimmed {
-		if inString {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inString = false
-			}
-			continue
-		}
-		switch c {
+	for i := 0; i < len(trimmed); i++ {
+		switch trimmed[i] {
 		case '"':
-			inString = true
+			for start := i + 1; ; start = i + 1 {
+				offset := bytes.IndexByte(trimmed[start:], '"')
+				if offset < 0 {
+					return true // the decoder reports an unterminated string
+				}
+				i = start + offset
+				backslashes := 0
+				for at := i - 1; at >= start && trimmed[at] == '\\'; at-- {
+					backslashes++
+				}
+				if backslashes%2 == 0 {
+					break
+				}
+			}
 		case '{', '[':
 			depth++
 			items++

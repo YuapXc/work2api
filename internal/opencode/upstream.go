@@ -189,6 +189,37 @@ func (rt *Runtime) doUpstreamTiers(ctx context.Context, route Route, bodies rout
 			}
 			return resp, keyRoute, attempts, nil
 		}
+		if tier == TierGo && rt.goKeyCount() > 0 && attempts < rt.cfg.Retry.MaxAttempts && err == nil &&
+			route.Protocols[TierZen] != "" && modelTierRejection(resp, TierGo, route.ID) {
+			if free, ok := rt.catalog.goZenFreeRoute(route.ID); ok && provider.CheckDispatch(ctx, provider.AccountRef{Provider: runtimeName, LocalID: "opencode:anonymous"}, runtimePrefix+route.ID) == nil {
+				originalUID := ""
+				if ids.AccountUID != nil {
+					originalUID = *ids.AccountUID
+				}
+				publicResp, publicErr, used := rt.doAnonymousUpstream(ctx, free, bodies, ids, attempts)
+				if lastResponse != nil {
+					_ = lastResponse.Body.Close()
+				}
+				if ctx.Err() != nil {
+					if publicResp != nil {
+						_ = publicResp.Body.Close()
+					}
+					_ = resp.Body.Close()
+					return nil, free, attempts + used, ctx.Err()
+				}
+				if publicResp != nil && publicErr == nil {
+					_ = resp.Body.Close()
+					return publicResp, free, attempts + used, nil
+				}
+				if publicResp != nil {
+					_ = publicResp.Body.Close()
+				}
+				if ids.AccountUID != nil {
+					*ids.AccountUID = originalUID
+				}
+				return resp, keyRoute, attempts + used, nil
+			}
+		}
 		if err == nil && deterministicRequestRejection(resp) {
 			if lastResponse != nil {
 				_ = lastResponse.Body.Close()
@@ -259,7 +290,14 @@ func (rt *Runtime) doAnonymousUpstream(ctx context.Context, route Route, bodies 
 	}()
 	var lastErr error
 	cursor := rt.anonymous.CursorFor(ids.Session)
+	base, scope := rt.anonymousBase(), anonymousModelScope
+	if route.GoZenFree {
+		base, scope = "https://opencode.ai/inference", zenFreeOnGoScope
+	}
 	limit := rt.anonymous.Len()
+	if route.GoZenFree {
+		limit = min(limit, max(0, rt.cfg.Retry.MaxAttempts-attemptOffset))
+	}
 	attempts := 0
 	body, err := bodies(TierZen)
 	if err != nil {
@@ -291,7 +329,7 @@ func (rt *Runtime) doAnonymousUpstream(ctx context.Context, route Route, bodies 
 				return nil, err, attempts
 			}
 		}
-		req, err := newUpstreamRequest(ctx, rt.anonymousBase(), route.Protocol, attemptBody, ids, anonymousZenKey)
+		req, err := newUpstreamRequest(ctx, base, route.Protocol, attemptBody, ids, anonymousZenKey)
 		if err != nil {
 			return nil, err, attempts
 		}
@@ -328,14 +366,14 @@ func (rt *Runtime) doAnonymousUpstream(ctx context.Context, route Route, bodies 
 			return nil, ctx.Err(), attempts
 		}
 		if err == nil && modelTierRejection(resp, TierZen, route.ID) {
-			rt.catalog.rejectModel(route.ID, TierZen, anonymousModelScope)
+			rt.catalog.rejectModel(route.ID, TierZen, scope)
 			return resp, nil, attempts
 		}
 		if err == nil && deterministicRequestRejection(resp) {
 			// A malformed/oversized request says nothing about this exit's health.
 			return resp, nil, attempts
 		}
-		rt.observeAnonymousResult(ctx, node, rt.anonymousBase(), resp, err)
+		rt.observeAnonymousResult(ctx, node, base, resp, err)
 		if err == nil && resp.StatusCode/100 == 2 {
 			return resp, nil, attempts
 		}

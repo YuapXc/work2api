@@ -185,6 +185,18 @@ func TestStep5AliasFollowsCatalog(t *testing.T) {
 	}
 }
 
+func TestDuplicateNameKeepsBaseModelLabel(t *testing.T) {
+	models := []fetchedModel{
+		{id: "flash-sg", entry: map[string]any{"name": "Flash"}},
+		{id: "flash-global", entry: map[string]any{"name": "Flash"}},
+		{id: "flash", entry: map[string]any{"name": "Flash"}},
+	}
+	labelAlikeModels(models)
+	if models[0].entry["name"] != "Flash (SG)" || models[1].entry["name"] != "Flash (GLOBAL)" || models[2].entry["name"] != "Flash" {
+		t.Fatal(models)
+	}
+}
+
 func BenchmarkCatalogLookup(b *testing.B) {
 	r := &Registry{}
 	for i := 0; i < 300; i++ {

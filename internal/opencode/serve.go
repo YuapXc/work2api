@@ -58,12 +58,12 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 	if subscription != nil {
 		_, subscriptionModel = subscription.Routes[model]
 	}
-	if !rt.catalog.Supported(model) && !subscriptionModel {
+	route, err := rt.resolveRoute(model, req.Caller)
+	if !route.GoZenFree && !rt.catalog.Supported(model) && !subscriptionModel {
 		msg := "the model is unavailable or uses an upstream protocol that opencode does not expose"
 		protocol.WriteError(w, external, http.StatusBadRequest, msg, "invalid_request_error", "model")
 		return provider.UsageReport{Status: "error", Error: msg}, nil
 	}
-	route, err := rt.resolveRoute(model, req.Caller)
 	if err != nil {
 		var apiErr *provider.APIError
 		if errors.As(err, &apiErr) {

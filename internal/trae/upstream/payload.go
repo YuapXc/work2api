@@ -94,6 +94,12 @@ func PrepareBodyResolvedWithLimits(src []byte, variant, resolvedModel string, mo
 	}
 	if len(models) > 0 {
 		info := models[0]
+		if info.ID == model && info.Function != "" {
+			out["function"] = info.Function
+			if info.NativeModel != "" {
+				out["model_name"] = info.NativeModel
+			}
+		}
 		if info.ID == model && info.UseMaxMode {
 			out["is_max_mode"] = true
 		}

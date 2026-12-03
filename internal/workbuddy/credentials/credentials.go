@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -96,6 +97,7 @@ type Manager struct {
 	aheadAt       time.Time
 	aheadFailures int
 	aheadIdentity [32]byte
+	pendingBase   []byte
 }
 
 type refreshTask struct {
@@ -165,10 +167,21 @@ func (m *Manager) readRaw() (*Session, error) {
 func (m *Manager) loadIfStale() {
 	info, err := os.Stat(m.path)
 	if err != nil {
+		if os.IsNotExist(err) && m.pendingBase != nil {
+			m.cached, m.pendingBase = nil, nil
+		}
 		return
 	}
 	if m.cached == nil || !info.ModTime().Equal(m.mtime) {
 		if s, err := m.readRaw(); err == nil {
+			if m.pendingBase != nil {
+				disk, _ := json.Marshal(s.raw)
+				if bytes.Equal(disk, m.pendingBase) {
+					m.mtime = info.ModTime()
+					return
+				}
+			}
+			m.pendingBase = nil
 			m.cached = s
 			m.mtime = info.ModTime()
 		}
@@ -262,11 +275,18 @@ func (m *Manager) Endpoint() string {
 
 var errRefreshUnchanged = errors.New("上游未返回新的凭据")
 
-func (m *Manager) refreshContext(ctx context.Context) error {
+func (m *Manager) refreshContext(ctx context.Context, force bool) error {
 	m.mu.Lock()
 	if m.retired {
 		m.mu.Unlock()
 		return errors.New("账号已移除")
+	}
+	if m.pendingBase != nil {
+		err := m.saveRenewedLocked(m.cached)
+		if err != nil || !force || m.pendingBase != nil {
+			m.mu.Unlock()
+			return err
+		}
 	}
 	s, err := m.session()
 	if err != nil {
@@ -323,14 +343,14 @@ func (m *Manager) refreshContext(ctx context.Context) error {
 		return errors.New("刷新 token 响应过大")
 	}
 	if resp.StatusCode == 401 {
-		return ErrLoginRequired
+		return m.reissued(ctx, s)
 	}
 	var data map[string]any
 	if err := json.Unmarshal(body, &data); err != nil {
 		return errors.New("刷新 token 失败（非 JSON 响应）")
 	}
 	if code, _ := data["code"].(float64); code == 12153 || code == 11140 {
-		return ErrLoginRequired
+		return m.reissued(ctx, s)
 	}
 	if resp.StatusCode >= 400 {
 		return errors.New("刷新 token 失败（HTTP " + itoa(resp.StatusCode) + "）")
@@ -393,24 +413,92 @@ func (m *Manager) refreshContext(ctx context.Context) error {
 	}
 	s.Auth = newAuth
 	s.raw["auth"] = newAuth
-	// atomic write-back
+	m.pendingBase = original
+	m.cached = s
+	return m.saveRenewedLocked(s)
+}
+
+func (m *Manager) saveRenewedLocked(s *Session) error {
 	out, err := json.MarshalIndent(s.raw, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := m.path + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o600); err != nil {
-		return err
+	for range 3 {
+		current, err := m.readRaw()
+		if os.IsNotExist(err) {
+			m.cached, m.pendingBase = nil, nil
+			return ErrCredentialsChanged
+		}
+		if err != nil {
+			continue
+		}
+		disk, _ := json.Marshal(current.raw)
+		if !bytes.Equal(disk, m.pendingBase) {
+			m.cached, m.pendingBase = current, nil
+			return ErrCredentialsChanged
+		}
+		file, err := os.CreateTemp(filepath.Dir(m.path), ".workbuddy-renewal-*")
+		if err != nil {
+			continue
+		}
+		_, err = file.Write(out)
+		if closeErr := file.Close(); err == nil {
+			err = closeErr
+		}
+		if err == nil {
+			err = os.Rename(file.Name(), m.path)
+		}
+		if err != nil {
+			_ = os.Remove(file.Name())
+			continue
+		}
+		m.pendingBase = nil
+		if info, err := os.Stat(m.path); err == nil {
+			m.mtime = info.ModTime()
+		}
+		return nil
 	}
-	if err := os.Rename(tmp, m.path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	m.cached = s
-	if info, err := os.Stat(m.path); err == nil {
-		m.mtime = info.ModTime()
-	}
+	log.Printf("WorkBuddy 续期已生效，凭据文件保存失败，将在下次使用时重试")
 	return nil
+}
+
+func (m *Manager) reissued(ctx context.Context, old *Session) error {
+	uid, _ := old.Account["uid"].(string)
+	if uid == "" {
+		return ErrLoginRequired
+	}
+	profile, _ := siterouting.ProfileForAuth(old.Auth)
+	enterprise, _ := old.Account["enterpriseId"].(string)
+	for _, delay := range []time.Duration{0, 250 * time.Millisecond, 500 * time.Millisecond, 750 * time.Millisecond} {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		m.mu.Lock()
+		if m.retired {
+			m.mu.Unlock()
+			return ErrCredentialsChanged
+		}
+		current, err := m.readRaw()
+		if err == nil {
+			newProfile, _ := siterouting.ProfileForAuth(current.Auth)
+			access, _ := current.Auth["accessToken"].(string)
+			expires, _ := current.Auth["expiresAt"].(float64)
+			currentEnterprise, _ := current.Account["enterpriseId"].(string)
+			if current.Account["uid"] == uid && currentEnterprise == enterprise &&
+				newProfile == profile && access != "" && access != old.Auth["accessToken"] && expires > float64(time.Now().UnixMilli()) {
+				m.cached, m.pendingBase = current, nil
+				if info, err := os.Stat(m.path); err == nil {
+					m.mtime = info.ModTime()
+				}
+				m.mu.Unlock()
+				return nil
+			}
+		}
+		m.mu.Unlock()
+	}
+	return ErrLoginRequired
 }
 
 // encryptedToken reports whether auth stores accessToken as CodeBuddy's
@@ -469,7 +557,7 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 		}
 	}
 	early := !force && !m.isExpired()
-	if task == nil && early && !m.refreshAhead(s) {
+	if task == nil && early && m.pendingBase == nil && !m.refreshAhead(s) {
 		m.mu.Unlock()
 		return nil
 	}
@@ -487,7 +575,7 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 		go func() {
 			defer leave()
 			defer cancel()
-			err := m.refreshContext(sharedCtx)
+			err := m.refreshContext(sharedCtx, force)
 			m.mu.Lock()
 			currentAccess := ""
 			if m.cached != nil {

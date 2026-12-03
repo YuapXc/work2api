@@ -111,8 +111,11 @@ func TestAdminHealthCountsCoolingKeysAndDeduplicatesIdentity(t *testing.T) {
 	goPool, _ := newNodePool([]string{"shared-key"}, transports, time.Minute)
 	zen.nodes[0].cooldownUntil.Store(time.Now().Add(time.Hour).UnixNano())
 	zen.nodes[1].cooldownUntil.Store(time.Now().Add(time.Hour).UnixNano())
-	rt := &Runtime{ready: true, cfg: defaultConfig(), transports: transports, zenNodes: zen, goNodes: goPool, catalog: NewCatalog(TierZen, nil), pricing: &PricingStore{}}
+	rt := &Runtime{ready: true, cfg: defaultConfig(), transports: transports, zenNodes: zen, goNodes: goPool, anonymous: newAnonymousPool(true, transports, time.Minute), catalog: NewCatalog(TierZen, nil), pricing: &PricingStore{}}
 	data := rt.AdminData(context.Background())
+	if data.Status["go_zen_free"] != true || rt.anonymousCheckBase() != "https://opencode.ai/inference" {
+		t.Fatal("automatic Zen entrance not reflected in account health", data.Status)
+	}
 	keys := 0
 	for _, row := range data.Accounts {
 		if row["id"] == "zen" && (row["available_count"] != 0 || row["total_count"] != 2) {

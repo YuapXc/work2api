@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -49,6 +50,7 @@ type Route struct {
 	Protocol  protocol.Protocol
 	Protocols map[Tier]protocol.Protocol
 	Anonymous bool
+	GoZenFree bool
 	KeyTiers  []Tier
 }
 
@@ -78,6 +80,7 @@ type Catalog struct {
 	customZen       bool
 	customGo        bool
 	customAnonymous bool
+	zenFreeOnGo     bool
 }
 
 type rejectedModel struct {
@@ -86,6 +89,19 @@ type rejectedModel struct {
 }
 
 const anonymousModelScope = "anonymous"
+const zenFreeOnGoScope = "go-zen-free"
+
+func officialGoBase(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "opencode.ai") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	switch strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/v1") {
+	case "/zen/go", "/inference/go", "/inference/go/openai", "/inference/go/anthropic":
+		return true
+	}
+	return false
+}
 
 func (c *Catalog) setModelOrigins(zen, goBase, anonymous string) {
 	custom := func(raw string) bool {
@@ -93,6 +109,7 @@ func (c *Catalog) setModelOrigins(zen, goBase, anonymous string) {
 		return err != nil || base.Scheme != "https" || !strings.EqualFold(base.Hostname(), "opencode.ai")
 	}
 	c.customZen, c.customGo, c.customAnonymous = custom(zen), custom(goBase), custom(anonymous)
+	c.zenFreeOnGo = officialGoBase(goBase)
 }
 
 type CatalogSnapshot struct {
@@ -246,28 +263,65 @@ func (c *Catalog) Route(model string, hasZenKeys, hasGoKeys, hasAnonymous bool) 
 
 func (c *Catalog) routeLocked(model string, hasZenKeys, hasGoKeys, hasAnonymous bool) (Route, error) {
 	keyTiers := c.keyTierOrderLocked(model, hasZenKeys, hasGoKeys)
+	goOwn := c.goModels[model] || c.pricing != nil && c.pricing.listedFor(model, TierGo)
+	goRejected := c.modelRejectedLocked(model, TierGo, "")
+	zenFree := hasGoKeys && c.zenFreeOnGo && c.isZenFreeOnGoLocked(model)
+	if zenFree && (!goOwn || goRejected) {
+		p := c.zenFreeProtocolLocked(model)
+		return Route{ID: model, Tier: TierZen, Protocol: p, Anonymous: true, GoZenFree: true}, nil
+	}
 	decision := c.anonymousDecision(model)
-	if hasAnonymous && decision.Allowed && !c.modelRejectedLocked(model, TierZen, anonymousModelScope) && (c.protocols[model] != "" || !c.unsupported[TierZen][model]) &&
+	if hasAnonymous && !(hasGoKeys && c.zenFreeOnGo && goOwn) && decision.Allowed && !c.modelRejectedLocked(model, TierZen, anonymousModelScope) && (c.protocols[model] != "" || !c.unsupported[TierZen][model]) &&
 		(len(c.zen) == 0 && len(c.goModels) == 0 || c.zen[model] || c.goModels[model]) {
 		protocols := c.protocolsForLocked(model, keyTiers, true)
 		return Route{ID: model, Tier: TierZen, Protocol: protocols[TierZen], Protocols: protocols, Anonymous: true, KeyTiers: keyTiers}, nil
 	}
 	if len(keyTiers) > 0 {
-		protocols := c.protocolsForLocked(model, keyTiers, false)
+		protocols := c.protocolsForLocked(model, keyTiers, zenFree)
 		return Route{ID: model, Tier: keyTiers[0], Protocol: protocols[keyTiers[0]], Protocols: protocols, KeyTiers: keyTiers}, nil
 	}
 	return Route{}, fmt.Errorf("model %q is not available in the configured Zen or Go pools", model)
 }
 
+func (c *Catalog) goZenFreeRoute(model string) (Route, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.zenFreeOnGo && c.isZenFreeOnGoLocked(model) {
+		return Route{ID: model, Tier: TierZen, Protocol: c.zenFreeProtocolLocked(model), Anonymous: true, GoZenFree: true}, true
+	}
+	return Route{}, false
+}
+
+func (c *Catalog) isZenFreeOnGoLocked(model string) bool {
+	if c.pricing == nil || c.modelRejectedLocked(model, TierZen, zenFreeOnGoScope) ||
+		c.unsupported[TierZen][model] && c.protocols[model] == "" {
+		return false
+	}
+	output := c.modelMeta[TierZen][model].OutputModalities
+	return (len(output) == 0 || slices.Contains(output, "text")) && c.pricing.isListedZenFreeText(model)
+}
+
 func (c *Catalog) protocolsForLocked(model string, keyTiers []Tier, includeZen bool) map[Tier]protocol.Protocol {
 	protocols := make(map[Tier]protocol.Protocol, len(keyTiers)+1)
 	if includeZen {
-		protocols[TierZen] = c.protocolForLocked(model, TierZen)
+		protocols[TierZen] = c.zenFreeProtocolLocked(model)
 	}
 	for _, tier := range keyTiers {
 		protocols[tier] = c.protocolForLocked(model, tier)
 	}
 	return protocols
+}
+
+func (c *Catalog) zenFreeProtocolLocked(model string) protocol.Protocol {
+	if c.protocols[model] == "" && c.nativeProtocols[TierZen][model] == "" && c.pricing != nil {
+		c.pricing.mu.RLock()
+		p := c.pricing.models[model].ZenProtocol
+		c.pricing.mu.RUnlock()
+		if p != "" {
+			return p
+		}
+	}
+	return c.protocolForLocked(model, TierZen)
 }
 
 func (c *Catalog) protocolForLocked(model string, tier Tier) protocol.Protocol {
@@ -352,12 +406,17 @@ func (c *Catalog) AvailableModels(hasZenKeys, hasGoKeys, hasAnonymous bool) ([]R
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	ids := c.modelIDsLocked()
+	if hasGoKeys && c.zenFreeOnGo && c.pricing != nil {
+		for _, id := range c.pricing.zenFreeTextIDs() {
+			if !c.zen[id] && !c.goModels[id] {
+				ids = append(ids, id)
+			}
+		}
+		sort.Strings(ids)
+	}
 	routes := make([]Route, 0, len(ids))
 	for _, model := range ids {
-		if !c.supportedLocked(model) {
-			continue
-		}
-		if route, err := c.routeLocked(model, hasZenKeys, hasGoKeys, hasAnonymous); err == nil {
+		if route, err := c.routeLocked(model, hasZenKeys, hasGoKeys, hasAnonymous); err == nil && (route.GoZenFree || c.supportedLocked(model)) {
 			routes = append(routes, route)
 		}
 	}

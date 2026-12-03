@@ -2,11 +2,42 @@ package qoder
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"work2api/internal/qoder/account"
 	"work2api/internal/qoder/bridge"
 )
+
+func TestRenewalAdoptsCredentialWrittenDuringRefusal(t *testing.T) {
+	root := account.DataRoot()
+	account.SetDataRoot(t.TempDir())
+	defer account.SetDataRoot(root)
+	a := &account.Account{ID: "fixture", AuthMode: "oauth", Region: account.RegionCN}
+	if err := account.Save(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := account.SaveSecret(a.ID, `{"device_token":"dt-old","refresh_token":"drt-old"}`); err != nil {
+		t.Fatal(err)
+	}
+	previous := exchangeRenewal
+	defer func() { exchangeRenewal = previous }()
+	calls := 0
+	const updated = `{"device_token":"dt-new","refresh_token":"drt-new"}`
+	exchangeRenewal = func(ctx context.Context, cred, mid, mt, typ string, urls ...string) (map[string]any, error) {
+		calls++
+		if err := account.SaveSecret(a.ID, updated); err != nil {
+			t.Fatal(err)
+		}
+		return nil, errors.New("HTTP 401 at jobToken")
+	}
+	r := New("error")
+	err := r.RenewAccount(t.Context(), a.ID)
+	saved, _ := account.GetSecret(a.ID)
+	if err != nil || calls != 1 || saved != updated || r.bridgeGeneration[a.ID] != 1 {
+		t.Fatal(err, calls, r.bridgeGeneration[a.ID])
+	}
+}
 
 func TestRenewalAtomicallyRotatesAndInvalidates(t *testing.T) {
 	root := account.DataRoot()

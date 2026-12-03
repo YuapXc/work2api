@@ -163,6 +163,67 @@ func TestQoderResponsesKeepStableItemsAndIncompleteUsage(t *testing.T) {
 	}
 }
 
+func TestStructuredOutputToolAcrossPublicProtocols(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		raw, err := cosy.Decode(string(data))
+		if err != nil || !strings.Contains(string(raw), `"name":"StructuredOutput"`) ||
+			!strings.Contains(string(raw), `"required":["answer"]`) || !strings.Contains(string(raw), "You MUST call this tool exactly once") {
+			t.Error("missing native structured-output request", err)
+		}
+		for _, body := range []string{
+			`{"choices":[{"delta":{"content":"intro outside schema"}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"fmt1","function":{"name":"StructuredOutput","arguments":"{\"answer\":"}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"schema-ok\"}"}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"fmt2","function":{"name":"StructuredOutput","arguments":"{\"answer\":\"ignore-extra\"}"}}]}}]}`,
+			`{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":8}}`,
+		} {
+			data, _ := json.Marshal(map[string]any{"statusCodeValue": 200, "body": body})
+			fmt.Fprintf(w, "data: %s\n\n", data)
+		}
+	}))
+	defer server.Close()
+	sess, err := cosy.NewSession(cosy.AuthIdentity{Uid: "fixture", UserType: "personal_standard"}, "fixture", "fixture", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Bridge{sess: sess, client: NewBearerClient(sess), templateBase: map[string]any{}, chatStreamURL: server.URL}
+	schema := map[string]any{"type": "object", "properties": map[string]any{"answer": map[string]any{"type": "string"}}, "required": []any{"answer"}}
+	flat := map[string]any{"type": "json_schema", "schema": schema}
+	for i, serve := range []func(context.Context, http.ResponseWriter, map[string]any) (ServeResult, error){b.ServeChat, b.ServeCodex, b.ServeClaude} {
+		for _, stream := range []bool{false, true} {
+			request := map[string]any{"model": "jmodel", "stream": stream, "input": "hi", "messages": []any{map[string]any{"role": "user", "content": "hi"}}}
+			switch i {
+			case 0:
+				request["response_format"] = map[string]any{"type": "json_schema", "json_schema": map[string]any{"schema": schema}}
+			case 1:
+				request["text"] = map[string]any{"format": flat}
+			case 2:
+				request["output_config"] = map[string]any{"format": flat}
+			}
+			w := httptest.NewRecorder()
+			result, err := serve(t.Context(), w, request)
+			out := w.Body.String()
+			if err != nil || w.Code != 200 || !strings.Contains(out, "schema-ok") || strings.Contains(out, "StructuredOutput") ||
+				strings.Contains(out, "intro outside schema") || strings.Contains(out, "ignore-extra") || result.InputTokens != 12 || result.FinishReason != "stop" {
+				t.Fatalf("protocol=%d stream=%v status=%d result=%+v error=%v body=%s", i, stream, w.Code, result, err, out)
+			}
+		}
+	}
+	own := []any{map[string]any{"type": "function", "function": map[string]any{"name": "client_tool"}}}
+	tools, line, hidden := requestFormat(map[string]any{"response_format": flat}).prepare(own)
+	if hidden || !strings.Contains(line, "matching this JSON schema") || len(tools.([]any)) != 1 {
+		t.Fatal("caller tools were replaced", tools, line)
+	}
+	var fallback []Delta
+	answer := formatAnswer{limit: 32}
+	answer.feed(Delta{Content: "plain"}, func(d Delta) { fallback = append(fallback, d) })
+	answer.feed(Delta{FinishReason: "length"}, func(d Delta) { fallback = append(fallback, d) })
+	if len(fallback) != 2 || fallback[0].Content != "plain" || fallback[1].FinishReason != "length" {
+		t.Fatal("no-tool fallback lost text or finish", fallback)
+	}
+}
+
 func TestDeltaKeepsUsageAndCompletionSemantics(t *testing.T) {
 	inner := `{"choices":[{"delta":{"reasoning_content":"think","content":"answer"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":8},"completion_tokens_details":{"reasoning_tokens":3}}}`
 	outer, _ := json.Marshal(map[string]any{"body": inner, "statusCodeValue": 200})

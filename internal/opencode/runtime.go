@@ -156,7 +156,7 @@ func newConfigured(cfg Config, path string, logger *slog.Logger) (*Runtime, erro
 		transports: transports,
 		zenNodes:   zenNodes,
 		goNodes:    goNodes,
-		anonymous:  newAnonymousPool(cfg.Anonymous, transports, cooldown),
+		anonymous:  newAnonymousPool(cfg.Anonymous || len(cfg.GoKeys) > 0 && officialGoBase(cfg.Upstream.Go), transports, cooldown),
 		catalog:    catalog,
 		pricing:    pricing,
 		ready:      true,

@@ -30,8 +30,13 @@ func (rt *Runtime) AdminData(ctx context.Context) provider.AdminData {
 		{"id": "zen", "label": "Zen 层", "tier": "zen", "key_count": rt.zenNodes.Len()},
 		{"id": "go", "label": "Go 层", "tier": "go", "key_count": rt.goKeyCount()},
 	}
-	if rt.cfg.Anonymous {
-		accts = append(accts, map[string]any{"id": "anonymous", "label": "匿名（public）", "tier": "anonymous", "key_count": 1})
+	goZenFree := rt.goKeyCount() > 0 && officialGoBase(rt.cfg.Upstream.Go)
+	if rt.cfg.Anonymous || goZenFree {
+		label := "匿名（public）"
+		if !rt.cfg.Anonymous {
+			label = "Zen 免费入口（由 Go Key 启用）"
+		}
+		accts = append(accts, map[string]any{"id": "anonymous", "label": label, "tier": "anonymous", "key_count": 1})
 	}
 	now := time.Now().UnixNano()
 	for _, row := range accts {
@@ -135,6 +140,7 @@ func (rt *Runtime) AdminData(ctx context.Context) provider.AdminData {
 		"model_count":   len(models),
 		"prefer":        string(rt.cfg.Prefer),
 		"anonymous":     rt.cfg.Anonymous,
+		"go_zen_free":   goZenFree,
 	}
 	return d
 }

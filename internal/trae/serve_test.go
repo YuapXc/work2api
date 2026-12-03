@@ -424,8 +424,8 @@ func TestCatalogUsesUpstreamMetadata(t *testing.T) {
 		t.Fatal("product cost metadata merge lost values or mutated original")
 	}
 	response = `{"config_info_list":[]}`
-	if models, err = client.FetchModels(&auth.Auth{Variant: "cn"}); err != nil || len(models) != 0 {
-		t.Fatal("authoritative empty catalog rejected", err)
+	if models, err = client.FetchModels(&auth.Auth{Variant: "cn"}); err == nil || len(models) != 0 {
+		t.Fatal("empty personal catalog was accepted as a fresh snapshot", err)
 	}
 	response = `{}`
 	if _, err = client.FetchModels(&auth.Auth{Variant: "cn"}); err == nil {
@@ -549,8 +549,8 @@ func TestCredentialRotationSaveRetryAndRevocation(t *testing.T) {
 				}
 			}
 			close(release)
-			if err := <-done; err == nil {
-				t.Fatal("failed publication reported success")
+			if err := <-done; (err != nil) != revoke {
+				t.Fatal("pending save and revocation were confused", err)
 			}
 			if revoke {
 				if _, err := os.Stat(a.FilePath); !os.IsNotExist(err) {
@@ -571,6 +571,53 @@ func TestCredentialRotationSaveRetryAndRevocation(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestCredentialRefreshAdoptsCurrentDiskRotation(t *testing.T) {
+	var calls int
+	var next *auth.Auth
+	r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+		calls++
+		if err := next.SaveAtomic(); err != nil {
+			t.Error(err)
+		}
+		http.Error(w, "expired refresh token", http.StatusUnauthorized)
+	})
+	path := filepath.Join(r.dir, "credentials.json")
+	a := &auth.Auth{UID: "rotation-test", Variant: "cn", AccessToken: "fixture", RefreshToken: "old", ExpiresAt: 1, FilePath: path}
+	next = &auth.Auth{UID: a.UID, Variant: a.Variant, AccessToken: "other-process", RefreshToken: "new", ExpiresAt: time.Now().Add(time.Hour).Unix(), FilePath: path}
+	if err := validateAuth(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateAuth(next); err != nil {
+		t.Fatal(err)
+	}
+	id := accountID(a.UID)
+	r.accounts[id] = &accountState{Auth: a, Enabled: true, Identities: map[string]*auth.Auth{"cn": a}}
+	if err := r.ensure(t.Context(), a); err != nil || calls != 1 || a.AccessToken != next.AccessToken || a.RefreshToken != next.RefreshToken {
+		t.Fatal("expired in-flight renewal failed to adopt the saved credential", err, calls)
+	}
+}
+
+func TestRefreshAccountKeepsCatalogWhenAllListsAreEmpty(t *testing.T) {
+	r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+		if strings.HasSuffix(req.URL.Path, "batch_get_detail_param") {
+			io.WriteString(w, `{"function_configs":[]}`)
+			return
+		}
+		io.WriteString(w, `{"config_info_list":[]}`)
+	})
+	id := accountID("fixture-catalog")
+	a := &auth.Auth{UID: "fixture-catalog", Variant: "cn", AccessToken: "fixture", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	r.accounts[id] = &accountState{Auth: a, Enabled: true, Identities: map[string]*auth.Auth{"cn": a},
+		Catalogs: map[string][]upstream.ModelInfo{"cn": {{ID: "saved-model", Name: "Saved model"}}}}
+	err := r.RefreshAccount(t.Context(), id)
+	r.mu.Lock()
+	models := r.accounts[id].Catalogs["cn"]
+	r.mu.Unlock()
+	if err == nil || len(models) != 1 || models[0].ID != "saved-model" {
+		t.Fatal("empty responses replaced the last catalog", err, models)
 	}
 }
 

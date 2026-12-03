@@ -3,6 +3,8 @@ package trae
 import (
 	"context"
 	"errors"
+	"log"
+	"os"
 	"time"
 	"work2api/internal/statebackup"
 	"work2api/internal/trae/auth"
@@ -161,6 +163,11 @@ func (r *Runtime) refreshCredentialsOnce(ctx context.Context, a *auth.Auth, forc
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		var remote *upstream.Error
+		if errors.As(err, &remote) && (remote.Status == 401 || remote.Status == 403) && r.adoptTraeRenewal(ctx, id, a) {
+			flight.refreshed = true
+			return ctx.Err()
+		}
 		return &credentialRefreshError{cause: err}
 	}
 	r.writeMu.Lock()
@@ -179,8 +186,15 @@ func (r *Runtime) refreshCredentialsOnce(ctx context.Context, a *auth.Auth, forc
 	// A successful rotation must persist even if the initiating client canceled.
 	// On disk failure keep a dirty marker so a fresh token still retries saving.
 	if dirty {
-		if err = a.SaveAtomic(); err != nil {
-			return err
+		for range 3 {
+			if err = a.SaveAtomic(); err == nil {
+				break
+			}
+		}
+		if err != nil {
+			log.Printf("Trae 续期已生效，凭据文件保存失败，将在下次使用时重试")
+			flight.refreshed = changed
+			return ctx.Err()
 		}
 		r.mu.Lock()
 		delete(r.credentialDirty, a)
@@ -188,4 +202,56 @@ func (r *Runtime) refreshCredentialsOnce(ctx context.Context, a *auth.Auth, forc
 	}
 	flight.refreshed = changed
 	return ctx.Err()
+}
+
+func (r *Runtime) adoptTraeRenewal(ctx context.Context, id string, a *auth.Auth) bool {
+	a.RLock()
+	path := a.FilePath
+	a.RUnlock()
+	if path == "" {
+		return false
+	}
+	for _, wait := range []time.Duration{0, 250 * time.Millisecond, 500 * time.Millisecond, 750 * time.Millisecond} {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(wait):
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		next, err := auth.Parse(raw)
+		if err != nil || validateAuth(next) != nil || next.ExpiresAt <= time.Now().Unix() {
+			continue
+		}
+		r.writeMu.Lock()
+		r.mu.Lock()
+		current := r.accounts[id]
+		valid := current != nil && current.Identities[a.Variant] == a
+		r.mu.Unlock()
+		if !valid {
+			r.writeMu.Unlock()
+			return false
+		}
+		a.Lock()
+		match := a.FilePath == path && next.UID == a.UID && next.Variant == a.Variant && next.Domain == a.Domain &&
+			next.APIHost == a.APIHost && next.EnterpriseID == a.EnterpriseID && next.EnterpriseConsole == a.EnterpriseConsole &&
+			next.DeviceID == a.DeviceID && next.AccessToken != a.AccessToken && next.RefreshToken != ""
+		if match {
+			a.AccessToken, a.RefreshToken, a.ExpiresAt = next.AccessToken, next.RefreshToken, next.ExpiresAt
+			a.DevicePrivateKey, a.DevicePublicKey = next.DevicePrivateKey, next.DevicePublicKey
+		}
+		a.Unlock()
+		if match {
+			r.mu.Lock()
+			delete(r.credentialDirty, a)
+			r.mu.Unlock()
+		}
+		r.writeMu.Unlock()
+		if match {
+			return true
+		}
+	}
+	return false
 }

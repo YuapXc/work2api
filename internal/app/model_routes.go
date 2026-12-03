@@ -878,7 +878,7 @@ func (w *routeWriter) canTryNext(model string) bool {
 		} `json:"error"`
 	}
 	channel, _, _ := strings.Cut(physicalModel(model), "/")
-	if (w.status != 400 || channel != "workbuddy") && (w.status != 403 || channel != "trae") {
+	if (w.status != 400 || channel != "workbuddy") && (channel != "trae" || w.status != 403 && w.status != 400) {
 		return false
 	}
 	if json.Unmarshal(w.errorBody.Bytes(), &body) != nil {
@@ -886,7 +886,8 @@ func (w *routeWriter) canTryNext(model string) bool {
 	}
 	code := strings.Trim(string(body.Error.Code), `"`)
 	return channel == "workbuddy" && code == "11133" ||
-		channel == "trae" && code == "1005" && body.Error.Type == "model_unavailable"
+		channel == "trae" && body.Error.Type == "model_unavailable" &&
+			(w.status == 403 && code == "1005" || w.status == 400 && code == "4001")
 }
 
 type routeAttemptResultKey struct{}

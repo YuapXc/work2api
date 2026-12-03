@@ -4,8 +4,19 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+
 	"work2api/internal/core/provider"
 )
+
+func (rt *Runtime) anonymousCheckBase() string {
+	if rt.cfg.Anonymous {
+		return rt.anonymousBase()
+	}
+	if rt.goKeyCount() > 0 && officialGoBase(rt.cfg.Upstream.Go) {
+		return "https://opencode.ai/inference"
+	}
+	return ""
+}
 
 func (rt *Runtime) CheckAccountIDs() []string {
 	ids := []string{}
@@ -21,7 +32,7 @@ func (rt *Runtime) CheckAccountIDs() []string {
 			}
 		}
 	}
-	if rt.cfg.Anonymous {
+	if rt.anonymousCheckBase() != "" {
 		ids = append(ids, "anonymous")
 	}
 	return ids
@@ -36,17 +47,17 @@ func (rt *Runtime) CheckAccountIdentity(id string) string {
 			}
 		}
 	}
-	if id == "anonymous" && rt.cfg.Anonymous {
-		return fmt.Sprintf("%x", sha256.Sum256([]byte(rt.anonymousBase())))
+	if base := rt.anonymousCheckBase(); id == "anonymous" && base != "" {
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(base)))
 	}
 	return ""
 }
 func (rt *Runtime) CheckAccount(ctx context.Context, id string, force bool) provider.AccountCheck {
-	if id == "anonymous" && rt.cfg.Anonymous {
+	if base := rt.anonymousCheckBase(); id == "anonymous" && base != "" {
 		if rt.transports == nil || len(rt.transports.items) == 0 {
 			return provider.Checked("unknown", "出口连通性", "没有可用传输")
 		}
-		_, status, err := FetchModels(ctx, rt.transports.items[0].client, rt.anonymousBase(), anonymousZenKey)
+		_, status, err := FetchModels(ctx, rt.transports.items[0].client, base, anonymousZenKey)
 		if err != nil || status/100 != 2 {
 			return provider.Checked("warning", "匿名目录连通性", "目录请求失败；不等同模型调用失败")
 		}

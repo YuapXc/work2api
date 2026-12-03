@@ -225,12 +225,21 @@ func (c *Client) agentBaseFor(console bool) string {
 func (c *Client) ugBase() string    { return c.UgHost }
 func (c *Client) oauthBase() string { return c.OAuthHost }
 func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
+	return c.readJSONLimit(req, 1<<20)
+}
+func (c *Client) readJSONLimit(req *http.Request, limit int64) (json.RawMessage, error) {
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, errors.New("Trae response exceeds size limit")
+	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
 		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200), BizCode: int32(BusinessCode(raw))}
@@ -356,6 +365,11 @@ func (c *Client) ChatPreparedStreamWithHeaders(a *auth.Auth, prepared []byte, co
 }
 
 type ModelInfo struct {
+	Function               string           `json:"function,omitempty"`
+	NativeModel            string           `json:"native_model,omitempty"`
+	MaxFunction            string           `json:"max_function,omitempty"`
+	MaxNativeModel         string           `json:"max_native_model,omitempty"`
+	MaxNativeTokens        int64            `json:"max_native_tokens,omitempty"`
 	AccountPlan            *int             `json:"-"`
 	ConfigName             string           `json:"config_name,omitempty"`
 	SupportsMaxMode        bool             `json:"supports_max_mode,omitempty"`
@@ -396,8 +410,49 @@ func configIsSoloAgentOnly(configName string) bool {
 	_, dead := soloAgentOnlyDeadNames[strings.ToLower(configName)]
 	return dead
 }
+
+type modelConfig struct {
+	ConfigName          string          `json:"config_name"`
+	ConfigSource        json.RawMessage `json:"config_source"`
+	Status              *bool           `json:"status"`
+	Custom              bool            `json:"is_custom_model"`
+	Usage               string          `json:"usage"`
+	Provider            string          `json:"provider"`
+	DisplayName         string          `json:"display_name"`
+	DisplayModelName    string          `json:"display_model_name"`
+	Multimodal          *bool           `json:"multimodal"`
+	ConfigSwitch        *bool           `json:"config_switch"`
+	IsInvisibleToUser   *bool           `json:"is_invisible_to_user"`
+	ContextWindowTokens struct {
+		Dev int64 `json:"dev"`
+		Max int64 `json:"max"`
+	} `json:"context_window_tokens"`
+	DisplayConfig         modelDisplay    `json:"display_config"`
+	Contact               json.RawMessage `json:"display_contact_config"`
+	ReasoningEffortConfig struct {
+		SupportThinking *bool             `json:"support_thinking"`
+		Options         []json.RawMessage `json:"options"`
+		DefaultLevel    string            `json:"default_level"`
+	} `json:"reasoning_effort_config"`
+	Details []struct {
+		ModelName       string          `json:"model_name"`
+		CustomConfig    json.RawMessage `json:"custom_config"`
+		Provider        string          `json:"provider"`
+		PromptMax       int64           `json:"prompt_max_tokens"`
+		MaxTokens       int64           `json:"max_tokens"`
+		EntitlementCost json.RawMessage `json:"model_entitlement_usage_cost"`
+	} `json:"model_detail_list"`
+}
+
 func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 	enterpriseRoute := a.UsesEnterpriseConsole()
+	if !a.EnterpriseConsole {
+		groups, err := c.personalModelGroups(a)
+		if err != nil {
+			return nil, err
+		}
+		return c.parseModelConfigs(a, false, groups)
+	}
 	body := map[string]any{
 		"function":            FunctionFor(a.Variant),
 		"config_names":        nil,
@@ -436,155 +491,149 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	var resp struct {
-		ConfigInfoList *[]struct {
-			ConfigName          string          `json:"config_name"`
-			ConfigSource        json.RawMessage `json:"config_source"`
-			Status              *bool           `json:"status"`
-			Custom              bool            `json:"is_custom_model"`
-			Usage               string          `json:"usage"`
-			Provider            string          `json:"provider"`
-			DisplayName         string          `json:"display_name"`
-			DisplayModelName    string          `json:"display_model_name"`
-			Multimodal          *bool           `json:"multimodal"`
-			ConfigSwitch        *bool           `json:"config_switch"`
-			IsInvisibleToUser   *bool           `json:"is_invisible_to_user"`
-			ContextWindowTokens struct {
-				Dev int64 `json:"dev"`
-				Max int64 `json:"max"`
-			} `json:"context_window_tokens"`
-			DisplayConfig         modelDisplay    `json:"display_config"`
-			Contact               json.RawMessage `json:"display_contact_config"`
-			ReasoningEffortConfig struct {
-				SupportThinking *bool             `json:"support_thinking"`
-				Options         []json.RawMessage `json:"options"`
-				DefaultLevel    string            `json:"default_level"`
-			} `json:"reasoning_effort_config"`
-			Details []struct {
-				ModelName       string          `json:"model_name"`
-				CustomConfig    json.RawMessage `json:"custom_config"`
-				Provider        string          `json:"provider"`
-				PromptMax       int64           `json:"prompt_max_tokens"`
-				MaxTokens       int64           `json:"max_tokens"`
-				EntitlementCost json.RawMessage `json:"model_entitlement_usage_cost"`
-			} `json:"model_detail_list"`
-		} `json:"config_info_list"`
+	list, err := decodeModelConfigList(data)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(data, &resp); err != nil {
-		return nil, fmt.Errorf("models parse: %w", err)
-	}
-	if resp.ConfigInfoList == nil {
-		return nil, fmt.Errorf("models api response missing catalog")
-	}
-	out := make([]ModelInfo, 0, len(*resp.ConfigInfoList))
+	return c.parseModelConfigs(a, enterpriseRoute, []modelConfigGroup{{Configs: list}})
+}
+
+func (c *Client) parseModelConfigs(a *auth.Auth, enterpriseRoute bool, groups []modelConfigGroup) ([]ModelInfo, error) {
+	out := []ModelInfo{}
+	rawEntries := 0
 	var plan *int
 	planRead := false
-	for _, cfg := range *resp.ConfigInfoList {
-		if cfg.ConfigName == "" {
-			continue
-		}
-		if cfg.ConfigSwitch != nil && !*cfg.ConfigSwitch {
-			continue // 已下线开关
-		}
-		if cfg.IsInvisibleToUser != nil && *cfg.IsInvisibleToUser {
-			continue // 内部配置，非用户可选模型
-		}
-		source := strings.Trim(strings.TrimSpace(string(cfg.ConfigSource)), `"`)
-		enterprise := source == "2" && enterpriseRoute
-		if cfg.DisplayConfig.Invisible || cfg.Usage != "" && cfg.Usage != "chat_completion" {
-			continue
-		}
-		name := cfg.DisplayConfig.DisplayName
-		if enterprise {
-			if cfg.Status != nil && !*cfg.Status {
+	for _, group := range groups {
+		for _, cfg := range group.Configs {
+			if cfg.ConfigName == "" {
 				continue
 			}
-			if name == "" {
-				name = cfg.DisplayName
+			rawEntries++
+			if cfg.ConfigSwitch != nil && !*cfg.ConfigSwitch {
+				continue // 已下线开关
 			}
-			if name == "" {
-				name = cfg.DisplayModelName
+			if cfg.IsInvisibleToUser != nil && *cfg.IsInvisibleToUser {
+				continue // 内部配置，非用户可选模型
 			}
-			if name == "" {
-				name = cfg.ConfigName
+			source := strings.Trim(strings.TrimSpace(string(cfg.ConfigSource)), `"`)
+			enterprise := source == "2" && enterpriseRoute
+			if cfg.DisplayConfig.Invisible || cfg.Usage != "" && cfg.Usage != "chat_completion" {
+				continue
 			}
-		} else if source == "2" || source == "3" || name == "" || cfg.Custom || strings.HasPrefix(strings.ToLower(cfg.ConfigName), "custom_model") || cfg.DisplayConfig.Custom || builderPresent(cfg.DisplayConfig.Builder) {
-			continue
-		}
-		if configIsSoloAgentOnly(cfg.ConfigName) {
-			continue
-		}
-		if !a.EnterpriseConsole && !IsIntlVariant(a.Variant) {
-			if identities := modelPlanIDs(cfg.Contact); len(identities) > 0 {
-				if !planRead {
-					planRead = true
-					if usage, err := c.UserEntUsage(a); err == nil {
-						plan = usage.cnPlan()
-					}
-				}
-				if plan != nil && !slices.Contains(identities, *plan) {
+			name := cfg.DisplayConfig.DisplayName
+			if enterprise {
+				if cfg.Status != nil && !*cfg.Status {
 					continue
 				}
-			}
-		}
-		maxTokens := int64(0)
-		selected := -1
-		costs := []float64{}
-		for i, detail := range cfg.Details {
-			if detail.ModelName != "" && (selected < 0 || strings.HasSuffix(detail.ModelName, "__dev") && !strings.HasSuffix(cfg.Details[selected].ModelName, "__dev")) {
-				selected = i
-			}
-			var cost *float64
-			if json.Unmarshal(detail.EntitlementCost, &cost) == nil && cost != nil && *cost >= 0 {
-				costs = append(costs, *cost)
-			}
-			if detail.MaxTokens > 0 && (maxTokens == 0 || detail.MaxTokens < maxTokens) {
-				maxTokens = detail.MaxTokens
-			}
-		}
-		var enterpriseInfo *EnterpriseModel
-		multimodal := cfg.DisplayConfig.Multimodal
-		if cfg.Multimodal != nil {
-			multimodal = cfg.Multimodal
-		}
-		if enterprise {
-			enterpriseInfo = &EnterpriseModel{Provider: cfg.Provider}
-			maxTokens = 0
-			if selected >= 0 {
-				d := cfg.Details[selected]
-				enterpriseInfo.ModelName, enterpriseInfo.PromptMax = d.ModelName, d.PromptMax
-				if enterpriseInfo.Provider == "" {
-					enterpriseInfo.Provider = d.Provider
+				if name == "" {
+					name = cfg.DisplayName
 				}
-				maxTokens = max(d.MaxTokens, 0)
-				enterpriseInfo.Direct = directConfig(enterpriseInfo.Provider, d.CustomConfig)
+				if name == "" {
+					name = cfg.DisplayModelName
+				}
+				if name == "" {
+					name = cfg.ConfigName
+				}
+			} else if source == "2" || source == "3" || name == "" || cfg.Custom || strings.HasPrefix(strings.ToLower(cfg.ConfigName), "custom_model") || cfg.DisplayConfig.Custom || builderPresent(cfg.DisplayConfig.Builder) {
+				continue
 			}
-		}
-		options := []string{}
-		for _, raw := range cfg.ReasoningEffortConfig.Options {
-			var option string
-			if json.Unmarshal(raw, &option) == nil && NativeEffortName(option) != "" && !slices.Contains(options, option) {
-				options = append(options, option)
+			if group.Function == "" && configIsSoloAgentOnly(cfg.ConfigName) {
+				continue
 			}
+			if !a.EnterpriseConsole && !IsIntlVariant(a.Variant) {
+				if identities := modelPlanIDs(cfg.Contact); len(identities) > 0 {
+					if !planRead {
+						planRead = true
+						if usage, err := c.UserEntUsage(a); err == nil {
+							plan = usage.cnPlan()
+						}
+					}
+					if plan != nil && !slices.Contains(identities, *plan) {
+						continue
+					}
+				}
+			}
+			maxTokens := int64(0)
+			selected := -1
+			costs := []float64{}
+			for i, detail := range cfg.Details {
+				if detail.ModelName != "" && (selected < 0 || strings.HasSuffix(detail.ModelName, "__dev") && !strings.HasSuffix(cfg.Details[selected].ModelName, "__dev")) {
+					selected = i
+				}
+				var cost *float64
+				if json.Unmarshal(detail.EntitlementCost, &cost) == nil && cost != nil && *cost >= 0 {
+					costs = append(costs, *cost)
+				}
+				if detail.MaxTokens > 0 && (maxTokens == 0 || detail.MaxTokens < maxTokens) {
+					maxTokens = detail.MaxTokens
+				}
+			}
+			var enterpriseInfo *EnterpriseModel
+			multimodal := cfg.DisplayConfig.Multimodal
+			if cfg.Multimodal != nil {
+				multimodal = cfg.Multimodal
+			}
+			if enterprise {
+				enterpriseInfo = &EnterpriseModel{Provider: cfg.Provider}
+				maxTokens = 0
+				if selected >= 0 {
+					d := cfg.Details[selected]
+					enterpriseInfo.ModelName, enterpriseInfo.PromptMax = d.ModelName, d.PromptMax
+					if enterpriseInfo.Provider == "" {
+						enterpriseInfo.Provider = d.Provider
+					}
+					maxTokens = max(d.MaxTokens, 0)
+					enterpriseInfo.Direct = directConfig(enterpriseInfo.Provider, d.CustomConfig)
+				}
+			}
+			options := []string{}
+			for _, raw := range cfg.ReasoningEffortConfig.Options {
+				var option string
+				if json.Unmarshal(raw, &option) == nil && NativeEffortName(option) != "" && !slices.Contains(options, option) {
+					options = append(options, option)
+				}
+			}
+			nativeModel := ""
+			maxNativeModel := ""
+			var maxNativeTokens int64
+			if group.Function != "" {
+				for _, detail := range cfg.Details {
+					if strings.HasSuffix(detail.ModelName, "__max") {
+						maxNativeModel, maxNativeTokens = detail.ModelName, detail.MaxTokens
+						break
+					}
+				}
+			}
+			if group.Function != "" && selected >= 0 && strings.HasSuffix(cfg.Details[selected].ModelName, "__dev") {
+				nativeModel = cfg.Details[selected].ModelName
+				if n := cfg.Details[selected].MaxTokens; n > 0 {
+					maxTokens = n
+				}
+			}
+			out = append(out, ModelInfo{
+				Function: group.Function, NativeModel: nativeModel,
+				MaxNativeModel: maxNativeModel, MaxNativeTokens: maxNativeTokens,
+				ConfigName:      cfg.ConfigName,
+				Enterprise:      enterpriseInfo,
+				SupportsMaxMode: cfg.DisplayConfig.MaxMode, MaxContextWindow: cfg.ContextWindowTokens.Max,
+				ConsoleRoute:           enterpriseRoute,
+				ReasoningOptions:       options,
+				DefaultReasoning:       cfg.ReasoningEffortConfig.DefaultLevel,
+				ID:                     cfg.ConfigName,
+				Name:                   name,
+				ContextWindow:          cfg.ContextWindowTokens.Dev,
+				MaxTokens:              maxTokens,
+				Multimodal:             multimodal,
+				Capability:             cfg.DisplayConfig.Capability,
+				ThinkingControl:        cfg.ReasoningEffortConfig.SupportThinking,
+				ToolResponseMultimodal: cfg.DisplayConfig.ToolResponseMultimodal,
+				EntitlementCosts:       costs,
+				Pricing:                []ModelPrice{parseModelPrice(cfg.Contact, a.Variant)},
+			})
 		}
-		out = append(out, ModelInfo{
-			ConfigName:      cfg.ConfigName,
-			Enterprise:      enterpriseInfo,
-			SupportsMaxMode: cfg.DisplayConfig.MaxMode, MaxContextWindow: cfg.ContextWindowTokens.Max,
-			ConsoleRoute:           enterpriseRoute,
-			ReasoningOptions:       options,
-			DefaultReasoning:       cfg.ReasoningEffortConfig.DefaultLevel,
-			ID:                     cfg.ConfigName,
-			Name:                   name,
-			ContextWindow:          cfg.ContextWindowTokens.Dev,
-			MaxTokens:              maxTokens,
-			Multimodal:             multimodal,
-			Capability:             cfg.DisplayConfig.Capability,
-			ThinkingControl:        cfg.ReasoningEffortConfig.SupportThinking,
-			ToolResponseMultimodal: cfg.DisplayConfig.ToolResponseMultimodal,
-			EntitlementCosts:       costs,
-			Pricing:                []ModelPrice{parseModelPrice(cfg.Contact, a.Variant)},
-		})
+	}
+	if rawEntries == 0 && !a.EnterpriseConsole {
+		return nil, errors.New("Trae returned no model entries")
 	}
 	presets := map[string]bool{}
 	for _, m := range out {
@@ -598,7 +647,7 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 			out[i].ID = out[i].EnterpriseID()
 		}
 	}
-	return out, nil
+	return mergeFunctionModels(out), nil
 }
 
 func (m ModelInfo) EnterpriseID() string {
@@ -1671,6 +1720,12 @@ func checkinReward(data []byte) *int64 {
 
 func (m ModelInfo) WithMaxMode(enabled bool) ModelInfo {
 	m.UseMaxMode = enabled && m.SupportsMaxMode && m.MaxContextWindow > m.ContextWindow
+	if m.UseMaxMode && m.MaxNativeModel != "" {
+		m.Function, m.NativeModel = m.MaxFunction, m.MaxNativeModel
+		if m.MaxNativeTokens > 0 {
+			m.MaxTokens = m.MaxNativeTokens
+		}
+	}
 	return m
 }
 func (m ModelInfo) EffectiveContextWindow() int64 {

@@ -196,6 +196,65 @@ func TestRetiredModelDoesNotDisableAnotherZenLane(t *testing.T) {
 	}
 }
 
+func TestGoKeyOffersOnlyZenFreeTextViaPublicTransport(t *testing.T) {
+	prices, err := decodeModelsDev([]byte(`{"opencode":{"models":{"messages-free":{"cost":{"input":0,"output":0},"provider":{"api":"https://opencode.ai/inference/anthropic/v1"}},"zen-free":{"cost":{"input":0,"output":0}},"go-free":{"cost":{"input":0,"output":0}},"paid-free":{"cost":{"input":2,"output":2}},"image-free":{"cost":{"input":0,"output":0},"modalities":{"output":["image"]}},"retired-free":{"status":"deprecated","cost":{"input":0,"output":0}}}},"opencode-go":{"models":{"go-free":{}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := NewCatalog(TierGo, nil)
+	cat.setModelOrigins("https://opencode.ai/zen", "https://opencode.ai/zen/go", "https://custom.invalid/zen")
+	cat.SetPricingStore(&PricingStore{models: prices, updatedAt: time.Now()})
+	cat.ReplaceWithCapabilities(nil, []string{"go-free"}, map[Tier]map[string]protocol.Protocol{TierGo: {"go-free": protocol.Chat}}, nil, nil)
+	routes, _ := cat.AvailableModels(false, true, false)
+	if len(routes) != 3 || routes[0].ID != "go-free" || routes[0].GoZenFree ||
+		routes[1].ID != "messages-free" || !routes[1].GoZenFree || routes[1].Protocol != protocol.Anthropic ||
+		routes[2].ID != "zen-free" || !routes[2].GoZenFree {
+		t.Fatal("wrong published Go and Zen models", routes)
+	}
+	route := routes[2]
+	transports, err := newTransportPool([]string{"direct"}, PerformanceConfig{}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transports.items[0].checking.Store(true)
+	calls := 0
+	transports.items[0].client = &http.Client{Transport: fallbackTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.Host != "opencode.ai" {
+			t.Error("unexpected Zen route or credential")
+		}
+		switch calls {
+		case 1:
+			if r.URL.Path != "/inference/openai/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer public" || r.Header.Get("x-api-key") != "" {
+				t.Error("wrong Zen Chat path", r.URL.Path)
+			}
+		case 2:
+			if r.URL.Path != "/inference/anthropic/v1/messages" || r.Header.Get("x-api-key") != "public" || r.Header.Get("Authorization") != "" {
+				t.Error("wrong Zen Messages path", r.URL.Path)
+			}
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"ok"}}]}`)), Request: r}, nil
+	})}
+	goPool, _ := newNodePool([]string{"fixture-go-secret"}, transports, time.Second)
+	rt := &Runtime{catalog: cat, cfg: Config{Retry: RetryConfig{MaxAttempts: 1}}, goNodes: goPool, zenNodes: &nodePool{}, anonymous: newAnonymousPool(true, transports, time.Second), goSubscription: &subscriptionState{}}
+	rt.cfg.Upstream.Anonymous = "https://custom.invalid/zen"
+	bodies := fixtureRouteBodies(map[Tier][]byte{TierZen: []byte(`{"model":"zen-free","messages":[]}`)})
+	resp, _, used, err := rt.doUpstreamTiers(t.Context(), route, bodies, RequestIDs{}, 0)
+	if err != nil || resp == nil || resp.StatusCode != 200 || calls != 1 || used != 1 {
+		t.Fatal(err, calls, used)
+	}
+	resp.Body.Close()
+	resp, _, used, err = rt.doUpstreamTiers(t.Context(), routes[1], bodies, RequestIDs{}, 0)
+	if err != nil || resp == nil || resp.StatusCode != 200 || calls != 2 || used != 1 {
+		t.Fatal(err, calls, used)
+	}
+	resp.Body.Close()
+	cat.setModelOrigins("https://opencode.ai/zen", "https://custom.invalid/go", "https://opencode.ai/inference")
+	if _, err := cat.Route("zen-free", false, true, false); err == nil {
+		t.Fatal("custom Go URL enabled public access")
+	}
+}
+
 func TestResponsesThinkingBudgetReachesNativeMessages(t *testing.T) {
 	transports, err := newTransportPool([]string{"direct"}, PerformanceConfig{}, time.Second)
 	if err != nil {

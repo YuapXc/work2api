@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -369,6 +370,7 @@ func checkinAccount(ctx context.Context, acct *account.Account) CheckinResult {
 	// 注意：不走 daily-check-in/claim —— 该 legacy 端点已 DISABLED，
 	// 却对未领取日也恒返回 409，会误判"已领取"导致跳过真实领取（实测 2026-09-21 不发积分）
 	r := campaignsCheckin(ctx, deviceToken, &res)
+	explainFreeCheckin(ctx, deviceToken, &r)
 
 	// 只读补充 legacy 统计（DISABLED 时恒 0，不影响结果；上游恢复后可提供 streak）
 	if r.Status != checkinStatusError && r.Status != "paused" && r.Status != "reauthorize" {
@@ -376,6 +378,13 @@ func checkinAccount(ctx context.Context, acct *account.Account) CheckinResult {
 	}
 
 	return finalizeCheckin(acct.ID, r)
+}
+
+func explainFreeCheckin(ctx context.Context, token string, result *CheckinResult) {
+	if result.Status == checkinStatusNoCampaign && strings.EqualFold(account.FetchPlanContext(ctx, token, account.RegionCN), "Free") {
+		result.Status = "ineligible"
+		result.Message = "Qoder 体验版无法领取每日 100 Credits"
+	}
 }
 
 // finalizeCheckin 收尾：写入/读取本地签到历史并把统计拼进消息
@@ -683,6 +692,7 @@ func CheckinWithTokenContext(ctx context.Context, accountID, name, deviceToken s
 		return res
 	}
 	r := campaignsCheckin(ctx, deviceToken, &res)
+	explainFreeCheckin(ctx, deviceToken, &r)
 	if r.Status != checkinStatusError && r.Status != "paused" && r.Status != "reauthorize" {
 		readDailyCheckinStats(ctx, deviceToken, &r)
 	}

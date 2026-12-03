@@ -326,6 +326,7 @@ func ImportAndActivate(a *Account, secret string, activate ...bool) (err error) 
 	if err = SetGatewayHidden(a.ID, false); err != nil {
 		return err
 	}
+	delete(pendingRenewals, tokenPath)
 	if makeActive {
 		a.Active = true
 	}

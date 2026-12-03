@@ -487,6 +487,7 @@ func DeepCopyMap(m map[string]interface{}) map[string]interface{} {
 
 // CallOpts 控制单次 CallQoder 的可选行为。
 type CallOpts struct {
+	format          responseFormat
 	Stream          bool
 	ReasoningSet    bool
 	ReasoningEffort string
@@ -497,7 +498,7 @@ type CallOpts struct {
 func requestCallOpts(req map[string]interface{}) CallOpts {
 	enabled, specified := protocol.ReasoningEnabled(req)
 	stream, _ := req["stream"].(bool)
-	opts := CallOpts{Stream: stream, IsReasoning: enabled, ReasoningSet: specified, ReasoningEffort: protocol.ExplicitReasoningEffort(req)}
+	opts := CallOpts{Stream: stream, IsReasoning: enabled, ReasoningSet: specified, ReasoningEffort: protocol.ExplicitReasoningEffort(req), format: requestFormat(req)}
 	for _, key := range []string{"max_output_tokens", "max_completion_tokens", "max_tokens"} {
 		switch n := req[key].(type) {
 		case int:
@@ -581,8 +582,16 @@ func (b *Bridge) CallQoderWithOpts(ctx context.Context, agent string, messages [
 	}
 	current := b
 	began := time.Now()
+	tools, instruction, internalTool := opts.format.prepare(tools)
+	if instruction != "" {
+		messages = appendFormatInstruction(messages, instruction)
+	}
 	for {
 		emitted := false
+		answer := formatAnswer{limit: streamwatch.ResponseLimit(ctx)}
+		if answer.limit == 0 {
+			answer.limit = streamwatch.DefaultResponseBytes
+		}
 		err := current.callQoderWithOpts(ctx, messages, model, physical, tools, opts, began, func(d Delta) {
 			if d.Content != "" || d.Reasoning != "" || streamwatch.HasToolArguments(d.ToolCalls) {
 				streamwatch.Generation(ctx)
@@ -590,8 +599,20 @@ func (b *Bridge) CallQoderWithOpts(ctx context.Context, agent string, messages [
 			if !d.isEmpty() {
 				emitted = true
 			}
-			onDelta(d)
+			if internalTool {
+				answer.feed(d, onDelta)
+			} else {
+				onDelta(d)
+			}
 		})
+		if internalTool {
+			if answer.tooLarge {
+				return streamwatch.ErrResponseTooLarge
+			}
+			if ctx.Err() == nil {
+				answer.flush(onDelta)
+			}
+		}
 		next, _ := ctx.Value(accountFallbackKey{}).(AccountFallback)
 		if err == nil || emitted || ctx.Err() != nil || next == nil {
 			return err

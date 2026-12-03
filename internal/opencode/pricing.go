@@ -12,11 +12,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"work2api/internal/core/protocol"
 	"work2api/internal/jsonutil"
 	"work2api/internal/statebackup"
 )
@@ -37,6 +39,8 @@ type Price struct {
 	Limits          map[Tier]ModelLimits `json:"limits,omitempty"`
 	Deprecated      bool                 `json:"deprecated"`
 	DeprecatedTiers map[Tier]bool        `json:"deprecated_tiers,omitempty"`
+	ZenNonText      bool                 `json:"zen_non_text,omitempty"`
+	ZenProtocol     protocol.Protocol    `json:"zen_protocol,omitempty"`
 }
 type ModelLimits struct {
 	ContextWindow int `json:"context_window,omitempty"`
@@ -274,6 +278,38 @@ func (store *PricingStore) deprecatedFor(model string, tier Tier) bool {
 	return p.DeprecatedTiers[tier] || p.SourceTier == tier && p.Deprecated
 }
 
+func (store *PricingStore) listedFor(model string, tier Tier) bool {
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	p := store.models[model]
+	_, exists := p.Limits[tier]
+	return exists || p.SourceTier == tier
+}
+
+func listedZenFreeText(p Price) bool {
+	return p.SourceTier == TierZen && !p.Deprecated && !p.ZenNonText &&
+		(p.Input != nil && p.Output != nil && *p.Input == 0 && *p.Output == 0 ||
+			isFreeModel(p.ID) && (p.Input == nil || *p.Input == 0) && (p.Output == nil || *p.Output == 0))
+}
+
+func (store *PricingStore) isListedZenFreeText(model string) bool {
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	return listedZenFreeText(store.models[model])
+}
+
+func (store *PricingStore) zenFreeTextIDs() []string {
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	var ids []string
+	for id, price := range store.models {
+		if listedZenFreeText(price) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
 func (store *PricingStore) Snapshot() MetadataSnapshot {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
@@ -355,6 +391,14 @@ func decodeModelsDev(data []byte) (map[string]Price, error) {
 			price, exists := result[modelID]
 			if !exists || price.SourceTier == TierGo && tier == TierZen {
 				price = Price{ID: modelID, Input: numberPointer(cost, "input"), Output: numberPointer(cost, "output"), CacheRead: numberPointer(cost, "cache_read"), CacheWrite: numberPointer(cost, "cache_write"), Deprecated: metadataDeprecated(model), SourceTier: tier, Limits: price.Limits, DeprecatedTiers: price.DeprecatedTiers}
+				if tier == TierZen {
+					output, _ := jsonutil.AnyAt(model, "modalities", "output").([]any)
+					price.ZenNonText = len(output) > 0 && !slices.Contains(output, any("text"))
+					switch strings.TrimRight(jsonutil.StringAt(model, "provider", "api"), "/") {
+					case "https://opencode.ai/inference/anthropic", "https://opencode.ai/inference/anthropic/v1":
+						price.ZenProtocol = protocol.Anthropic
+					}
+				}
 			}
 			if price.Limits == nil {
 				price.Limits = make(map[Tier]ModelLimits)
