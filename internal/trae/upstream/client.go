@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"work2api/internal/jsonutil"
 	"work2api/internal/trae/auth"
 )
 
@@ -875,6 +876,9 @@ func (c *Client) CheckinClaim(a *auth.Auth, deviceID ...string) (*CheckinClaimRe
 			}
 			log.Printf("checkin claim: %s scheme %s -> biz_code=%d msg=%q", ugBodyLabel(body), scheme, code, msg)
 			lastBiz = bizError(code, "签到领取失败", msg)
+			if code == 9095 {
+				return nil, lastBiz
+			}
 			if code == 9074 {
 				break // 活动校验拒绝：换 req_source 再试（v0.12.41），同源换鉴权方案无意义
 			}
@@ -1558,6 +1562,7 @@ func (m ModelInfo) NativeEffort(effort string) (string, bool) {
 type EnterpriseQuota struct {
 	Limit, Used *float64
 	Reset       *float64
+	Unit        string
 	Unlimited   bool
 	Partial     bool
 }
@@ -1566,7 +1571,7 @@ func (c *Client) EnterpriseUsage(ctx context.Context, a *auth.Auth) (*Enterprise
 	ask := func(path string) (map[string]any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.EnterpriseHost+"/trae/gtm/tob/api/v1/config/"+path, strings.NewReader("{}"))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.EnterpriseHost+path, strings.NewReader("{}"))
 		if err != nil {
 			return nil, err
 		}
@@ -1589,19 +1594,17 @@ func (c *Client) EnterpriseUsage(ctx context.Context, a *auth.Auth) (*Enterprise
 		}
 		return v, nil
 	}
-	quota, err := ask("get_personal_quota")
+	const seatPath = "/trae/gtm/tob/api/v1/config/"
+	quota, err := ask(seatPath + "get_personal_quota")
 	if err != nil {
 		return nil, err
 	}
-	result, err := parseEnterpriseQuota(quota, nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	spent, spendErr := ask("get_user_model_usage")
-	core, coreErr := ask("get_personal_core_data")
-	result, err = parseEnterpriseQuota(quota, spent, core)
+	spent, spendErr := ask(seatPath + "get_user_model_usage")
+	core, coreErr := ask(seatPath + "get_personal_core_data")
+	user, _ := ask(EpUserInfo)
+	result, err := parseEnterpriseQuota(quota, spent, core, user)
 	if err == nil {
-		result.Partial = spendErr != nil || coreErr != nil || result.Used == nil
+		result.Partial = !result.Unlimited && (spendErr != nil || coreErr != nil || result.Used == nil)
 	}
 	return result, err
 }
@@ -1624,14 +1627,28 @@ func enterpriseNumber(v any) (float64, bool) {
 	}
 	return n, !math.IsNaN(n) && !math.IsInf(n, 0)
 }
-func parseEnterpriseQuota(quota, spent, core map[string]any) (*EnterpriseQuota, error) {
+func parseEnterpriseQuota(quota, spent, core, user map[string]any) (*EnterpriseQuota, error) {
 	q, _ := quota["user_model_quota"].(map[string]any)
 	limit, ok := enterpriseNumber(q["seat_pool_currency_quota"])
+	unit, field, scale := "CNY", "total_cost_currency", 1.0
+	product := jsonutil.AnyAt(user, "Data", "TenantInfoBase", "ProductType")
+	if product == nil {
+		product = jsonutil.AnyAt(user, "TenantInfoBase", "ProductType")
+	}
+	switch fmt.Sprint(product) {
+	case "210", "220", "230", "310":
+		tokenLimit, known := enterpriseNumber(q["seat_pool_token_quota"])
+		if known && tokenLimit != 0 {
+			limit, ok = tokenLimit, true
+			unit, field, scale = "tokens", "total_token_usage", 1e4
+		}
+	}
 	if !ok {
 		return nil, fmt.Errorf("enterprise quota missing seat pool")
 	}
-	result := &EnterpriseQuota{Unlimited: limit < 0 || limit >= 1e9}
+	result := &EnterpriseQuota{Unit: unit, Unlimited: limit < 0 || limit >= 1e9}
 	if !result.Unlimited {
+		limit *= scale
 		result.Limit = &limit
 	}
 	rows, ok := spent["user_usage_list"].([]any)
@@ -1670,7 +1687,7 @@ func parseEnterpriseQuota(quota, spent, core map[string]any) (*EnterpriseQuota, 
 				}
 				for _, rawModel := range models {
 					model, _ := rawModel.(map[string]any)
-					n, known := enterpriseNumber(model["total_cost_currency"])
+					n, known := enterpriseNumber(model[field])
 					if !known || n < 0 {
 						valid = false
 						break
@@ -1701,21 +1718,11 @@ func parseEnterpriseQuota(quota, spent, core map[string]any) (*EnterpriseQuota, 
 func checkinReward(data []byte) *int64 {
 	var value struct {
 		Credits *int64 `json:"credits"`
-		Extra   *int64 `json:"extra_credits"`
 	}
-	if json.Unmarshal(data, &value) != nil || value.Credits == nil && value.Extra == nil {
+	if json.Unmarshal(data, &value) != nil || value.Credits == nil || *value.Credits < 0 {
 		return nil
 	}
-	var total int64
-	for _, n := range []*int64{value.Credits, value.Extra} {
-		if n != nil {
-			if *n < 0 || *n > math.MaxInt64-total {
-				return nil
-			}
-			total += *n
-		}
-	}
-	return &total
+	return value.Credits
 }
 
 func (m ModelInfo) WithMaxMode(enabled bool) ModelInfo {

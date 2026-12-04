@@ -493,6 +493,10 @@ func (r *Runtime) ExportCredentials() (map[string]any, error) {
 
 // AdminCheckin runs the campaigns checkin for every usable qoder credential.
 func (r *Runtime) AdminCheckin(ctx context.Context) (map[string]any, error) {
+	return r.runCheckin(ctx, nil)
+}
+
+func (r *Runtime) runCheckin(ctx context.Context, skip func(string) bool) (map[string]any, error) {
 	r.mu.Lock()
 	if flight := r.checkinFlight; flight != nil {
 		r.mu.Unlock()
@@ -500,21 +504,30 @@ func (r *Runtime) AdminCheckin(ctx context.Context) (map[string]any, error) {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-flight.done:
+			if skip == nil && flight.partial && flight.err == nil {
+				return r.runCheckin(ctx, nil)
+			}
 			return flight.result, flight.err
 		}
 	}
-	flight := &checkinFlight{done: make(chan struct{})}
+	flight := &checkinFlight{done: make(chan struct{}), partial: skip != nil}
 	r.checkinFlight = flight
 	r.mu.Unlock()
 	defer func() { r.mu.Lock(); r.checkinFlight = nil; close(flight.done); r.mu.Unlock() }()
 	results := []map[string]any{}
+	if skip == nil {
+		skip = func(string) bool { return false }
+	}
 	if dataDirExists() {
-		for _, res := range checkin.CheckinAllContext(ctx) {
+		for _, res := range checkin.CheckinAllContext(ctx, skip) {
 			results = append(results, checkinRow(res))
 		}
 	}
 	for _, c := range r.detectLocal() {
 		id := "qoder-local-" + c.Region
+		if skip(id) {
+			continue
+		}
 		if account.NormalizeRegion(c.Region) != account.RegionCN {
 			results = append(results, map[string]any{"account_id": id, "account": "本地 Qoder（" + c.Region + "）", "ok": false, "status": "unsupported", "message": "暂不支持国际站签到"})
 			continue
@@ -528,11 +541,15 @@ func (r *Runtime) AdminCheckin(ctx context.Context) (map[string]any, error) {
 }
 
 func checkinRow(res checkin.CheckinResult) map[string]any {
-	return map[string]any{
+	row := map[string]any{
 		"account_id": res.AccountID, "account": res.Account,
 		"ok": res.Succeeded(), "status": res.Status, "message": res.Message,
 		"amount": res.Amount, "streak_days": res.StreakDays,
 	}
+	if res.RetryAt > 0 {
+		row["retry_at"] = res.RetryAt
+	}
+	return row
 }
 
 // AdminRefreshCredits fetches the picked account's quota. Quota is queried with a

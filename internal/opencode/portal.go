@@ -30,6 +30,12 @@ func (rt *Runtime) routeAccountUIDs(route Route) []string {
 	if route.Anonymous {
 		ids = append(ids, "opencode:anonymous")
 	}
+	if route.GoZenFree {
+		for _, node := range rt.goNodes.nodes {
+			ids = append(ids, PortalKeyUID(node.key))
+		}
+		return ids
+	}
 	tiers := route.KeyTiers
 	if len(tiers) == 0 && !route.Anonymous {
 		tiers = []Tier{route.Tier}

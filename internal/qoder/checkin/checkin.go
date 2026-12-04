@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +42,7 @@ type CheckinResult struct {
 	// WindowDate 本次领取对应的活动窗口日期（YYYY-MM-DD），用于本地历史记录。
 	// 用窗口日期而非自然日，避免 10:00 前把「昨天的窗口」误记到今天。
 	WindowDate string `json:"-"`
+	RetryAt    int64  `json:"-"`
 }
 
 const (
@@ -373,7 +375,7 @@ func checkinAccount(ctx context.Context, acct *account.Account) CheckinResult {
 	explainFreeCheckin(ctx, deviceToken, &r)
 
 	// 只读补充 legacy 统计（DISABLED 时恒 0，不影响结果；上游恢复后可提供 streak）
-	if r.Status != checkinStatusError && r.Status != "paused" && r.Status != "reauthorize" {
+	if r.Status != checkinStatusError && r.Status != "paused" && r.Status != "reauthorize" && r.Status != "ineligible" && r.Status != "scheduled" {
 		readDailyCheckinStats(ctx, deviceToken, &r)
 	}
 
@@ -384,6 +386,7 @@ func explainFreeCheckin(ctx context.Context, token string, result *CheckinResult
 	if result.Status == checkinStatusNoCampaign && strings.EqualFold(account.FetchPlanContext(ctx, token, account.RegionCN), "Free") {
 		result.Status = "ineligible"
 		result.Message = "Qoder 体验版无法领取每日 100 Credits"
+		result.RetryAt = 0
 	}
 }
 
@@ -517,12 +520,26 @@ func campaignsCheckinRaw(ctx context.Context, deviceToken string, res *CheckinRe
 	var target *campaignInfo
 	var benefitCampaign *campaignInfo
 	alreadyClaimed := false
+	now := time.Now().Unix()
+	var nextOpen, nextWindow int64
 	for i := range campaigns {
 		c := &campaigns[i]
 		if c.ActionType != "CLAIM_BENEFIT" {
 			continue
 		}
-		benefitCampaign = c // 任意状态，用于取窗口日期
+		if c.StartAt > now {
+			if nextOpen == 0 || c.StartAt < nextOpen {
+				nextOpen = c.StartAt
+			}
+			continue
+		}
+		if c.EndAt > 0 && c.EndAt <= now {
+			continue
+		}
+		benefitCampaign = c
+		if c.EndAt > now && (nextWindow == 0 || c.EndAt < nextWindow) {
+			nextWindow = c.EndAt
+		}
 		if c.ClaimStatus == "CLAIMABLE" {
 			target = c
 		} else if c.ClaimStatus == "CLAIMED" {
@@ -544,9 +561,14 @@ func campaignsCheckinRaw(ctx context.Context, deviceToken string, res *CheckinRe
 		if alreadyClaimed {
 			res.Status = checkinStatusAlreadyClaimed
 			res.Message = windowHint(res, "今日已领取")
+		} else if nextOpen > 0 {
+			res.Status = "scheduled"
+			res.Message = "签到活动尚未开放"
+			res.RetryAt = nextOpen
 		} else {
 			res.Status = checkinStatusNoCampaign
 			res.Message = "无可用签到活动"
+			res.RetryAt = nextWindow
 		}
 		return *res
 	}
@@ -588,7 +610,7 @@ func campaignsCheckinRaw(ctx context.Context, deviceToken string, res *CheckinRe
 
 // CheckinAll 对所有有 secret 的账号执行签到
 func CheckinAll() []CheckinResult { return CheckinAllContext(context.Background()) }
-func CheckinAllContext(ctx context.Context) []CheckinResult {
+func CheckinAllContext(ctx context.Context, skip ...func(string) bool) []CheckinResult {
 	accounts, err := account.List()
 	if err != nil {
 		return []CheckinResult{{
@@ -597,6 +619,9 @@ func CheckinAllContext(ctx context.Context) []CheckinResult {
 		}}
 	}
 
+	if len(skip) > 0 {
+		accounts = slices.DeleteFunc(accounts, func(a account.Account) bool { return skip[0](a.ID) })
+	}
 	return checkinBatch(ctx, accounts, func(ctx context.Context, acct *account.Account) CheckinResult {
 		if !account.HasSecret(acct.ID) {
 			return CheckinResult{
@@ -693,7 +718,7 @@ func CheckinWithTokenContext(ctx context.Context, accountID, name, deviceToken s
 	}
 	r := campaignsCheckin(ctx, deviceToken, &res)
 	explainFreeCheckin(ctx, deviceToken, &r)
-	if r.Status != checkinStatusError && r.Status != "paused" && r.Status != "reauthorize" {
+	if r.Status != checkinStatusError && r.Status != "paused" && r.Status != "reauthorize" && r.Status != "ineligible" && r.Status != "scheduled" {
 		readDailyCheckinStats(ctx, deviceToken, &r)
 	}
 	return finalizeCheckin(accountID, r)

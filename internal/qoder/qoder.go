@@ -58,7 +58,7 @@ type Runtime struct {
 	checkinFlight        *checkinFlight
 	maintenanceMu        sync.Mutex
 	autoWindow           string
-	autoAttempts         int
+	autoCheckins         map[string]autoCheckinState
 	autoRetry            time.Time
 	lastQuotaMaintenance time.Time
 	lastTokenMaintenance time.Time
@@ -116,9 +116,10 @@ type quotaEntry struct {
 }
 
 type checkinFlight struct {
-	done   chan struct{}
-	result map[string]any
-	err    error
+	done    chan struct{}
+	result  map[string]any
+	err     error
+	partial bool
 }
 
 // New constructs the qoder runtime. It applies the qoder2api install salt so

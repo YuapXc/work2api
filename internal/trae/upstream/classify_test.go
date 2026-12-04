@@ -198,23 +198,57 @@ func TestEnterpriseSeatUsageUsesOnlyOwnSeat(t *testing.T) {
 	c := New()
 	c.EnterpriseHost = srv.URL
 	q, err := c.EnterpriseUsage(context.Background(), &auth.Auth{AccessToken: "fixture", Variant: "cn"})
-	if err != nil || q.Used == nil || *q.Used != 3.25 || q.Limit == nil || *q.Limit != 100 || q.Reset == nil || *q.Reset != 1800000000 || q.Partial || calls != 3 {
+	if err != nil || q.Used == nil || *q.Used != 3.25 || q.Limit == nil || *q.Limit != 100 || q.Reset == nil || *q.Reset != 1800000000 || q.Partial || q.Unit != "CNY" || calls != 4 {
 		t.Fatal("incorrect seat usage", q, err, calls)
 	}
 	quota := map[string]any{"user_model_quota": map[string]any{"seat_pool_currency_quota": 100.0}}
 	spent := map[string]any{"user_usage_list": []any{map[string]any{"user_id": "a"}, map[string]any{"user_id": "b"}}}
-	q, err = parseEnterpriseQuota(quota, spent, nil)
+	q, err = parseEnterpriseQuota(quota, spent, nil, nil)
 	if err != nil || q.Used != nil {
 		t.Fatal("ambiguous seats guessed", q, err)
 	}
-	q, err = parseEnterpriseQuota(quota, nil, nil)
+	q, err = parseEnterpriseQuota(quota, nil, nil, nil)
 	if err != nil || q.Used != nil {
 		t.Fatal("missing spend became zero", q, err)
 	}
 	quota["user_model_quota"].(map[string]any)["seat_pool_currency_quota"] = 9999999999.0
-	q, err = parseEnterpriseQuota(quota, nil, nil)
+	q, err = parseEnterpriseQuota(quota, nil, nil, nil)
 	if err != nil || !q.Unlimited || q.Limit != nil {
 		t.Fatal("unlimited became budget", q, err)
+	}
+}
+
+func TestEnterpriseTokenSeatUsesTenantProduct(t *testing.T) {
+	var quota, spent, core map[string]any
+	for target, raw := range map[*map[string]any]string{
+		&quota: `{"user_model_quota":{"user_id":"me","seat_pool_token_quota":"5000","seat_pool_currency_quota":800}}`,
+		&spent: `{"user_usage_list":[{"user_id":"other","in_seat_detail":{"chat_usage_details":[{"total_token_usage":9999}]}},{"user_id":"me","in_seat_detail":{"chat_usage_details":[{"total_token_usage":"512000","total_cost_currency":1.25},{"total_token_usage":191112,"total_cost_currency":2}]}}]}`,
+		&core:  `{"Data":{"ResetTime":1800000000000}}`,
+	} {
+		if err := json.Unmarshal([]byte(raw), target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, product := range []any{float64(210), "220", float64(230), "310", float64(102), nil} {
+		user := map[string]any{"Data": map[string]any{"TenantInfoBase": map[string]any{"ProductType": product}}}
+		got, err := parseEnterpriseQuota(quota, spent, core, user)
+		wantUnit, wantLimit, wantUsed := "tokens", 50_000_000.0, 703_112.0
+		if product == float64(102) || product == nil {
+			wantUnit, wantLimit, wantUsed = "CNY", 800, 3.25
+		}
+		if err != nil || got.Unit != wantUnit || got.Limit == nil || *got.Limit != wantLimit || got.Used == nil || *got.Used != wantUsed ||
+			got.Reset == nil || *got.Reset != 1800000000 {
+			t.Fatal(product, got, err)
+		}
+	}
+	user := map[string]any{"Data": map[string]any{"TenantInfoBase": map[string]any{"ProductType": 220}}}
+	for _, limit := range []float64{0, 9999999999} {
+		quota["user_model_quota"].(map[string]any)["seat_pool_token_quota"] = limit
+		got, err := parseEnterpriseQuota(quota, nil, core, user)
+		if err != nil || (limit == 0 && (got.Unit != "CNY" || got.Unlimited)) ||
+			(limit > 0 && (got.Unit != "tokens" || !got.Unlimited || got.Limit != nil)) || got.Used != nil {
+			t.Fatal(limit, got, err)
+		}
 	}
 }
 

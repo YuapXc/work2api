@@ -284,6 +284,7 @@ type upstreamNode struct {
 	proxyIndex     atomic.Int64
 	failures       atomic.Uint32
 	cooldownUntil  atomic.Int64
+	console        zenConsole
 }
 
 type nodePool struct {

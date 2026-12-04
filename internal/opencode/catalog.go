@@ -91,6 +91,21 @@ type rejectedModel struct {
 const anonymousModelScope = "anonymous"
 const zenFreeOnGoScope = "go-zen-free"
 
+func officialInferenceURL(raw string) bool {
+	if officialGoBase(raw) {
+		return true
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "opencode.ai") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	switch strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/v1") {
+	case "/zen", "/inference", "/inference/openai", "/inference/anthropic":
+		return true
+	}
+	return false
+}
+
 func officialGoBase(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "opencode.ai") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {

@@ -1525,6 +1525,42 @@ func TestEnterpriseQuotaPublicationKeepsCurrencyAndFailureScope(t *testing.T) {
 	}
 }
 
+func TestEnterpriseTokenQuotaKeepsItsOwnBudget(t *testing.T) {
+	r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.URL.Path == upstream.EpUserInfo:
+			if req.Host != "console.enterprise.trae.cn" || req.Method != http.MethodPost || req.Header.Get("Authorization") == "" {
+				t.Error("wrong tenant lookup route", req.Host, req.URL.Path)
+			}
+			io.WriteString(w, `{"Data":{"TenantInfoBase":{"ProductType":220}}}`)
+		case strings.HasSuffix(req.URL.Path, "get_personal_quota"):
+			io.WriteString(w, `{"user_model_quota":{"user_id":"me","seat_pool_token_quota":5000,"seat_pool_currency_quota":800}}`)
+		case strings.HasSuffix(req.URL.Path, "get_user_model_usage"):
+			io.WriteString(w, `{"user_usage_list":[{"user_id":"me","in_seat_detail":{"chat_usage_details":[{"total_token_usage":703112,"total_cost_currency":25}]}}]}`)
+		case strings.HasSuffix(req.URL.Path, "get_personal_core_data"):
+			io.WriteString(w, `{"Data":{"ResetTime":1800000000000}}`)
+		default:
+			io.WriteString(w, `{"is_credits_billing":true,"user_entitlement_pack_list":[{"display_desc":"Consumer","entitlement_base_info":{"quota":{"credits_limit":4000}},"usage":{"credits_amount":4}}]}`)
+		}
+	})
+	a := &auth.Auth{UID: "me", Variant: "cn", AccessToken: "fixture", ExpiresAt: time.Now().Add(time.Hour).Unix(), EnterpriseConsole: true}
+	id := accountID(a.UID)
+	state := &accountState{Auth: a, Enabled: true, Identities: map[string]*auth.Auth{"cn": a}}
+	r.accounts[id] = state
+	if err := r.refreshQuota(t.Context(), id, true); err != nil {
+		t.Fatal(err)
+	}
+	data := r.AdminData(t.Context())
+	budget := state.creditBudget(nowSec())
+	if state.QuotaUnit != "tokens" || state.Total == nil || *state.Total != 50_000_000 || state.Remaining == nil || *state.Remaining != 49_296_888 ||
+		state.Expiry != nil || state.QuotaReset == nil || *state.QuotaReset != 1800000000 || len(state.CreditPackages) != 2 ||
+		state.CreditPackages[0]["display_only"] != true || data.Accounts[0]["quota_unit"] != "tokens" ||
+		budget.Domain != "tokens" || budget.Remaining == nil || *budget.Remaining != 49_296_888 ||
+		data.Budgets[0].Domain != "tokens" || data.Budgets[0].EstimateUnavailable == "" {
+		t.Fatal("enterprise seat and consumer credits were mixed")
+	}
+}
+
 func TestMaintenanceIdentitySeparatesEnterpriseScope(t *testing.T) {
 	a := &auth.Auth{AccessToken: "fixture", UID: "me", Variant: "cn"}
 	before := a.MaintenanceIdentity()

@@ -8,6 +8,12 @@ import (
 	"work2api/internal/qoder/checkin"
 )
 
+type autoCheckinState struct {
+	attempts int
+	next     time.Time
+	settled  bool
+}
+
 // Maintain is serialized by the scheduler; no independent immortal timer exists.
 func (r *Runtime) Maintain(ctx context.Context, settings map[string]string, now time.Time) {
 	if !r.maintenanceMu.TryLock() {
@@ -25,33 +31,33 @@ func (r *Runtime) Maintain(ctx context.Context, settings map[string]string, now 
 		window := checkin.WindowDate(now)
 		if r.autoWindow != window {
 			r.autoWindow = window
-			r.autoAttempts = 0
 			r.autoRetry = time.Time{}
+			r.autoCheckins = make(map[string]autoCheckinState)
 		}
-		if r.autoAttempts < 3 && !now.Before(r.autoRetry) {
-			r.autoAttempts++
-			result, err := r.AdminCheckin(ctx)
-			complete := err == nil
-			waiting, failed := false, err != nil
+		if !now.Before(r.autoRetry) {
+			result, err := r.runCheckin(ctx, func(id string) bool {
+				state := r.autoCheckins[id]
+				return state.settled || now.Before(state.next)
+			})
+			nextRun := now.Add(24 * time.Hour)
+			if err != nil {
+				nextRun = now.Add(time.Hour)
+			}
 			if rows, ok := result["results"].([]map[string]any); ok {
 				for _, row := range rows {
-					if row["status"] == "error" {
-						complete = false
-						failed = true
-					}
-					if row["status"] == "paused" || row["status"] == "reauthorize" {
-						complete = false
-						waiting = true
+					if id, _ := row["account_id"].(string); id != "" {
+						r.autoCheckins[id] = r.autoCheckins[id].after(row, now)
+					} else if row["status"] == "error" {
+						nextRun = now.Add(time.Hour)
 					}
 				}
 			}
-			if waiting && !failed {
-				r.autoAttempts--
+			for _, state := range r.autoCheckins {
+				if !state.settled && state.next.After(now) && state.next.Before(nextRun) {
+					nextRun = state.next
+				}
 			}
-			if complete {
-				r.autoAttempts = 3
-			}
-			r.autoRetry = now.Add(time.Hour)
+			r.autoRetry = nextRun
 		}
 	}
 	interval, err := strconv.Atoi(settings["credit_refresh_min"])
@@ -77,4 +83,22 @@ func (r *Runtime) Maintain(ctx context.Context, settings map[string]string, now 
 			r.refreshQuotaContext(ctx, "qoder-local-"+c.Region, "local", c.Region)
 		}
 	}
+}
+
+func (s autoCheckinState) after(row map[string]any, now time.Time) autoCheckinState {
+	switch row["status"] {
+	case "error":
+		s.attempts++
+		s.settled = s.attempts >= 3
+		s.next = now.Add(time.Hour)
+	case "paused", "reauthorize":
+		s.next = now.Add(time.Hour)
+	default:
+		if retry, ok := row["retry_at"].(int64); ok && retry > now.Unix() {
+			s.next = time.Unix(retry, 0)
+		} else {
+			s.settled = true
+		}
+	}
+	return s
 }

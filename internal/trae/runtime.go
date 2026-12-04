@@ -592,7 +592,7 @@ func (r *Runtime) importAccount(ctx context.Context, token string, opts map[stri
 		state.QuotaUnit, state.QuotaReset, state.QuotaUnlimited = previous.QuotaUnit, previous.QuotaReset, previous.QuotaUnlimited
 		state.QuotaAt, state.QuotaFailed, state.CreditPackages = previous.QuotaAt, previous.QuotaFailed, previous.CreditPackages
 	}
-	if previous != nil && previous.Auth != nil && (previous.QuotaUnit == "CNY") != a.UsesEnterpriseConsole() {
+	if previous != nil && previous.Auth != nil && isEnterpriseQuotaUnit(previous.QuotaUnit) != a.UsesEnterpriseConsole() {
 		state.Remaining, state.Total, state.Expiry = nil, nil, nil
 		state.QuotaUnit, state.QuotaReset, state.QuotaUnlimited = "", nil, false
 		state.QuotaAt, state.QuotaFailed, state.CreditPackages = time.Time{}, false, nil
@@ -769,12 +769,7 @@ func (r *Runtime) AdminData(context.Context) provider.AdminData {
 		}
 		row["quota_reset_at"], row["quota_unlimited"] = a.QuotaReset, a.QuotaUnlimited
 		data.Accounts = append(data.Accounts, row)
-		unitLabel := "积分"
-		domain := "credits"
-		if a.QuotaUnit == "CNY" {
-			unitLabel = "元"
-			domain = "CNY"
-		}
+		domain, unitLabel := a.quotaDomain()
 		budget := provider.CreditBudget(row, domain, label, unitLabel, float64(time.Now().Unix()))
 		budget.EstimateUnavailable = "缺少逐次调用消费依据"
 		data.Budgets = append(data.Budgets, budget)
@@ -847,11 +842,21 @@ func (r *Runtime) selectAccount(req provider.ServeRequest, model, session string
 	return r.selectAccountFor(req, model, session, tried, busy, false)
 }
 func (a *accountState) creditBudget(now float64) provider.BudgetPool {
-	domain, unit := "credits", "积分"
-	if a.QuotaUnit == "CNY" {
-		domain, unit = "CNY", "元"
-	}
+	domain, unit := a.quotaDomain()
 	return provider.CreditBudget(map[string]any{"credits_remaining": a.Remaining, "credits_expire_at": a.Expiry, "credit_packages": a.CreditPackages}, domain, "", unit, now)
+}
+
+func isEnterpriseQuotaUnit(unit string) bool { return unit == "CNY" || unit == "tokens" }
+
+func (a *accountState) quotaDomain() (string, string) {
+	switch a.QuotaUnit {
+	case "tokens":
+		return "tokens", "Tokens"
+	case "CNY":
+		return "CNY", "元"
+	default:
+		return "credits", "积分"
+	}
 }
 
 func (r *Runtime) selectAccountFor(req provider.ServeRequest, model, session string, tried, busy map[string]bool, image bool) (string, error) {

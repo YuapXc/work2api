@@ -132,6 +132,14 @@ func recoverRouteBodies(route Route, bodies routeBody) (routeBody, bool) {
 }
 
 func (rt *Runtime) doUpstreamTiers(ctx context.Context, route Route, bodies routeBody, ids RequestIDs, attemptOffset int) (*http.Response, Route, int, error) {
+	if ids.AccountUID == nil {
+		var uid string
+		ids.AccountUID = &uid
+	}
+	if route.GoZenFree {
+		resp, err, used := rt.doGoZenFree(ctx, route, bodies, ids, attemptOffset, "")
+		return resp, route, attemptOffset + used, err
+	}
 	var lastResponse *http.Response
 	var lastErr error
 	effectiveRoute := route
@@ -141,7 +149,7 @@ func (rt *Runtime) doUpstreamTiers(ctx context.Context, route Route, bodies rout
 		lastErr = provider.CheckDispatch(ctx, provider.AccountRef{Provider: runtimeName, LocalID: "opencode:anonymous"}, runtimePrefix+route.ID)
 	}
 	if route.Anonymous && lastErr == nil {
-		resp, err, used := rt.doAnonymousUpstream(ctx, route, bodies, ids, attempts)
+		resp, err, used := rt.doAnonymousUpstream(ctx, route, bodies, ids)
 		attempts += used
 		if err == nil && resp != nil && resp.StatusCode/100 == 2 {
 			return resp, route, attempts, nil
@@ -191,32 +199,27 @@ func (rt *Runtime) doUpstreamTiers(ctx context.Context, route Route, bodies rout
 		}
 		if tier == TierGo && rt.goKeyCount() > 0 && attempts < rt.cfg.Retry.MaxAttempts && err == nil &&
 			route.Protocols[TierZen] != "" && modelTierRejection(resp, TierGo, route.ID) {
-			if free, ok := rt.catalog.goZenFreeRoute(route.ID); ok && provider.CheckDispatch(ctx, provider.AccountRef{Provider: runtimeName, LocalID: "opencode:anonymous"}, runtimePrefix+route.ID) == nil {
-				originalUID := ""
-				if ids.AccountUID != nil {
-					originalUID = *ids.AccountUID
-				}
-				publicResp, publicErr, used := rt.doAnonymousUpstream(ctx, free, bodies, ids, attempts)
+			if free, ok := rt.catalog.goZenFreeRoute(route.ID); ok {
+				originalUID := *ids.AccountUID
+				zenResp, zenErr, used := rt.doGoZenFree(ctx, free, bodies, ids, attempts, originalUID)
 				if lastResponse != nil {
 					_ = lastResponse.Body.Close()
 				}
 				if ctx.Err() != nil {
-					if publicResp != nil {
-						_ = publicResp.Body.Close()
+					if zenResp != nil {
+						_ = zenResp.Body.Close()
 					}
 					_ = resp.Body.Close()
 					return nil, free, attempts + used, ctx.Err()
 				}
-				if publicResp != nil && publicErr == nil {
+				if zenResp != nil && zenErr == nil {
 					_ = resp.Body.Close()
-					return publicResp, free, attempts + used, nil
+					return zenResp, free, attempts + used, nil
 				}
-				if publicResp != nil {
-					_ = publicResp.Body.Close()
+				if zenResp != nil {
+					_ = zenResp.Body.Close()
 				}
-				if ids.AccountUID != nil {
-					*ids.AccountUID = originalUID
-				}
+				*ids.AccountUID = originalUID
 				return resp, keyRoute, attempts + used, nil
 			}
 		}
@@ -277,7 +280,7 @@ func bufferedErrorResponse(resp *http.Response) *http.Response {
 
 // doAnonymousUpstream tries every currently available proxy at most once via
 // the shared "public" credential lane.
-func (rt *Runtime) doAnonymousUpstream(ctx context.Context, route Route, bodies routeBody, ids RequestIDs, attemptOffset int) (response *http.Response, resultErr error, used int) {
+func (rt *Runtime) doAnonymousUpstream(ctx context.Context, route Route, bodies routeBody, ids RequestIDs) (response *http.Response, resultErr error, used int) {
 	var lastResponse *http.Response
 	lastUID := ""
 	defer func() {
@@ -290,14 +293,8 @@ func (rt *Runtime) doAnonymousUpstream(ctx context.Context, route Route, bodies 
 	}()
 	var lastErr error
 	cursor := rt.anonymous.CursorFor(ids.Session)
-	base, scope := rt.anonymousBase(), anonymousModelScope
-	if route.GoZenFree {
-		base, scope = "https://opencode.ai/inference", zenFreeOnGoScope
-	}
+	base := rt.anonymousBase()
 	limit := rt.anonymous.Len()
-	if route.GoZenFree {
-		limit = min(limit, max(0, rt.cfg.Retry.MaxAttempts-attemptOffset))
-	}
 	attempts := 0
 	body, err := bodies(TierZen)
 	if err != nil {
@@ -366,7 +363,7 @@ func (rt *Runtime) doAnonymousUpstream(ctx context.Context, route Route, bodies 
 			return nil, ctx.Err(), attempts
 		}
 		if err == nil && modelTierRejection(resp, TierZen, route.ID) {
-			rt.catalog.rejectModel(route.ID, TierZen, scope)
+			rt.catalog.rejectModel(route.ID, TierZen, anonymousModelScope)
 			return resp, nil, attempts
 		}
 		if err == nil && deterministicRequestRejection(resp) {

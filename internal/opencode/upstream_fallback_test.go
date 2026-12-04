@@ -196,7 +196,7 @@ func TestRetiredModelDoesNotDisableAnotherZenLane(t *testing.T) {
 	}
 }
 
-func TestGoKeyOffersOnlyZenFreeTextViaPublicTransport(t *testing.T) {
+func TestGoKeyOffersOnlyZenFreeTextViaOfficialTransport(t *testing.T) {
 	prices, err := decodeModelsDev([]byte(`{"opencode":{"models":{"messages-free":{"cost":{"input":0,"output":0},"provider":{"api":"https://opencode.ai/inference/anthropic/v1"}},"zen-free":{"cost":{"input":0,"output":0}},"go-free":{"cost":{"input":0,"output":0}},"paid-free":{"cost":{"input":2,"output":2}},"image-free":{"cost":{"input":0,"output":0},"modalities":{"output":["image"]}},"retired-free":{"status":"deprecated","cost":{"input":0,"output":0}}}},"opencode-go":{"models":{"go-free":{}}}}`))
 	if err != nil {
 		t.Fatal(err)
@@ -218,18 +218,26 @@ func TestGoKeyOffersOnlyZenFreeTextViaPublicTransport(t *testing.T) {
 	}
 	transports.items[0].checking.Store(true)
 	calls := 0
+	consoleCalls := 0
 	transports.items[0].client = &http.Client{Transport: fallbackTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/console/api/v2/config" {
+			consoleCalls++
+			if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer fixture-go-secret" {
+				t.Error("wrong Console credential")
+			}
+			return subscriptionJSON(200, `{"providers":{"opencode":{"headers":{"X-OpenCode-Org-Id":"fixture-org","X-Api-Key":"ignore"}}}}`), nil
+		}
 		calls++
-		if r.URL.Host != "opencode.ai" {
+		if r.URL.Host != "opencode.ai" || r.Header.Get("x-opencode-org-id") != "fixture-org" {
 			t.Error("unexpected Zen route or credential")
 		}
 		switch calls {
 		case 1:
-			if r.URL.Path != "/inference/openai/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer public" || r.Header.Get("x-api-key") != "" {
+			if r.URL.Path != "/inference/openai/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer fixture-go-secret" || r.Header.Get("x-api-key") != "" {
 				t.Error("wrong Zen Chat path", r.URL.Path)
 			}
 		case 2:
-			if r.URL.Path != "/inference/anthropic/v1/messages" || r.Header.Get("x-api-key") != "public" || r.Header.Get("Authorization") != "" {
+			if r.URL.Path != "/inference/anthropic/v1/messages" || r.Header.Get("x-api-key") != "fixture-go-secret" || r.Header.Get("Authorization") != "" {
 				t.Error("wrong Zen Messages path", r.URL.Path)
 			}
 		}
@@ -245,13 +253,93 @@ func TestGoKeyOffersOnlyZenFreeTextViaPublicTransport(t *testing.T) {
 	}
 	resp.Body.Close()
 	resp, _, used, err = rt.doUpstreamTiers(t.Context(), routes[1], bodies, RequestIDs{}, 0)
-	if err != nil || resp == nil || resp.StatusCode != 200 || calls != 2 || used != 1 {
+	if err != nil || resp == nil || resp.StatusCode != 200 || calls != 2 || consoleCalls != 1 || used != 1 {
 		t.Fatal(err, calls, used)
 	}
 	resp.Body.Close()
 	cat.setModelOrigins("https://opencode.ai/zen", "https://custom.invalid/go", "https://opencode.ai/inference")
 	if _, err := cat.Route("zen-free", false, true, false); err == nil {
 		t.Fatal("custom Go URL enabled public access")
+	}
+}
+
+func TestGoZenFallsBackOnlyAfterKeyRefusal(t *testing.T) {
+	const key = "fixture-go"
+	for _, tc := range []struct {
+		status, budget, wantCalls, wantStatus int
+		revoke                                bool
+	}{
+		{401, 3, 2, 200, false},
+		{402, 3, 2, 200, false},
+		{403, 3, 2, 200, false},
+		{429, 3, 1, 429, false},
+		{401, 1, 1, 401, false},
+		{403, 3, 1, 403, true},
+	} {
+		transports, err := newTransportPool([]string{"direct"}, PerformanceConfig{}, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		transports.items[0].client = &http.Client{Transport: fallbackTransport(func(r *http.Request) (*http.Response, error) {
+			status, body := tc.status, `{"error":{"message":"fixture refusal"}}`
+			if r.URL.Path == "/console/api/v2/config" {
+				return subscriptionJSON(200, `{"providers":{"opencode":{"headers":{"x-opencode-org-id":"fixture-org"}}}}`), nil
+			}
+			calls++
+			switch calls {
+			case 1:
+				if r.Header.Get("Authorization") != "Bearer "+key || r.Header.Get("x-opencode-org-id") != "fixture-org" {
+					t.Error("personal attempt used wrong identity")
+				}
+			case 2:
+				if r.Header.Get("Authorization") != "Bearer public" || r.Header.Get("x-opencode-org-id") != "" {
+					t.Error("public retry inherited private identity")
+				}
+				status, body = 200, `{"choices":[{"message":{"content":"ok"}}]}`
+			}
+			return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		})}
+		goPool, _ := newNodePool([]string{key}, transports, time.Second)
+		rt := &Runtime{goNodes: goPool, cfg: Config{Retry: RetryConfig{MaxAttempts: tc.budget}}, catalog: NewCatalog(TierGo, nil)}
+		route := Route{ID: "zen-free", Tier: TierZen, Protocol: protocol.Chat, Anonymous: true, GoZenFree: true}
+		ctx := provider.WithInvocation(t.Context(), provider.Invocation{Check: func(_ context.Context, ref provider.AccountRef, _ string) error {
+			if tc.revoke && ref.LocalID == "opencode:anonymous" {
+				return &provider.DispatchError{Status: 403}
+			}
+			return nil
+		}})
+		var account string
+		resp, _, used, err := rt.doUpstreamTiers(ctx, route, fixtureRouteBodies(map[Tier][]byte{TierZen: []byte(`{"model":"zen-free","messages":[]}`)}), RequestIDs{AccountUID: &account}, 0)
+		if err != nil || resp == nil || resp.StatusCode != tc.wantStatus || calls != tc.wantCalls || used > tc.budget {
+			t.Fatal(tc, resp, calls, used, err)
+		}
+		resp.Body.Close()
+		if tc.wantCalls == 2 && account != "opencode:anonymous" || tc.wantCalls == 1 && account != PortalKeyUID(key) {
+			t.Fatal("incorrect usage attribution", tc, account)
+		}
+		if goPool.nodes[0].failures.Load() != 0 || goPool.nodes[0].cooldownUntil.Load() != 0 {
+			t.Fatal("Zen refusal penalized the Go route", tc)
+		}
+	}
+}
+
+func TestOfficialOpenCodeChatUsesCompletionBudget(t *testing.T) {
+	for _, base := range []string{"https://opencode.ai/zen", "https://opencode.ai/zen/go", "https://example.test/zen"} {
+		route := Route{ID: "deepseek-v4.1-flash", Tier: TierZen, Protocol: protocol.Chat}
+		if officialGoBase(base) {
+			route.Tier = TierGo
+		}
+		rt := &Runtime{cfg: Config{Upstream: UpstreamConfig{Zen: base, Go: base}}}
+		input := map[string]any{"model": route.ID, "input": "hello", "max_output_tokens": 233}
+		raw, effective, err := rt.prepareRouteBody(protocol.Responses, route, input, false, route.Tier)
+		field := "max_tokens"
+		if officialInferenceURL(base) {
+			field = "max_completion_tokens"
+		}
+		if err != nil || len(effective) != 1 || effective[field] != 233 || !strings.Contains(string(raw), `"`+field+`":233`) {
+			t.Fatal(base, string(raw), effective, err)
+		}
 	}
 }
 

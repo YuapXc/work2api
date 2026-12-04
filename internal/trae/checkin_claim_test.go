@@ -108,11 +108,13 @@ func TestCheckinRewardUsesConfirmedKnownAmountsOnly(t *testing.T) {
 		confirmed           bool
 	}{
 		{"claim", `{"code":0,"credits_granted":7}`, `"credits":10,"extra_credits":2`, true, 7, true},
-		{"fallback", `{"code":0}`, `"credits":10,"extra_credits":2`, true, 12, true},
+		{"fallback", `{"code":0}`, `"credits":10,"extra_credits":2`, true, 10, true},
 		{"explicit_zero", `{"code":0,"credits_granted":0}`, `"credits":10`, true, 0, true},
 		{"status_zero", `{"code":0}`, `"credits":0`, true, 0, true},
 		{"unknown", `{"code":0}`, `"unknown":true`, false, 0, true},
+		{"extra_only", `{"code":0}`, `"extra_credits":20`, false, 0, true},
 		{"pending", `{"code":0,"credits_granted":7}`, `"credits":10`, false, 0, false},
+		{"device_already", `{"code":9095}`, `"credits":10`, false, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var claims atomic.Int32
@@ -122,7 +124,11 @@ func TestCheckinRewardUsesConfirmedKnownAmountsOnly(t *testing.T) {
 					fmt.Fprint(w, tc.claim)
 					return
 				}
-				fmt.Fprintf(w, `{"code":0,"enable":true,"checked_in":%v,%s}`, claims.Load() > 0 && tc.confirmed, tc.status)
+				status := tc.status
+				if tc.name == "fallback" && claims.Load() > 0 {
+					status = `"credits":20,"extra_credits":2`
+				}
+				fmt.Fprintf(w, `{"code":0,"enable":true,"checked_in":%v,"did_checked_in":%v,%s}`, claims.Load() > 0 && tc.confirmed, tc.name == "device_already" && claims.Load() > 0, status)
 			})
 			a := &auth.Auth{UID: "reward", Variant: "cn", AccessToken: "fixture", DeviceID: "1234567890123456", ExpiresAt: time.Now().Add(time.Hour).Unix(), FilePath: filepath.Join(r.dir, "reward.json")}
 			if e := a.SaveAtomic(); e != nil {
@@ -142,7 +148,11 @@ func TestCheckinRewardUsesConfirmedKnownAmountsOnly(t *testing.T) {
 			if tc.confirmed && row["ok"] != true {
 				t.Fatal(row)
 			}
-			if !tc.confirmed && (row["status"] != "pending" || row["ok"] == false) {
+			if tc.name == "device_already" {
+				if row["status"] != "device_checked" || row["ok"] == true {
+					t.Fatal(row)
+				}
+			} else if !tc.confirmed && (row["status"] != "pending" || row["ok"] == false) {
 				t.Fatal(row)
 			}
 			next, err := r.AdminCheckin(t.Context())

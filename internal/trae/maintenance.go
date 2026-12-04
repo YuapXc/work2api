@@ -126,7 +126,7 @@ func (r *Runtime) refreshQuotaRaw(ctx context.Context, id string, force bool, ex
 		}
 		return errors.New("Trae 账号已变更")
 	}
-	if a.QuotaUnit == "CNY" && !enterprisePrimary {
+	if isEnterpriseQuotaUnit(a.QuotaUnit) && !enterprisePrimary {
 		a.Remaining, a.Total, a.Expiry = nil, nil, nil
 		a.QuotaUnit, a.QuotaReset, a.QuotaUnlimited = "credits", nil, false
 		for _, pkg := range a.CreditPackages {
@@ -225,7 +225,7 @@ func (r *Runtime) refreshQuotaRaw(ctx context.Context, id string, force bool, ex
 			}
 		}
 		if enterprise != nil {
-			reference := map[string]any{"name": "企业席位额度（非当前调用余额）", "unit": "CNY", "total": enterprise.Limit, "used": enterprise.Used, "remain": nil, "display_only": true, "unlimited": enterprise.Unlimited}
+			reference := map[string]any{"name": "企业席位额度（非当前调用余额）", "unit": enterprise.Unit, "total": enterprise.Limit, "used": enterprise.Used, "remain": nil, "display_only": true, "unlimited": enterprise.Unlimited}
 			if enterprise.Limit != nil && enterprise.Used != nil {
 				reference["remain"] = max(0.0, *enterprise.Limit-*enterprise.Used)
 			}
@@ -234,9 +234,9 @@ func (r *Runtime) refreshQuotaRaw(ctx context.Context, id string, force bool, ex
 			}
 			packages = append(packages, reference)
 		} else if identity.EnterpriseConsole {
-			reference := map[string]any{"name": "企业席位额度（参考信息待刷新）", "unit": "CNY", "display_only": true}
+			reference := map[string]any{"name": "企业席位额度（参考信息待刷新）", "display_only": true}
 			for _, old := range a.CreditPackages {
-				if old["unit"] == "CNY" && old["display_only"] == true {
+				if isEnterpriseQuotaUnit(text(old["unit"])) && old["display_only"] == true {
 					for k, v := range old {
 						if k != "name" {
 							reference[k] = v
@@ -248,13 +248,13 @@ func (r *Runtime) refreshQuotaRaw(ctx context.Context, id string, force bool, ex
 			packages = append(packages, reference)
 		}
 		if enterprisePrimary {
-			a.QuotaUnit, a.QuotaReset, a.QuotaUnlimited = "CNY", enterprise.Reset, enterprise.Unlimited
+			a.QuotaUnit, a.QuotaReset, a.QuotaUnlimited = enterprise.Unit, enterprise.Reset, enterprise.Unlimited
 			a.Total, a.Remaining, a.Expiry = enterprise.Limit, nil, nil
 			if enterprise.Limit != nil && enterprise.Used != nil && !enterprise.Unlimited {
 				left := max(0.0, *enterprise.Limit-*enterprise.Used)
 				a.Remaining = &left
 			}
-			if enterprise.Used == nil && oldUnit == "CNY" && oldRemain != nil && oldTotal != nil && enterprise.Limit != nil && *oldTotal == *enterprise.Limit && oldReset != nil && enterprise.Reset != nil && *oldReset == *enterprise.Reset {
+			if enterprise.Used == nil && oldUnit == enterprise.Unit && oldRemain != nil && oldTotal != nil && enterprise.Limit != nil && *oldTotal == *enterprise.Limit && oldReset != nil && enterprise.Reset != nil && *oldReset == *enterprise.Reset {
 				a.Remaining = oldRemain
 			}
 			primary := packages[len(packages)-1]
@@ -414,6 +414,10 @@ func (r *Runtime) AdminCheckin(ctx context.Context) (map[string]any, error) {
 						if err != nil {
 							var rejection *upstream.Error
 							if errors.As(err, &rejection) && (rejection.BizCode != 0 || rejection.Status == 401 || rejection.Status == 403) {
+								if rejection.BizCode == 9095 {
+									result["status"] = "device_checked"
+									result["message"] = "设备已参与，未确认该账号签到成功"
+								}
 								if clearErr := r.clearCheckinSent(id); clearErr != nil {
 									result["message"] = "领取被拒绝，领取状态记录清理失败"
 								} else {
@@ -436,8 +440,8 @@ func (r *Runtime) AdminCheckin(ctx context.Context) (map[string]any, error) {
 								result["status"] = "ok"
 								if claim != nil && claim.ClaimCredits != nil {
 									result["credit"] = *claim.ClaimCredits
-								} else if after.RewardCredits != nil {
-									result["credit"] = *after.RewardCredits
+								} else if status.RewardCredits != nil {
+									result["credit"] = *status.RewardCredits
 								}
 								delete(result, "message")
 							}
@@ -448,7 +452,9 @@ func (r *Runtime) AdminCheckin(ctx context.Context) (map[string]any, error) {
 			}
 		}
 		if err != nil {
-			result["message"] = "上游未确认签到成功，请刷新状态核实"
+			if result["status"] != "device_checked" {
+				result["message"] = "上游未确认签到成功，请刷新状态核实"
+			}
 			if errors.Is(err, provider.ErrMaintenanceLogin) {
 				result["status"] = "reauthorize"
 				result["message"] = err.Error()

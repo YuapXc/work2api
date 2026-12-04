@@ -355,6 +355,15 @@ func (rt *Runtime) prepareRouteBody(from protocol.Protocol, route Route, input m
 	baseURL := rt.cfg.Upstream.Zen
 	if tier == TierGo {
 		baseURL = rt.cfg.Upstream.Go
+		if active, subscription := rt.subscriptionSnapshot(); active && subscription != nil {
+			if remote, ok := subscription.Routes[route.ID]; ok {
+				baseURL = remote.BaseURL
+			}
+		}
+	} else if route.GoZenFree {
+		baseURL = zenInferenceBase
+	} else if route.Anonymous {
+		baseURL = rt.anonymousBase()
 	}
 	prepare := protocol.PrepareRequest
 	if len(normalized) > 0 && normalized[0] {
@@ -385,6 +394,14 @@ func (rt *Runtime) prepareRouteBody(from protocol.Protocol, route Route, input m
 	}
 	if (route.Anonymous && tier == TierZen) || free {
 		shapeFreePayload(upstreamPayload, proto)
+	}
+	if proto == protocol.Chat && officialInferenceURL(baseURL) {
+		if value, exists := upstreamPayload["max_tokens"]; exists {
+			if _, explicit := upstreamPayload["max_completion_tokens"]; !explicit {
+				upstreamPayload["max_completion_tokens"] = value
+			}
+			delete(upstreamPayload, "max_tokens")
+		}
 	}
 	encoded, err := json.Marshal(upstreamPayload)
 	if err != nil {

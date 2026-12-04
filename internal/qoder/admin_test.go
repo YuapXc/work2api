@@ -36,6 +36,24 @@ func TestGlobalAccountCheckinDoesNotSendTokenToCN(t *testing.T) {
 	}
 }
 
+func TestAutomaticCheckinTracksWaitingAndIneligibleSeparately(t *testing.T) {
+	now := time.Now()
+	future := now.Add(20 * time.Minute).Truncate(time.Second)
+	var free, paid, waiting autoCheckinState
+	free = free.after(map[string]any{"status": "ineligible"}, now)
+	paid = paid.after(map[string]any{"status": "error"}, now)
+	waiting = waiting.after(map[string]any{"status": "scheduled", "retry_at": future.Unix()}, now)
+	if !free.settled || paid.settled || paid.attempts != 1 || !paid.next.Equal(now.Add(time.Hour)) ||
+		waiting.settled || waiting.attempts != 0 || !waiting.next.Equal(future) {
+		t.Fatal(free, paid, waiting)
+	}
+	paid = paid.after(map[string]any{"status": "error"}, now)
+	paid = paid.after(map[string]any{"status": "error"}, now)
+	if !paid.settled || paid.attempts != 3 {
+		t.Fatal(paid)
+	}
+}
+
 func TestUsageCreditsFollowBillableAndUpstreamOrder(t *testing.T) {
 	for _, tc := range []struct {
 		usage map[string]any

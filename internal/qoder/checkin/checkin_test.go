@@ -3,7 +3,9 @@ package checkin
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +17,25 @@ import (
 type statsTestTransport func(*http.Request) (*http.Response, error)
 
 func (f statsTestTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestFutureCampaignIsNotYetEligibleForClaim(t *testing.T) {
+	old := checkinClient
+	t.Cleanup(func() { checkinClient = old })
+	start := time.Now().Add(time.Hour).Unix()
+	calls := 0
+	checkinClient = &http.Client{Transport: statsTestTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.Method != http.MethodGet || !strings.HasSuffix(req.URL.Path, "/campaigns") {
+			t.Fatal("future campaign triggered another request", req.Method, req.URL.Path)
+		}
+		body := fmt.Sprintf(`{"campaigns":[{"campaignId":"tomorrow","actionType":"CLAIM_BENEFIT","claimStatus":"CLAIMABLE","startAt":%d,"endAt":%d}]}`, start, start+86400)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})}
+	result := campaignsCheckinRaw(t.Context(), "fixture", &CheckinResult{})
+	if result.Status != "scheduled" || result.RetryAt != start || calls != 1 {
+		t.Fatal(result, calls)
+	}
+}
 
 func TestOptionalStatsTimeoutPreservesClaim(t *testing.T) {
 	previous := checkinClient
