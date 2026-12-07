@@ -215,6 +215,8 @@ type attemptBody struct {
 func (b *attemptBody) Close() error { b.cancel(); return b.ReadCloser.Close() }
 
 type emptyReplyContextKey struct{}
+type clientStreamKey struct{}
+type mislabeledJSONKey struct{}
 
 func readInferenceAttempt(client *http.Client, req *http.Request, from protocol.Protocol) (*http.Response, error) {
 	resp, err := client.Do(req)
@@ -224,6 +226,13 @@ func readInferenceAttempt(client *http.Client, req *http.Request, from protocol.
 	}
 	watch := streamwatch.NewWatch(resp.Body, req.Context(), 0, 0)
 	reader := bufio.NewReader(watch.Reader(resp.Body))
+	if req.Context().Value(clientStreamKey{}) != true && startsJSONObject(reader) {
+		watch.Close()
+		resp.Header.Set("Content-Type", "application/json")
+		resp.Request = req.WithContext(context.WithValue(req.Context(), mislabeledJSONKey{}, true))
+		resp.Body = &streamPrefixBody{Reader: reader, body: resp.Body}
+		return resp, nil
+	}
 	prefix, err := protocol.ReadStreamHead(reader, from)
 	watch.Close()
 	if err != nil {
@@ -253,6 +262,23 @@ func readInferenceAttempt(client *http.Client, req *http.Request, from protocol.
 	}
 	resp.Body = &streamPrefixBody{Reader: io.MultiReader(bytes.NewReader(prefix), reader), body: resp.Body}
 	return resp, nil
+}
+
+func startsJSONObject(reader *bufio.Reader) bool {
+	for n := 1; n <= 1024; n++ {
+		data, err := reader.Peek(n)
+		if err != nil {
+			return false
+		}
+		switch data[n-1] {
+		case '{':
+			return true
+		case ' ', '\t', '\r', '\n':
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 type streamPrefixBody struct {

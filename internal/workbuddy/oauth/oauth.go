@@ -15,7 +15,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"work2api/internal/workbuddy/httpclient"
@@ -24,8 +26,11 @@ import (
 // Error is a recoverable-vs-not login error. IsFatal marks unrecoverable states
 // (bad/expired state, 401/403) so pollers abort instead of spinning to timeout.
 type Error struct {
-	Msg   string
-	Fatal bool
+	Msg        string
+	Fatal      bool
+	status     int
+	code       int
+	unanswered bool
 }
 
 func (e *Error) Error() string { return e.Msg }
@@ -88,6 +93,23 @@ func Sites() []string { return []string{"cn", "intl", "intl-codebuddy"} }
 
 var httpClient = httpclient.New(15 * time.Second) // no proxy (mirrors trust_env=False)
 
+const loginLifetime = 10 * time.Minute
+
+type loginKey struct{ site, state string }
+
+type loginPoll struct {
+	sync.Mutex
+	expires  time.Time
+	stage    string
+	missed   int
+	finished bool
+}
+
+var logins = struct {
+	sync.Mutex
+	polls map[loginKey]*loginPoll
+}{polls: make(map[loginKey]*loginPoll)}
+
 // request performs one API call and unwraps the Tencent backend envelope
 // {code,msg,data} (code=0 = success). fatal is set for HTTP 4xx / backend 4xx.
 func request(method, site, path string, headers map[string]string, body map[string]any) (map[string]any, error) {
@@ -112,22 +134,24 @@ func request(method, site, path string, headers map[string]string, body map[stri
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, &Error{Msg: err.Error()}
+		return nil, &Error{Msg: err.Error(), unanswered: true}
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 400 {
-		return nil, &Error{Msg: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, snippet(raw)), Fatal: resp.StatusCode < 500}
+		fatal := resp.StatusCode < 500 && resp.StatusCode != 408 && resp.StatusCode != 429
+		return nil, &Error{Msg: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, snippet(raw)), Fatal: fatal, status: resp.StatusCode}
+	}
+	if readErr != nil {
+		return nil, &Error{Msg: readErr.Error(), unanswered: true}
 	}
 	var data map[string]any
 	if err := json.Unmarshal(raw, &data); err != nil {
 		return nil, &Error{Msg: fmt.Sprintf("非 JSON 响应 %d: %s", resp.StatusCode, snippet(raw))}
 	}
 	if code, ok := data["code"]; ok {
-		if n, _ := toFloat(code); n != 0 {
-			// backend 4xx classes (e.g. 401/403/4xx state invalid) are fatal
-			fatal := n >= 400 && n < 500
-			return nil, &Error{Msg: fmt.Sprintf("后端错误 %v: %v", code, data["msg"]), Fatal: fatal}
+		if n, _ := strconv.Atoi(str(code)); n != 0 {
+			return nil, &Error{Msg: fmt.Sprintf("后端错误 %v: %v", code, data["msg"]), Fatal: n >= 400 && n < 500, code: n}
 		}
 		return asMap(data["data"]), nil
 	}
@@ -171,25 +195,102 @@ func Begin(site string) (map[string]any, error) {
 	if authURL == "" || state == "" {
 		return nil, &Error{Msg: "登录状态响应缺少 authUrl/state"}
 	}
-	return map[string]any{"state": state, "authUrl": authURL, "site": siteKey(site), "expires_at": time.Now().Add(10 * time.Minute).Unix()}, nil
+	site = siteKey(site)
+	now := time.Now()
+	expires := now.Add(loginLifetime)
+	logins.Lock()
+	for key, poll := range logins.polls {
+		if !now.Before(poll.expires) {
+			delete(logins.polls, key)
+		}
+	}
+	logins.polls[loginKey{site, state}] = &loginPoll{expires: expires}
+	logins.Unlock()
+	return map[string]any{"state": state, "authUrl": authURL, "site": site, "expires_at": expires.Unix()}, nil
 }
 
 // Poll checks a login once. Returns {status:"pending"} until both token and
 // account are ready, then {status:"ready", auth, account}. A fatal upstream
 // error (bad state / 401 / 403) is returned as error so the caller can stop.
 func Poll(state, site string) (map[string]any, error) {
+	logins.Lock()
+	poll := logins.polls[loginKey{siteKey(site), state}]
+	logins.Unlock()
+	if poll != nil {
+		if !poll.TryLock() {
+			return pending(""), nil
+		}
+		defer poll.Unlock()
+		if poll.finished || !time.Now().Before(poll.expires) {
+			return map[string]any{"status": "expired"}, nil
+		}
+	}
+	result, stage, err := pollOnce(state, site)
+	if err == nil {
+		if poll != nil {
+			poll.missed = 0
+		}
+		return result, nil
+	}
+	var fault *Error
+	if !errors.As(err, &fault) {
+		return nil, err
+	}
+	if fault.unanswered {
+		if poll != nil {
+			if poll.stage != stage {
+				poll.stage, poll.missed = stage, 0
+			}
+			poll.missed++
+			if poll.missed >= 3 {
+				poll.finished = true
+				return nil, &Error{Msg: "WorkBuddy 登录服务连续 3 次无应答，请检查网络后重新发起登录", Fatal: true}
+			}
+		}
+		return pending("WorkBuddy 登录服务暂未应答，正在重试…"), nil
+	}
+	if poll != nil {
+		poll.missed = 0
+	}
+	switch {
+	case fault.status == 429 || fault.code == 429:
+		return pending("WorkBuddy 登录查询暂时限流，正在重试…"), nil
+	case fault.status == 408 || fault.code == 408:
+		return pending("WorkBuddy 登录查询暂时超时，正在重试…"), nil
+	case stage == "token" && fault.code == 11217:
+		return pending("等待浏览器完成 WorkBuddy 授权…"), nil
+	case stage == "account" && fault.code == 12151:
+		return pending("WorkBuddy 正在确认账号信息…"), nil
+	default:
+		if poll != nil {
+			poll.finished = true
+		}
+		message := "WorkBuddy 登录服务返回错误，请重新发起登录"
+		if fault.status == 401 || fault.status == 403 || fault.code == 401 || fault.code == 403 {
+			message = "WorkBuddy 拒绝了本次授权，请重新发起登录"
+		}
+		return nil, &Error{Msg: message, Fatal: true}
+	}
+}
+
+func pending(message string) map[string]any {
+	result := map[string]any{"status": "pending"}
+	if message != "" {
+		result["message"] = message
+	}
+	return result
+}
+
+func pollOnce(state, site string) (map[string]any, string, error) {
 	stateQ := url.QueryEscape(state)
 	// 1) token
 	t, err := request("GET", site, "/v2/plugin/auth/token?state="+stateQ, noAuthHeaders, nil)
 	if err != nil {
-		if fatal(err) {
-			return nil, err
-		}
-		return map[string]any{"status": "pending"}, nil
+		return nil, "token", err
 	}
 	token := unwrap(t)
 	if str(token["accessToken"]) == "" {
-		return map[string]any{"status": "pending"}, nil
+		return pending("等待浏览器完成 WorkBuddy 授权…"), "token", nil
 	}
 	// 2) account (may be prepared asynchronously)
 	accHeaders := map[string]string{
@@ -203,21 +304,13 @@ func Poll(state, site string) (map[string]any, error) {
 	}
 	a, err := request("GET", site, "/v2/plugin/login/account?state="+stateQ, accHeaders, nil)
 	if err != nil {
-		if fatal(err) {
-			return nil, err
-		}
-		return map[string]any{"status": "pending"}, nil
+		return nil, "account", err
 	}
 	account := unwrap(a)
 	if str(account["uid"]) == "" {
-		return map[string]any{"status": "pending"}, nil
+		return pending("WorkBuddy 正在确认账号信息…"), "account", nil
 	}
-	return map[string]any{"status": "ready", "auth": token, "account": account}, nil
-}
-
-func fatal(err error) bool {
-	var e *Error
-	return errors.As(err, &e) && e.Fatal
+	return map[string]any{"status": "ready", "auth": token, "account": account}, "account", nil
 }
 
 func snippet(b []byte) string {
@@ -238,19 +331,6 @@ func str(v any) string {
 		return x.String()
 	}
 	return ""
-}
-
-func toFloat(v any) (float64, bool) {
-	switch x := v.(type) {
-	case float64:
-		return x, true
-	case json.Number:
-		f, err := x.Float64()
-		return f, err == nil
-	case string:
-		return 0, false
-	}
-	return 0, false
 }
 
 func asMap(v any) map[string]any {

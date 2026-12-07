@@ -1594,6 +1594,57 @@ func TestSealedThinkingSummaryCannotReplaceSignedText(t *testing.T) {
 	}
 }
 
+func TestResponsesSummaryParagraphsInCrossProtocolReplies(t *testing.T) {
+	for _, boundary := range []string{"event", "index"} {
+		t.Run(boundary, func(t *testing.T) {
+			item := `{"type":"reasoning","id":"r1","summary":[{"text":"First."},{"text":""},{"text":"Second."}]}`
+			other := `{"type":"reasoning","id":"r2","summary":[{"text":"Another."}]}`
+			reply := `{"id":"resp_fixture","status":"completed","output":[` + item + "," + other + "]}"
+			parser := bridgeStreamParser{protocol: Responses, responseReasoning: map[string]bool{}}
+			var reasoning []string
+			add := func(event string) {
+				t.Helper()
+				events, err := parser.Parse("", event)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, e := range events {
+					if e.Kind == "reasoning" || e.Kind == "reasoning_state" && e.Text != "" {
+						reasoning = append(reasoning, e.Text)
+					}
+				}
+			}
+			add(`{"type":"response.reasoning_summary_text.delta","item_id":"r1","summary_index":0,"delta":"First"}`)
+			add(`{"type":"response.reasoning_summary_text.delta","item_id":"r1","summary_index":0,"delta":"."}`)
+			if boundary == "event" {
+				add(`{"type":"response.reasoning_summary_part.added","item_id":"r1"}`)
+				add(`{"type":"response.reasoning_summary_text.delta","item_id":"r1","delta":""}`)
+				add(`{"type":"response.reasoning_summary_part.added","item_id":"r1"}`)
+				add(`{"type":"response.reasoning_summary_text.delta","item_id":"r1","delta":"Second."}`)
+			} else {
+				add(`{"type":"response.reasoning_summary_text.delta","item_id":"r1","summary_index":1,"delta":""}`)
+				add(`{"type":"response.reasoning_summary_text.delta","item_id":"r1","summary_index":2,"delta":"Second."}`)
+			}
+			add(`{"type":"response.output_item.done","item":` + item + "}")
+			add(`{"type":"response.reasoning_summary_text.delta","item_id":"r2","summary_index":0,"delta":"Another."}`)
+			add(`{"type":"response.completed","response":` + reply + "}")
+			if len(reasoning) != 4 || reasoning[0]+reasoning[1]+reasoning[2] != "First.\n\nSecond." || reasoning[3] != "Another." {
+				t.Fatalf("paragraph or item boundary lost: %q", reasoning)
+			}
+			for _, target := range []Protocol{Chat, Anthropic} {
+				out, err := ConvertResponse(Responses, target, []byte(reply))
+				if err != nil || !bytes.Contains(out, []byte(`First.\n\nSecond.`)) {
+					t.Fatalf("non-streaming %s: %s, %v", target, out, err)
+				}
+			}
+			out, err := ConvertResponse(Responses, Responses, []byte(reply))
+			if err != nil || !bytes.Equal(out, []byte(reply)) {
+				t.Fatal("changed native Responses parts", err)
+			}
+		})
+	}
+}
+
 func TestToolCallIndexesSeparateReusedSourceIndexes(t *testing.T) {
 	var indexes ToolCallIndexes
 	for _, step := range []struct {

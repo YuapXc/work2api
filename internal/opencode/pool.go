@@ -1,6 +1,8 @@
 package opencode
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -189,11 +191,75 @@ func newTransportPool(proxies []string, cfg PerformanceConfig, responseHeaderTim
 			}
 			transport.Proxy = http.ProxyURL(u)
 		}
-		proxy := &proxyTransport{index: len(p.items), name: raw, client: &http.Client{Transport: transport}}
+		var wire http.RoundTripper = transport
+		if cfg.GzipRequests {
+			wire = gzipInferenceTransport{transport}
+		}
+		proxy := &proxyTransport{index: len(p.items), name: raw, client: &http.Client{Transport: wire}}
 		proxy.healthy.Store(true)
 		p.items = append(p.items, proxy)
 	}
 	return p, nil
+}
+
+type gzipInferenceTransport struct{ base *http.Transport }
+
+func (t gzipInferenceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return t.base.RoundTrip(gzipInferenceRequest(req))
+}
+
+func (t gzipInferenceTransport) CloseIdleConnections() { t.base.CloseIdleConnections() }
+
+func gzipInferenceRequest(req *http.Request) *http.Request {
+	const minSize, maxSize = 16 << 10, 64 << 20
+	contentType, _, _ := strings.Cut(req.Header.Get("Content-Type"), ";")
+	if req.Method != http.MethodPost || req.GetBody == nil || req.Body == nil ||
+		req.ContentLength < minSize || req.ContentLength > maxSize ||
+		!strings.EqualFold(strings.TrimSpace(contentType), "application/json") ||
+		req.Header.Get("Content-Encoding") != "" || !officialInferenceRequest(req.URL) {
+		return req
+	}
+	for _, header := range []string{"Content-MD5", "Digest", "Content-Digest", "Signature", "Signature-Input", "X-Amz-Content-Sha256"} {
+		if req.Header.Get(header) != "" {
+			return req
+		}
+	}
+	source, err := req.GetBody()
+	if err != nil {
+		return req
+	}
+	defer source.Close()
+	var compressed bytes.Buffer
+	writer, _ := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
+	n, copyErr := io.Copy(writer, io.LimitReader(source, req.ContentLength+1))
+	if closeErr := writer.Close(); closeErr != nil || copyErr != nil || n != req.ContentLength || int64(compressed.Len())*10 > n*9 {
+		return req
+	}
+	if req.Context().Err() != nil {
+		return req
+	}
+	encoded := compressed.Bytes()
+	out := req.Clone(req.Context())
+	out.ContentLength = int64(len(encoded))
+	out.Header.Del("Content-Length")
+	out.Header.Set("Content-Encoding", "gzip")
+	out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(encoded)), nil }
+	out.Body, _ = out.GetBody()
+	_ = req.Body.Close()
+	return out
+}
+
+func officialInferenceRequest(endpoint *url.URL) bool {
+	base := *endpoint
+	base.RawQuery, base.Fragment = "", ""
+	for _, suffix := range []string{"/chat/completions", "/messages", "/responses"} {
+		if strings.HasSuffix(base.Path, suffix) {
+			base.Path = strings.TrimSuffix(base.Path, suffix)
+			base.RawPath = ""
+			return officialInferenceURL(base.String())
+		}
+	}
+	return false
 }
 
 type proxyHealthResult struct {

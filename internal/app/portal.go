@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -909,11 +908,25 @@ func (s *Server) portalContributionPoll(w http.ResponseWriter, r *http.Request) 
 	res, err := portalOAuthPoll(taskID, t.site)
 	if err != nil {
 		s.removePortalTask(taskID)
-		writeJSON(w, 200, map[string]any{"status": "failed", "message": "登录失败，请重新发起"})
+		message := "登录失败，请重新发起"
+		var fault *oauth.Error
+		if errors.As(err, &fault) && fault.Fatal {
+			message = fault.Msg
+		}
+		writeJSON(w, 200, map[string]any{"status": "failed", "message": message})
 		return
 	}
 	if res["status"] != "ready" {
-		writeJSON(w, 200, map[string]any{"status": "pending"})
+		status := "pending"
+		if res["status"] == "expired" {
+			s.removePortalTask(taskID)
+			status = "expired"
+		}
+		pollResult := map[string]any{"status": status}
+		if message, ok := res["message"].(string); ok && message != "" {
+			pollResult["message"] = message
+		}
+		writeJSON(w, 200, pollResult)
 		return
 	}
 	s.portalMu.Lock()
@@ -928,7 +941,8 @@ func (s *Server) portalContributionPoll(w http.ResponseWriter, r *http.Request) 
 	uid, _ := account["uid"].(string)
 	auth, _ := res["auth"].(map[string]any)
 	site := portalSiteFromAuth(auth)
-	if err := s.completePortalContribution(user.ID, uid, site, res); err != nil {
+	uid, err = s.completePortalContribution(user.ID, uid, site, res)
+	if err != nil {
 		writeJSON(w, 200, map[string]any{"status": "failed", "message": err.Error()})
 		return
 	}
@@ -969,104 +983,98 @@ func (s *Server) portalContributionCancel(w http.ResponseWriter, r *http.Request
 
 // Account registration and ownership checks share the admin account mutation lock.
 // A pending contribution reserves identity before any credential file is written.
-func (s *Server) completePortalContribution(userID int64, uid, site string, res map[string]any) error {
+func (s *Server) completePortalContribution(userID int64, uid, site string, res map[string]any) (string, error) {
 	if uid == "" {
-		return errors.New("上游账号信息不完整")
+		return "", errors.New("上游账号信息不完整")
 	}
 	s.o.wb.AccountMu.Lock()
 	defer s.o.wb.AccountMu.Unlock()
 	user, err := s.o.db.GetUser(userID)
 	if err != nil || user == nil || user.Status != "active" {
-		return errors.New("用户状态已变更，请重新登录")
+		return "", errors.New("用户状态已变更，请重新登录")
+	}
+	uid, err = s.o.wb.ResolveAuthAccount(res)
+	if err != nil {
+		return "", err
 	}
 	existing, err := s.o.db.ContributionByAccount(uid)
 	if err != nil {
-		return errors.New("账号归属查询失败，请重试")
+		return "", errors.New("账号归属查询失败，请重试")
 	}
 	if existing != nil && existing.UserID != userID {
-		return errors.New("该账号已绑定贡献，无法重复贡献")
+		return "", errors.New("该账号已绑定贡献，无法重复贡献")
 	}
 	if existing != nil && existing.Status == "active" {
-		return errors.New("该账号已绑定贡献，无法重复贡献")
+		return "", errors.New("该账号已绑定贡献，无法重复贡献")
 	}
 	if existing == nil {
 		account, err := s.o.db.GetAccount(uid)
 		if err != nil {
-			return errors.New("账号归属查询失败，请重试")
+			return "", errors.New("账号归属查询失败，请重试")
 		}
 		if account != nil || s.o.manager(uid) != nil || s.o.wb.Pool.Get(uid) != nil {
-			return errors.New("该账号已存在系统中，如需贡献请联系管理员处理")
+			return "", errors.New("该账号已存在系统中，如需贡献请联系管理员处理")
 		}
 	}
 	auth, _ := res["auth"].(map[string]any)
 	if auth == nil {
-		return errors.New("上游授权信息不完整")
+		return "", errors.New("上游授权信息不完整")
 	}
 	access, _ := auth["accessToken"].(string)
 	if access == "" {
-		return errors.New("上游授权信息不完整")
+		return "", errors.New("上游授权信息不完整")
 	}
 	if _, err := siterouting.ProfileForAuth(auth); err != nil {
-		return errors.New("上游凭据站点无效")
+		return "", errors.New("上游凭据站点无效")
 	}
 	session := map[string]any{"auth": auth, "account": res["account"]}
 	data, err := json.Marshal(session)
 	if err != nil {
-		return errors.New("授权数据无效")
+		return "", errors.New("授权数据无效")
 	}
-	// Check before reserving ownership or retiring credentials, including retries.
-	path := filepath.Join(s.o.wb.ProjectAuths, "workbuddy-"+safeUID(uid)+".info")
-	if old, err := os.ReadFile(path); err == nil {
-		var saved struct {
-			Account struct {
-				UID string `json:"uid"`
-			} `json:"account"`
-		}
-		if existing == nil || json.Unmarshal(old, &saved) != nil || saved.Account.UID != uid {
-			return errors.New("账号凭据文件冲突，请联系管理员处理")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return errors.New("账号凭据文件无法读取，请联系管理员处理")
+	path := s.o.wb.AuthPath(uid)
+	if found, err := s.o.wb.CheckAuthFile(uid, session); err != nil || (found && existing == nil) {
+		return "", errors.New("账号凭据文件冲突，请联系管理员处理")
 	}
 	id := int64(0)
 	if existing == nil {
 		id, err = s.o.db.CreateContribution(userID, uid, "workbuddy", site, "verifying")
 		if err != nil {
-			return errors.New("贡献登记失败，请重试")
+			return "", errors.New("贡献登记失败，请重试")
 		}
 	} else {
 		id = existing.ID
 		ok, err := s.o.db.SetContributionStatus(id, userID, existing.Status, "verifying", "")
 		if err != nil || !ok {
-			return errors.New("贡献状态已变更，请重试")
+			return "", errors.New("贡献状态已变更，请重试")
 		}
 	}
 	// Failures remain owned but ineligible, so only this user can retry.
 	if previous := s.o.manager(uid); previous != nil {
 		if err := previous.Retire(false); err != nil {
-			return errors.New("旧凭据停止失败，请重试")
+			return "", errors.New("旧凭据停止失败，请重试")
 		}
 	}
 	if err := os.MkdirAll(s.o.wb.ProjectAuths, 0700); err != nil {
-		return errors.New("凭据保存失败，请重试")
+		return "", errors.New("凭据保存失败，请重试")
 	}
 	if err := os.WriteFile(path, data, 0600); err != nil {
-		return errors.New("凭据保存失败，请重试")
+		return "", errors.New("凭据保存失败，请重试")
 	}
-	if _, err := wbruntime.PersistAccount(s.o.db, session); err != nil {
-		return errors.New("账号登记失败，请重试")
+	if _, err := wbruntime.PersistAccountFor(s.o.db, uid, session); err != nil {
+		return "", errors.New("账号登记失败，请重试")
 	}
 	if err := s.o.db.SetAccountHidden(uid, false); err != nil {
-		return errors.New("账号登记失败，请重试")
+		return "", errors.New("账号登记失败，请重试")
 	}
 	mgr := credentials.NewManager(path)
 	s.o.wb.Pool.AddAccountDisabled(uid, mgr)
 	s.o.setManager(uid, mgr)
 	if err := s.o.db.ActivateContribution(id, userID); err != nil {
-		return errors.New("贡献资格登记失败，请重试")
+		return "", errors.New("贡献资格登记失败，请重试")
 	}
 	s.o.wb.Pool.SetEnabled(uid, true, "")
-	return nil
+	return uid, nil
 }
 
 // apiErrMsg extracts a human-readable message from an apiError body.

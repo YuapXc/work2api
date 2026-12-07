@@ -32,7 +32,13 @@ type bridgeStreamParser struct {
 	toolOrder                []string
 	responseArgs             map[string]bool
 	responseReasoning        map[string]bool
+	responseSummaryParts     map[string]responseSummaryPart
 	captureResponsesTerminal func(map[string]any)
+}
+
+type responseSummaryPart struct {
+	index          int
+	indexed, added bool
 }
 
 func (parser *bridgeStreamParser) Parse(eventName, data string) ([]bridgeStreamEvent, error) {
@@ -327,10 +333,30 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 		return []bridgeStreamEvent{{Kind: "text", Text: jsonutil.StringAt(value, "delta")}}
 	case "response.refusal.delta":
 		return []bridgeStreamEvent{{Kind: "text", Text: jsonutil.StringAt(value, "delta")}}
+	case "response.reasoning_summary_part.added":
+		key := responseToolKey(value, nil)
+		if parser.responseReasoning[key] && !parser.responseReasoningDone[key] {
+			part := parser.responseSummaryParts[key]
+			part.added = true
+			parser.responseSummaryParts[key] = part
+		}
 	case "response.reasoning_summary_text.delta":
 		key := responseToolKey(value, nil)
-		parser.responseReasoning[key] = true
 		text := jsonutil.StringAt(value, "delta")
+		if text == "" || parser.responseReasoningDone[key] {
+			return nil
+		}
+		i, ok := value["summary_index"].(float64)
+		indexed := ok && i >= 0 && i == float64(int(i))
+		part := parser.responseSummaryParts[key]
+		if part.added || part.indexed && indexed && part.index != int(i) {
+			text = "\n\n" + text
+		}
+		if parser.responseSummaryParts == nil {
+			parser.responseSummaryParts = map[string]responseSummaryPart{}
+		}
+		parser.responseSummaryParts[key] = responseSummaryPart{index: int(i), indexed: indexed}
+		parser.responseReasoning[key] = true
 		if parser.responseReasonHashes == nil {
 			parser.responseReasonHashes = map[string]hash.Hash{}
 		}
@@ -370,7 +396,10 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 				parser.responseReasoningDone = map[string]bool{}
 			}
 			parser.responseReasoningDone[key] = true
-			blocks := decodeResponsesReasoning(item)
+			delete(parser.responseSummaryParts, key)
+			blocks := decodeResponsesReasoning(item, true)
+			seen := parser.responseReasonHashes[key]
+			delete(parser.responseReasonHashes, key)
 			if len(blocks) > 0 {
 				text := blocks[0].Text
 				var events []bridgeStreamEvent
@@ -378,7 +407,6 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 					different := false
 					if blocks[0].SealSource == Anthropic && blocks[0].Signature != "" {
 						expected := sha256.Sum256([]byte(text))
-						seen := parser.responseReasonHashes[key]
 						different = seen == nil || !bytes.Equal(seen.Sum(nil), expected[:])
 					}
 					if different {
@@ -387,7 +415,6 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 						text = ""
 					}
 				}
-				delete(parser.responseReasonHashes, key)
 				return append(events, bridgeStreamEvent{Kind: "reasoning_state", Text: text, Encrypted: blocks[0].Encrypted, Signature: blocks[0].Signature, SealSource: blocks[0].SealSource, NativeThinking: blocks[0].NativeThinking}, bridgeStreamEvent{Kind: "reasoning_end"})
 			}
 			return nil

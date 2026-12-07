@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 
 	"work2api/internal/workbuddy/siterouting"
 )
@@ -167,18 +168,32 @@ func IdentityHeaders(profile string) map[string]string {
 	}
 }
 
+func EnterpriseIdentity(auth siterouting.Auth, account Account) (string, bool) {
+	_, explicit := account["enterpriseId"].(string)
+	enterprise := strings.TrimSpace(account.str("enterpriseId"))
+	known := explicit || enterprise != ""
+	if enterprise == "" {
+		if tokenEnterprise := strings.TrimSpace(Account(auth).str("enterpriseId")); tokenEnterprise != "" {
+			return tokenEnterprise, true
+		}
+		known = known || strings.EqualFold(strings.TrimSpace(account.str("type")), "personal")
+	}
+	return enterprise, known
+}
+
 // AuthHeaders builds authenticated identity headers (shared by chat / refresh /
 // credit / check-in).
 func AuthHeaders(auth siterouting.Auth, account Account) map[string]string {
 	domain := siterouting.DomainForAuth(auth)
 	accessToken, _ := auth["accessToken"].(string)
+	enterprise, _ := EnterpriseIdentity(auth, account)
 	headers := map[string]string{
 		"Content-Type":     "application/json",
 		"Accept":           "application/json",
 		"Authorization":    "Bearer " + accessToken,
 		"X-User-Id":        account.str("uid"),
-		"X-Enterprise-Id":  account.str("enterpriseId"),
-		"X-Tenant-Id":      account.str("enterpriseId"),
+		"X-Enterprise-Id":  enterprise,
+		"X-Tenant-Id":      enterprise,
 		"X-Domain":         domain,
 		"X-Product":        "SaaS",
 		"X-Requested-With": "XMLHttpRequest",

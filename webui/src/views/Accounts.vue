@@ -781,7 +781,7 @@ async function beginOAuth() {
         if (p.status === 'ready') { stopPoll(); if (p.models_verified === false) toast.info(p.message || '账号已保存，请刷新模型目录'); else toast.success('已添加账号'); addOpen.value = false; await load(); return }
         if (p.status === 'expired' || p.status === 'error') { stopPoll(); oauthMessage.value = p.message || '授权已过期或失败，请重新开始'; return }
         failures = 0
-        oauthMessage.value = '等待浏览器授权…'
+        oauthMessage.value = p.message || '等待浏览器授权…'
       } catch (err: any) {
         if (generation !== pollGeneration || controller.signal.aborted) return
         const status = err?.response?.status

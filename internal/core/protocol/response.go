@@ -82,7 +82,7 @@ func decodeBridgeResponse(protocol Protocol, input map[string]any) (bridgeRespon
 			item, _ := raw.(map[string]any)
 			switch jsonutil.StringAt(item, "type") {
 			case "reasoning":
-				response.Reasoning = append(response.Reasoning, decodeResponsesReasoning(item)...)
+				response.Reasoning = append(response.Reasoning, decodeResponsesReasoning(item, true)...)
 			case "message":
 				blocks, err := decodeOpenAIBlocksChecked(item["content"])
 				if err != nil {

@@ -468,7 +468,7 @@ func (m *Manager) reissued(ctx context.Context, old *Session) error {
 		return ErrLoginRequired
 	}
 	profile, _ := siterouting.ProfileForAuth(old.Auth)
-	enterprise, _ := old.Account["enterpriseId"].(string)
+	enterprise, known := profiles.EnterpriseIdentity(old.Auth, old.Account)
 	for _, delay := range []time.Duration{0, 250 * time.Millisecond, 500 * time.Millisecond, 750 * time.Millisecond} {
 		select {
 		case <-ctx.Done():
@@ -485,8 +485,8 @@ func (m *Manager) reissued(ctx context.Context, old *Session) error {
 			newProfile, _ := siterouting.ProfileForAuth(current.Auth)
 			access, _ := current.Auth["accessToken"].(string)
 			expires, _ := current.Auth["expiresAt"].(float64)
-			currentEnterprise, _ := current.Account["enterpriseId"].(string)
-			if current.Account["uid"] == uid && currentEnterprise == enterprise &&
+			currentEnterprise, currentKnown := profiles.EnterpriseIdentity(current.Auth, current.Account)
+			if current.Account["uid"] == uid && currentEnterprise == enterprise && currentKnown == known &&
 				newProfile == profile && access != "" && access != old.Auth["accessToken"] && expires > float64(time.Now().UnixMilli()) {
 				m.cached, m.pendingBase = current, nil
 				if info, err := os.Stat(m.path); err == nil {

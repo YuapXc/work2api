@@ -1,6 +1,7 @@
 package opencode
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -375,6 +376,110 @@ func TestResponsesThinkingBudgetReachesNativeMessages(t *testing.T) {
 			max > 0 && (w.Code != 400 || !strings.Contains(w.Body.String(), "max_output_tokens")) {
 			t.Fatalf("limit=%d status=%d posts=%d body=%s err=%v", max, w.Code, posts, w.Body, err)
 		}
+	}
+}
+
+func TestNonStreamingOpenCodeDetectsMislabelledJSON(t *testing.T) {
+	const reply = `{"id":"chat_fixture","object":"chat.completion","model":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}`
+	const stream = "data: " + `{"id":"chat_fixture","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}` + "\n\ndata: [DONE]\n\n"
+	for _, tc := range []struct {
+		name, body, contentType string
+		anonymous, wantsStream  bool
+		status                  int
+	}{
+		{"key-json", "\n \t" + reply, "text/event-stream", false, false, 200},
+		{"anonymous-json", reply, "text/event-stream; charset=utf-8", true, false, 200},
+		{"anonymous-sse", stream, "text/event-stream", true, false, 200},
+		{"untyped-anonymous-sse", stream, "", true, false, 200},
+		{"client-stream", stream, "text/event-stream", false, true, 200},
+		{"client-stream-rejects-json", reply, "text/event-stream", false, true, 502},
+		{"truncated-json", "{", "text/event-stream", false, false, 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transports, err := newTransportPool([]string{"direct"}, PerformanceConfig{}, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			transports.items[0].checking.Store(true)
+			calls := 0
+			transports.items[0].client = &http.Client{Transport: fallbackTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				var input map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&input); err != nil || jsonutil.BoolAt(input, "stream") != (tc.anonymous || tc.wantsStream) {
+					t.Fatalf("unexpected stream flag or request error: %v", err)
+				}
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {tc.contentType}}, Body: io.NopCloser(strings.NewReader(tc.body)), Request: r}, nil
+			})}
+			keys := []string{"fixture-key"}
+			if tc.anonymous {
+				keys = nil
+			}
+			zen, _ := newNodePool(keys, transports, time.Second)
+			cfg := Config{Anonymous: tc.anonymous, Retry: RetryConfig{MaxAttempts: 1, TimeoutSeconds: 3}}
+			cfg.Upstream.Zen, cfg.Upstream.Anonymous = "https://zen.invalid", "https://zen.invalid"
+			model := "fixture"
+			if tc.anonymous {
+				model = "fixture-free"
+			}
+			catalog := NewCatalog(TierZen, map[string]string{model: "chat"})
+			catalog.zen[model] = true
+			rt := &Runtime{cfg: cfg, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), transports: transports, zenNodes: zen, goNodes: &nodePool{}, anonymous: newAnonymousPool(tc.anonymous, transports, time.Second), catalog: catalog, goSubscription: &subscriptionState{}, ready: true}
+			w := httptest.NewRecorder()
+			request := map[string]any{"model": "opencode/" + model, "stream": tc.wantsStream, "messages": []any{map[string]any{"role": "user", "content": "Reply OK"}}}
+			report, err := rt.Serve(t.Context(), provider.ServeRequest{Protocol: provider.ProtocolChat, Writer: w, Payload: request})
+			if err != nil || calls != 1 || w.Code != tc.status {
+				t.Fatalf("status=%d calls=%d error=%v body=%s report=%+v", w.Code, calls, err, w.Body, report)
+			}
+			if tc.status == 200 && (!strings.Contains(w.Body.String(), `"content":"OK"`) || report.InputTokens != 3 || report.OutputTokens != 1) {
+				t.Fatalf("lost content or usage: %s %+v", w.Body, report)
+			}
+			if tc.status == 200 && !tc.wantsStream && w.Header().Get("Content-Type") != "application/json" {
+				t.Fatal(w.Header().Get("Content-Type"))
+			}
+		})
+	}
+}
+
+func TestOpenCodeGzipPreservesReplayAndOnlyUsesOfficialInference(t *testing.T) {
+	body := []byte(`{"model":"fixture","messages":[{"role":"user","content":"` + strings.Repeat("a JSON conversation with repeated keys and message bodies ", 600) + `"}]}`)
+	for _, endpoint := range []string{"https://opencode.ai/inference", "https://opencode.ai/zen/go", "https://opencode.ai/inference/go/openai"} {
+		req, err := newUpstreamRequest(t.Context(), endpoint, protocol.Chat, body, RequestIDs{}, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire := gzipInferenceRequest(req)
+		if wire == req || wire.Header.Get("Content-Encoding") != "gzip" || wire.ContentLength >= int64(len(body))*9/10 || req.Header.Get("Content-Encoding") != "" {
+			t.Fatal("request was not compressed without mutating the source")
+		}
+		check := func(rc io.ReadCloser) {
+			t.Helper()
+			defer rc.Close()
+			decoded, err := gzip.NewReader(rc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer decoded.Close()
+			data, err := io.ReadAll(decoded)
+			if err != nil || string(data) != string(body) {
+				t.Fatal("changed request bytes", err)
+			}
+		}
+		check(wire.Body)
+		replay, _ := wire.GetBody()
+		check(replay)
+	}
+	req, _ := newUpstreamRequest(t.Context(), "https://example.test/inference", protocol.Chat, body, RequestIDs{}, "test")
+	if gzipInferenceRequest(req) != req {
+		t.Fatal("custom endpoint was compressed")
+	}
+	req, _ = newUpstreamRequest(t.Context(), "https://opencode.ai/zen", protocol.Chat, body, RequestIDs{}, "test")
+	req.Header.Set("Content-Digest", "fixture")
+	if gzipInferenceRequest(req) != req {
+		t.Fatal("integrity-protected body was compressed")
+	}
+	req, _ = newUpstreamRequest(t.Context(), "https://opencode.ai/zen", protocol.Chat, []byte("{}"), RequestIDs{}, "test")
+	if gzipInferenceRequest(req) != req {
+		t.Fatal("small request was compressed")
 	}
 }
 

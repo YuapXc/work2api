@@ -79,7 +79,7 @@ async function poll() {
     retries = 0
     pollError.value = ''
     pollStatus.value = res.status
-    if (res.status === 'pending') { timer = setTimeout(poll, 3000); return }
+    if (res.status === 'pending') { pollError.value = res.message || ''; timer = setTimeout(poll, 3000); return }
     stopPoll()
     if (res.status === 'ready') {
       toast.success(res.models_verified ? `账号 ${res.account_uid_masked} 已添加，可查看本人可用模型并创建 Key` : `账号 ${res.account_uid_masked} 已添加，模型目录暂未验证，可在账号列表重试`)

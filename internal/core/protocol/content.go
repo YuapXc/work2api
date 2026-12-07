@@ -165,11 +165,15 @@ func decodeChatReasoning(message map[string]any) []bridgeBlock {
 	}}
 }
 
-func decodeResponsesReasoning(item map[string]any) []bridgeBlock {
+func decodeResponsesReasoning(item map[string]any, splitSummary bool) []bridgeBlock {
 	var text strings.Builder
 	for _, raw := range jsonutil.AsSlice(item["summary"]) {
 		part, _ := raw.(map[string]any)
-		text.WriteString(jsonutil.StringAt(part, "text"))
+		value := jsonutil.StringAt(part, "text")
+		if splitSummary && text.Len() > 0 && value != "" {
+			text.WriteString("\n\n")
+		}
+		text.WriteString(value)
 	}
 	if content := item["content"]; content != nil {
 		for _, raw := range jsonutil.AsSlice(content) {

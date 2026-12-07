@@ -81,6 +81,9 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 		return provider.UsageReport{Status: "error", Error: msg}, nil
 	}
 	stream := jsonutil.BoolAt(payload, "stream")
+	if stream {
+		ctx = context.WithValue(ctx, clientStreamKey{}, true)
+	}
 	ids := deriveCallerRequestIDs(req)
 	accountUID := ""
 	ids.AccountUID = &accountUID
@@ -191,9 +194,9 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 	var usage protocol.Usage
 	var known bool
 	responseProtocol := upstreamRoute.Protocol
-	// Free models (and the anonymous lane) are force-streamed upstream even when
-	// the client asked for a single JSON document; collapse the SSE back.
-	if upstreamRoute.Anonymous || free {
+	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(contentType, "text/event-stream") ||
+		(upstreamRoute.Anonymous || free) && !strings.Contains(contentType, "json") {
 		watch := streamwatch.NewWatch(resp.Body, ctx, 0, 0)
 		defer watch.Close()
 		if upstreamRoute.Protocol == protocol.Chat {
@@ -221,6 +224,10 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 			return provider.UsageReport{Status: "error", Error: "read upstream failed"}, nil
 		}
 		usage, known = protocol.ResponseUsage(upstreamRoute.Protocol, responseBody)
+		if !known && resp.Request != nil && resp.Request.Context().Value(mislabeledJSONKey{}) == true && !json.Valid(responseBody) {
+			protocol.WriteError(w, external, http.StatusBadGateway, "unsupported upstream response", "upstream_error", ids.Request)
+			return provider.UsageReport{Status: "error", Error: "invalid upstream JSON"}, nil
+		}
 	}
 	if external != responseProtocol {
 		responseBody, err = protocol.ConvertResponse(responseProtocol, external, responseBody)

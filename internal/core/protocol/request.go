@@ -529,7 +529,7 @@ func decodeBridgeRequest(protocol Protocol, input map[string]any, targets ...Pro
 				}
 				switch jsonutil.StringAt(item, "type") {
 				case "reasoning":
-					for _, block := range decodeResponsesReasoning(item) {
+					for _, block := range decodeResponsesReasoning(item, false) {
 						appendBridgeBlock(&request.Messages, "assistant", block)
 					}
 				case "function_call":

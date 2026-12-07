@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 	"work2api/internal/workbuddy/oauth"
@@ -63,5 +64,10 @@ func (r *Runtime) OAuthPoll(id string) (map[string]any, error) {
 	if json.Unmarshal(data, &payload) != nil || payload["state"] == "" {
 		return nil, fmt.Errorf("无效登录标识")
 	}
-	return r.PollLogin(payload["state"], payload["site"])
+	result, err := r.PollLogin(payload["state"], payload["site"])
+	var fault *oauth.Error
+	if errors.As(err, &fault) && fault.Fatal {
+		return map[string]any{"status": "error", "message": fault.Msg}, nil
+	}
+	return result, err
 }

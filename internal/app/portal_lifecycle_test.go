@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"work2api/internal/config"
 	"work2api/internal/core/provider"
 	appcrypto "work2api/internal/crypto"
 	"work2api/internal/portal/portalauth"
@@ -21,6 +22,7 @@ import (
 	"work2api/internal/streamwatch"
 	"work2api/internal/workbuddy/models"
 	"work2api/internal/workbuddy/pool"
+	wbruntime "work2api/internal/workbuddy/runtime"
 )
 
 func TestResourceRouteRequiresAdminAuthentication(t *testing.T) {
@@ -83,7 +85,7 @@ func TestContributionCollisionCannotOverwriteOnRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := map[string]any{"auth": map[string]any{"accessToken": "new-token"}, "account": map[string]any{"uid": uid}}
-	if err := s.completePortalContribution(user.ID, uid, "codebuddy", res); err == nil {
+	if _, err := s.completePortalContribution(user.ID, uid, "codebuddy", res); err == nil {
 		t.Fatal("initial collision accepted")
 	}
 	if c, err := s.o.db.ContributionByAccount(uid); err != nil || c != nil {
@@ -93,12 +95,87 @@ func TestContributionCollisionCannotOverwriteOnRetry(t *testing.T) {
 	if _, err := s.o.db.CreateContribution(user.ID, uid, "workbuddy", "codebuddy", "verifying"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.completePortalContribution(user.ID, uid, "codebuddy", res); err == nil {
+	if _, err := s.completePortalContribution(user.ID, uid, "codebuddy", res); err == nil {
 		t.Fatal("retry bypassed collision check")
 	}
 	got, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(got, original) {
 		t.Fatal("other account credential overwritten", err)
+	}
+}
+
+func TestWorkBuddyEnterpriseRegistrationKeepsLegacyOwnership(t *testing.T) {
+	s, user := portalFixture(t)
+	root := t.TempDir()
+	oldRoot := config.PackageRoot
+	config.PackageRoot = root
+	t.Cleanup(func() { config.PackageRoot = oldRoot })
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	s.o.wb.ProjectAuths = filepath.Join(root, "auths")
+	if _, err := s.o.db.CreateResourceGroup("shared", "workbuddy", `["auto"]`); err != nil {
+		t.Fatal(err)
+	}
+	other, err := portalauth.CreateUser(s.o.db, "other-user", "otherpassword", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const uid = "same-user"
+	login := func(token, enterprise string) map[string]any {
+		auth := map[string]any{"accessToken": token, "expiresAt": float64(time.Now().Add(time.Hour).UnixMilli())}
+		account := map[string]any{"uid": uid, "nickname": "same-name"}
+		if enterprise != "" {
+			auth["enterpriseId"] = enterprise
+		}
+		return map[string]any{"auth": auth, "account": account}
+	}
+	if local, err := s.completePortalContribution(user.ID, uid, "codebuddy", login("legacy", "")); err != nil || local != uid {
+		t.Fatal(local, err)
+	}
+	firstPath := s.o.wb.AuthPath(uid)
+	first, err := os.ReadFile(firstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	teamID, err := s.completePortalContribution(other, uid, "codebuddy", login("team-one", "enterprise-one"))
+	if err != nil || teamID == "" || teamID == uid {
+		t.Fatal(teamID, err)
+	}
+	if _, err := s.completePortalContribution(user.ID, uid, "codebuddy", login("duplicate", "enterprise-one")); err == nil {
+		t.Fatal("duplicate enterprise login transferred ownership")
+	}
+	second, err := os.ReadFile(firstPath)
+	if err != nil || !bytes.Equal(first, second) {
+		t.Fatal("legacy credential was overwritten", err)
+	}
+	if c, _ := s.o.db.ContributionByAccount(uid); c == nil || c.UserID != user.ID {
+		t.Fatal("legacy ownership was changed")
+	}
+	if c, _ := s.o.db.ContributionByAccount(teamID); c == nil || c.UserID != other {
+		t.Fatal("enterprise ownership was changed")
+	}
+	data, _ := json.Marshal(login("renamed", "enterprise-one"))
+	res, uploadErr := s.o.wb.RegisterAuthUpload(data)
+	if uploadErr != nil || res["uid"] != teamID || res["added"] != false {
+		t.Fatal(res, uploadErr)
+	}
+	reloaded, err := wbruntime.New(s.o.cfg, s.o.db)
+	if err != nil || reloaded.Manager(teamID) == nil || reloaded.Manager(uid) == nil {
+		t.Fatal("separate credentials did not survive reload", err)
+	}
+	headers, err := reloaded.Manager(teamID).CatalogHeaders()
+	if err != nil || headers["X-User-Id"] != uid || headers["X-Enterprise-Id"] != "enterprise-one" || headers["Authorization"] != "Bearer renamed" {
+		t.Fatal("request lost its original upstream account identity", err)
+	}
+	if err := reloaded.DeleteAccount(teamID); err != nil {
+		t.Fatal(err)
+	}
+	if second, err := os.ReadFile(firstPath); err != nil || !bytes.Equal(first, second) {
+		t.Fatal("deleting enterprise also touched legacy credentials", err)
+	}
+	if _, err := os.Stat(reloaded.AuthPath(teamID)); !os.IsNotExist(err) {
+		t.Fatal("removed enterprise credential still exists", err)
 	}
 }
 func portalRequest(user *store.User, path, body string) *http.Request {
@@ -368,7 +445,7 @@ func TestPortalPrivateCredentialsRemainUnchangedAndOwnRevokedRestores(t *testing
 		t.Fatal(err)
 	}
 	res := map[string]any{"auth": map[string]any{"accessToken": "new-token"}, "account": map[string]any{"uid": "test-account"}}
-	if err := s.completePortalContribution(u.ID, "test-account", "codebuddy", res); err == nil {
+	if _, err := s.completePortalContribution(u.ID, "test-account", "codebuddy", res); err == nil {
 		t.Fatal("private account accepted")
 	}
 	after, err := os.ReadFile(old.Path())
@@ -385,14 +462,14 @@ func TestPortalPrivateCredentialsRemainUnchangedAndOwnRevokedRestores(t *testing
 		t.Fatal(err)
 	}
 	res["account"] = map[string]any{"uid": uid}
-	if err := s.completePortalContribution(u.ID, uid, "codebuddy", res); err != nil {
+	if _, err := s.completePortalContribution(u.ID, uid, "codebuddy", res); err != nil {
 		t.Fatal(err)
 	}
 	c, err := s.o.db.ContributionByAccount(uid)
 	if err != nil || c.ID != id || c.Status != "active" {
 		t.Fatal(c, err)
 	}
-	if err := s.completePortalContribution(u.ID+1, uid, "codebuddy", res); err == nil {
+	if _, err := s.completePortalContribution(u.ID+1, uid, "codebuddy", res); err == nil {
 		t.Fatal("other owner accepted")
 	}
 }

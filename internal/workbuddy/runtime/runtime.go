@@ -78,7 +78,7 @@ type creditState struct {
 }
 
 func New(cfg *config.Config, db *store.DB) (*Runtime, error) {
-	r := &Runtime{ProjectAuths: filepath.Join(config.PackageRoot, "auths"), Managers: map[string]*credentials.Manager{}, Limiters: map[string]*ratelimit.Limiter{}}
+	r := &Runtime{ProjectAuths: filepath.Join(config.PackageRoot, "auths"), Managers: map[string]*credentials.Manager{}, Limiters: map[string]*ratelimit.Limiter{}, db: db}
 	creds := map[string]pool.Credential{}
 	settings, err := db.GetSettings()
 	if err != nil {
@@ -86,18 +86,27 @@ func New(cfg *config.Config, db *store.DB) (*Runtime, error) {
 	}
 	for _, f := range credentials.FindAuthFiles("", r.ProjectAuths) {
 		mgr := credentials.NewManager(f)
-		s := mgr.Summary()
-		uid, _ := s["uid"].(string)
+		raw, err := mgr.RawSession()
+		if err != nil {
+			continue
+		}
+		uid := authAccountFileID(f, raw.Account, raw.Auth)
 		if uid == "" {
 			continue
+		}
+		document := map[string]any{"auth": raw.Auth, "account": raw.Account}
+		if uid == raw.Account["uid"] {
+			uid, err = r.ResolveAuthAccount(document)
+			if err != nil {
+				log.Printf("跳过无法安全登记的 WorkBuddy 凭据：%v", err)
+				continue
+			}
 		}
 		if settings[store.HiddenAccountKey(uid)] == "1" {
 			continue
 		}
-		if raw, err := mgr.RawSession(); err == nil {
-			if _, err := PersistAccount(db, map[string]any{"auth": raw.Auth, "account": raw.Account}); err != nil {
-				return nil, err
-			}
+		if _, err := PersistAccountFor(db, uid, document); err != nil {
+			return nil, err
 		}
 		r.SetManager(uid, mgr)
 		creds[uid] = mgr
@@ -239,6 +248,10 @@ func toStrLoose(v any) string {
 
 // PersistAccount preserves WorkBuddy's legacy UID and profile normalization.
 func PersistAccount(db *store.DB, raw map[string]any) (string, error) {
+	return PersistAccountFor(db, "", raw)
+}
+
+func PersistAccountFor(db *store.DB, id string, raw map[string]any) (string, error) {
 	account, _ := raw["account"].(map[string]any)
 	auth, _ := raw["auth"].(map[string]any)
 	if auth == nil {
@@ -263,8 +276,11 @@ func PersistAccount(db *store.DB, raw map[string]any) (string, error) {
 		}
 		return ""
 	}
+	if id == "" {
+		id = str(account["uid"])
+	}
 	return db.UpsertProviderAccount(store.ProviderAccount{
-		UID: str(account["uid"]), Provider: "workbuddy", Nickname: str(account["nickname"]), EnterpriseID: str(account["enterpriseId"]), Domain: str(auth["domain"]), Profile: profile, Auth: raw,
+		UID: id, Provider: "workbuddy", Nickname: str(account["nickname"]), EnterpriseID: workBuddyIdentity(account, auth).enterprise, Domain: str(auth["domain"]), Profile: profile, Auth: raw,
 	})
 }
 
