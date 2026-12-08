@@ -153,40 +153,73 @@ func newDNSFailoverOrch(t *testing.T, client *failingUpstream) (*Orchestrator, *
 	return o, acc
 }
 
-func TestWorkBuddy11133UnifiedFallbackStopsAfterOutput(t *testing.T) {
-	for _, partial := range []bool{false, true} {
-		t.Run(fmt.Sprint(partial), func(t *testing.T) {
-			up := &failingUpstream{emit: partial, err: &upstream.UpstreamError{StatusCode: 400, Raw: []byte(`{"code":11133,"msg":"model state","requestId":"fixture-11133"}`)}}
-			o, account := newDNSFailoverOrch(t, up)
-			o.wb.Catalog = models.NewWithCatalogClient(o.wb.Pool, o.db, &http.Client{Transport: catalogTransport{}})
-			o.wb.Catalog.Refresh()
-			catalog := o.wb.Models(t.Context())
-			if len(catalog) == 0 {
-				t.Fatal("empty test catalog")
-			}
-			first := catalog[0].ID
-			second := &routeProtocolProbe{registryProbe: registryProbe{name: "second", prefix: "second/"}}
-			if err := o.runtimes.Register(second); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := o.db.SaveModelRoute(store.ModelRoute{Model: "my-route", Name: "Mine", Enabled: true, Members: []string{physicalModel(first), "second/model"}}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := o.db.CreateApp("route-caller", o.hashKey("fixture-key"), "", "", "", "", 0); err != nil {
-				t.Fatal(err)
-			}
-			s := NewServer(o)
-			w := httptest.NewRecorder()
-			req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"my-route","stream":true,"messages":[{"role":"user","content":"hello"}]}`))
-			req.Header.Set("Authorization", "Bearer fixture-key")
-			s.handleChat(w, req)
-			if w.Code != 200 || up.calls != 1 || (second.calls == 1) == partial || o.wb.Pool.Get(account.UID).CooldownUntil != 0 {
-				t.Fatal(w.Code, up.calls, second.calls, w.Body.String())
-			}
-			if partial && (!strings.Contains(w.Body.String(), `"content":"partial"`) || !strings.Contains(w.Body.String(), `"request_id":"fixture-11133"`)) {
-				t.Fatal(w.Body.String())
-			}
-		})
+func TestWorkBuddyModelRejectionUnifiedFallbackStopsAfterOutput(t *testing.T) {
+	for _, code := range []int{11133, 11166} {
+		for _, partial := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d/partial=%t", code, partial), func(t *testing.T) {
+				up := &failingUpstream{emit: partial}
+				o, account := newDNSFailoverOrch(t, up)
+				o.wb.Catalog = models.NewWithCatalogClient(o.wb.Pool, o.db, &http.Client{Transport: catalogTransport{}})
+				o.wb.Catalog.Refresh()
+				catalog := o.wb.Models(t.Context())
+				if len(catalog) == 0 {
+					t.Fatal("empty test catalog")
+				}
+				first := catalog[0].ID
+				message := "model state"
+				if code == 11166 {
+					message = fmt.Sprintf("model [%s] is offline since 2026-12-03 (replacement: replacement-model)", first)
+				}
+				up.err = &upstream.UpstreamError{StatusCode: 400, Raw: []byte(fmt.Sprintf(`{"code":%d,"msg":%q,"requestId":"fixture-rejection"}`, code, message))}
+				second := &routeProtocolProbe{registryProbe: registryProbe{name: "second", prefix: "second/"}}
+				if err := o.runtimes.Register(second); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := o.db.SaveModelRoute(store.ModelRoute{Model: "my-route", Name: "Mine", Enabled: true, Members: []string{physicalModel(first), "second/model"}}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := o.db.CreateApp("route-caller", o.hashKey("fixture-key"), "", "", "", "", 0); err != nil {
+					t.Fatal(err)
+				}
+				s := NewServer(o)
+				w := httptest.NewRecorder()
+				req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"my-route","stream":true,"messages":[{"role":"user","content":"hello"}]}`))
+				req.Header.Set("Authorization", "Bearer fixture-key")
+				s.handleChat(w, req)
+				if w.Code != 200 || up.calls != 1 || (second.calls == 1) == partial || o.wb.Pool.Get(account.UID).CooldownUntil != 0 {
+					t.Fatal(w.Code, up.calls, second.calls, w.Body.String())
+				}
+				if partial && (!strings.Contains(w.Body.String(), `"content":"partial"`) || !strings.Contains(w.Body.String(), `"request_id":"fixture-rejection"`)) {
+					t.Fatal(w.Body.String())
+				}
+				if code == 11166 {
+					for _, entry := range o.wb.Models(t.Context()) {
+						if entry.ID == first {
+							t.Fatal("offline model still advertised")
+						}
+					}
+					if partial && !strings.Contains(w.Body.String(), `"code":"model_not_found"`) {
+						t.Fatal(w.Body.String())
+					}
+					up.err, up.emit = nil, false
+					up.lines = []string{`data: {"choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":"stop"}]}`, "data: [DONE]"}
+					req = httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(fmt.Sprintf(`{"model":%q,"stream":true,"messages":[{"role":"user","content":"hello"}]}`, physicalModel(first))))
+					req.Header.Set("Authorization", "Bearer fixture-key")
+					w = httptest.NewRecorder()
+					s.handleChat(w, req)
+					if w.Code != 200 || !strings.Contains(w.Body.String(), `"content":"recovered"`) {
+						t.Fatal("direct request did not recover", w.Code, w.Body.String())
+					}
+					found := false
+					for _, entry := range o.wb.Models(t.Context()) {
+						found = found || entry.ID == first
+					}
+					if !found {
+						t.Fatal("successful request did not restore directory")
+					}
+				}
+			})
+		}
 	}
 }
 

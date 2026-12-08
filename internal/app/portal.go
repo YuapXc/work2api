@@ -651,6 +651,9 @@ func (s *Server) portalModels(w http.ResponseWriter, r *http.Request) {
 		if !visible[id] && !visible[s.o.resolveModel(id)] {
 			continue
 		}
+		if s.workBuddyOfflineInScope(p, s.o.resolveModel(id)) {
+			continue
+		}
 		item := map[string]any{"id": id, "own_account": p.OwnedModels[s.o.resolveModel(id)], "default_access": p.SharedModels[s.o.resolveModel(id)]}
 		if route, _ := s.o.modelRoute(id); route != nil {
 			if routePhysical == nil {

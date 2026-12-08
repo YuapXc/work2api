@@ -48,6 +48,8 @@ type Runtime struct {
 	thinkingMu       sync.RWMutex
 	refusedThinking  map[thinkingRefusalKey]bool
 	MaintenanceMu    sync.Mutex
+	checkinPending   sync.Map
+	checkingIn       sync.Map
 	maintenance      *maintenanceState
 	Pool             *pool.Pool
 	Catalog          *models.Registry

@@ -220,6 +220,9 @@ func (r *Runtime) checkin(ctx context.Context) map[string]any {
 		if err == nil && (res.Outcome == "inactive" || res.Outcome == "ineligible") {
 			status = "unsupported"
 		}
+		if res.Outcome == "pending" {
+			status = "pending"
+		}
 		results = append(results, map[string]any{"uid": a.UID, "ok": res.OK, "message": msg, "already": res.Already, "status": status, "outcome": res.Outcome, "credit": res.Credit, "streak_days": res.StreakDays})
 	}
 	return map[string]any{"ok": true, "results": results, "skipped": skipped, "accounts": r.AccountsForDisplay()}

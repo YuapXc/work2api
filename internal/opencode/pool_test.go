@@ -277,6 +277,38 @@ func TestFragmentedToolNamePreservesArguments(t *testing.T) {
 	}
 }
 
+func TestForwardChatReusesToolDecodingAndPreservesFrames(t *testing.T) {
+	const original = ": heartbeat\r\nid: native\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\r\n\r\n"
+	chunk := func(part, args string) string {
+		return fmt.Sprintf("event: message\nid: tool\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":2,\"function\":{\"name\":%q,\"arguments\":%q}}]}}]}\n\n", part, args)
+	}
+	const finish = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"
+	for _, blocked := range []bool{false, true} {
+		w := httptest.NewRecorder()
+		alias := &toolAliasWriter{ResponseWriter: w, names: map[string]string{"mcp_example": "echo"}, blocked: map[string]bool{"shell": true}}
+		parts := chunk("mcp_", "{}") + chunk("example", "")
+		if blocked {
+			parts = chunk("she", "") + chunk("ll", "")
+		}
+		usage, known, err := protocol.ForwardChatStreamWithRewrite(t.Context(), w, strings.NewReader(original+parts+finish), "model", func(value map[string]any) (bool, error) {
+			changed := alias.rewriteObject(value)
+			return changed, alias.failure
+		})
+		body := w.Body.String()
+		if !strings.HasPrefix(body, original) || strings.Contains(body, `"name":"mcp_`) || strings.Contains(body, `"name":"she`) {
+			t.Fatal("ordinary frame was changed or partial tool escaped", body)
+		}
+		if blocked {
+			if err == nil || strings.Contains(body, `"name":"shell"`) || strings.Contains(body, "[DONE]") {
+				t.Fatal("blocked tool was emitted", body, err)
+			}
+		} else if err != nil || alias.Finish() != nil || !known || usage.Input != 7 || usage.Output != 2 ||
+			!strings.Contains(body, `"name":"echo"`) || !strings.Contains(body, `"index":2`) || !strings.Contains(body, "id: tool\n") || !strings.HasSuffix(body, finish) {
+			t.Fatal(usage, known, err, body)
+		}
+	}
+}
+
 func TestCompatibilityToolScopePreservesInputAndRejectsPlaceholders(t *testing.T) {
 	for _, proto := range []protocol.Protocol{protocol.Chat, protocol.Anthropic, protocol.Responses} {
 		input := map[string]any{"messages": []any{map[string]any{"role": "user", "content": "read original text"}}, "system": "original system", "instructions": "original instructions", "tool_choice": "auto"}

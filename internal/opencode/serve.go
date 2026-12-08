@@ -171,7 +171,13 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 		defer watch.Close()
 		var usage protocol.Usage
 		var known bool
-		if external == upstreamRoute.Protocol {
+		if external == protocol.Chat && upstreamRoute.Protocol == protocol.Chat && aliasWriter != nil {
+			w.Header().Del("Content-Length")
+			usage, known, err = protocol.ForwardChatStreamWithRewrite(ctx, aliasWriter.ResponseWriter, watch.Reader(resp.Body), model, func(event map[string]any) (bool, error) {
+				changed := aliasWriter.rewriteObject(event)
+				return changed, aliasWriter.failure
+			})
+		} else if external == upstreamRoute.Protocol {
 			usage, known, err = protocol.ForwardStream(ctx, w, watch.Reader(resp.Body), upstreamRoute.Protocol, model)
 		} else if upstreamRoute.Protocol == protocol.Chat && aliasWriter != nil {
 			usage, known, err = protocol.TranscodeStreamWithRewrite(ctx, aliasWriter.ResponseWriter, watch.Reader(resp.Body), protocol.Chat, external, model, aliasWriter.rewriteEvent)

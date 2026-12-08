@@ -492,7 +492,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		// Portal keys see exactly the shared scope (deny by default); private
 		// keys keep the unrestricted-catalog behavior.
 		if principal.UserID > 0 {
-			if !s.portalModelAllowed(principal, id, resolved) {
+			if !s.portalModelAllowed(principal, id, resolved) || s.workBuddyOfflineInScope(principal, resolved) {
 				continue
 			}
 		} else if !modelAllowed(principal, id, resolved) {

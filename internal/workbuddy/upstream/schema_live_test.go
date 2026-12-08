@@ -35,6 +35,8 @@ func TestBusinessFaultTransportNormalization(t *testing.T) {
 		{`{"error":{"code":"11-128"}}`, 400},
 		{`{"errCode":11135}`, 400}, {`{"details":"{\"code\":11135}"}`, 400},
 		{`{"code":12153}`, 401}, {`{"code":6004}`, 429}, {`{"code":11115}`, 400}, {`{"code":11153}`, 400},
+		{`{"error":{"code":11166,"message":"model [m] is offline since 2026-12-03 (replacement: n)"}}`, 400},
+		{`{"error":{"message":"model [m] is offline since 2026-12-03 (replacement: n)"}}`, 400},
 	} {
 		for _, mode := range []string{"http", "json", "sse"} {
 			t.Run(mode+tc.raw, func(t *testing.T) {
@@ -76,6 +78,9 @@ func TestBusinessFaultTransportNormalization(t *testing.T) {
 		if e.StatusCode != 400 || e.HTTPStatus != 403 {
 			t.Fatal(e)
 		}
+	}
+	if _, _, offline := upstream.OfflineModel([]byte(`{"messages":[{"content":"model [m] is offline since 2026-12-03"}]}`)); offline {
+		t.Fatal("request text was treated as a WorkBuddy rejection")
 	}
 }
 

@@ -21,7 +21,7 @@ func (r *Runtime) SupportsPortal() bool { return true }
 func (r *Runtime) PortalModels(_ context.Context, models map[string]bool, discoverFree bool, eligible func(string) bool) []provider.PortalModel {
 	var entries []map[string]any
 	if models == nil {
-		entries = r.Catalog.ListCached()
+		entries = r.Catalog.AccessModels()
 	} else {
 		for id := range models {
 			if entry, _ := r.Catalog.CachedModel(id); entry != nil {

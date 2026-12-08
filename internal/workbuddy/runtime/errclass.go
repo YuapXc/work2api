@@ -38,6 +38,7 @@ const (
 	ErrContentBlocked ErrKind = "content_blocked" // 内容策略拦截 → 不罚号，透传
 	ErrBadParams      ErrKind = "bad_params"      // 请求体畸形（11101）→ 不罚号，仍轮转
 	ErrModelState     ErrKind = "model_state"
+	ErrModelOffline   ErrKind = "model_offline"
 	ErrAccountFault   ErrKind = "account_fault"   // 账号级授权/配额故障（11140 / 14017）
 	ErrModelBlocked   ErrKind = "model_blocked"   // 11102 该后端无此模型 → (账号,模型) 负缓存
 	ErrWAFBlock       ErrKind = "waf_block"       // 403 无业务信封（WAF 拦截）→ 软冷却 + 抖动
@@ -53,6 +54,7 @@ type ErrAction struct {
 	Disable     bool    // 是否彻底禁用账号（终态，需人工重新登录）
 	FailFast    bool    // 请求自身的问题：不罚号、不轮转、透传
 	ModelScoped bool    // 冷却仅针对 (账号,模型) 组合，而非整个账号
+	Offline     bool
 	Reason      string
 }
 
@@ -294,6 +296,11 @@ func ClassifyUpstream(status int, raw []byte, _ http.Header) ErrKind {
 	fault := upstream.ParseBusinessFault(raw)
 	text := string(raw)
 	lower := strings.ToLower(text)
+	if status >= 400 && (fault.Code == "11166" || strings.Contains(lower, "is offline since")) {
+		if _, _, offline := upstream.OfflineModel(raw); offline {
+			return ErrModelOffline
+		}
+	}
 	switch {
 	case IsChannelDenied(status, text):
 		// The structured 11128 code takes precedence over ambiguous prose such
@@ -381,6 +388,8 @@ func ActionFor(kind ErrKind, raw []byte, headers http.Header, now float64) ErrAc
 		return ErrAction{Rotate: true, Cooldown: ModelBlockBaseTTL, ModelScoped: true, Reason: "模型在该账号不可用（11102）"}
 	case ErrModelState:
 		return ErrAction{Rotate: true, Reason: "上游模型暂时拒绝（11133）"}
+	case ErrModelOffline:
+		return ErrAction{Rotate: true, ModelScoped: true, Offline: true, Reason: "上游已下线模型（11166）"}
 	case ErrBadParams:
 		return ErrAction{Rotate: true, Cooldown: 0, Reason: "请求体畸形（不罚号）"}
 	default: // ErrClient / ErrNone：只换号不罚

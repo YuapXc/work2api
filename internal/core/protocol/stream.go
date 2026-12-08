@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -190,6 +191,14 @@ func forwardSSEWithUsage(w http.ResponseWriter, reader io.Reader, protocol Proto
 }
 
 func ForwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader, protocol Protocol, model string) (Usage, bool, error) {
+	return forwardStream(ctx, w, reader, protocol, model, nil)
+}
+
+func ForwardChatStreamWithRewrite(ctx context.Context, w http.ResponseWriter, reader io.Reader, model string, rewrite func(map[string]any) (bool, error)) (Usage, bool, error) {
+	return forwardStream(ctx, w, reader, Chat, model, rewrite)
+}
+
+func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader, protocol Protocol, model string, rewrite func(map[string]any) (bool, error)) (Usage, bool, error) {
 	if _, ok := w.(http.Flusher); !ok {
 		return Usage{}, false, fmt.Errorf("response writer does not support streaming")
 	}
@@ -200,10 +209,29 @@ func ForwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 	writer := &sseFlushWriter{writer: w, flush: http.NewResponseController(w).Flush}
 	var copyErr error
 	if protocol == Chat {
+		var encoded []byte
+		var rewriteErr error
+		if rewrite != nil {
+			observer.parser.rewrite = func(value map[string]any) error {
+				var changed bool
+				changed, rewriteErr = rewrite(value)
+				if changed && rewriteErr == nil {
+					encoded, rewriteErr = json.Marshal(value)
+				}
+				return nil
+			}
+		}
 		observer.onFrame = func(frame []byte) error {
+			if rewriteErr != nil {
+				return downstreamStreamError{rewriteErr}
+			}
 			if observer.empty {
 				emitter := newBridgeStreamEmitter(w, w, protocol, model)
 				return emitter.Emit(bridgeStreamEvent{Kind: "error", Error: "upstream returned an empty Chat stream without finish_reason", ErrorType: "empty_response"})
+			}
+			if encoded != nil {
+				frame = replaceSSEData(frame, encoded)
+				encoded = nil
 			}
 			_, err := writer.Write(frame)
 			return err
@@ -274,6 +302,21 @@ func ForwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 		return usage, observer.Reported(), err
 	}
 	return usage, observer.Reported(), cause
+}
+
+func replaceSSEData(frame, payload []byte) []byte {
+	out := make([]byte, 0, len(frame)+len(payload))
+	for len(frame) > 0 {
+		line, rest, _ := bytes.Cut(frame, []byte("\n"))
+		frame = rest
+		if !bytes.HasPrefix(line, []byte("data:")) && len(bytes.TrimSpace(line)) > 0 {
+			out = append(out, line...)
+			out = append(out, '\n')
+		}
+	}
+	out = append(out, "data: "...)
+	out = append(out, payload...)
+	return append(out, '\n', '\n')
 }
 
 type streamUsageObserver struct {

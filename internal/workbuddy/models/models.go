@@ -25,8 +25,9 @@ import (
 )
 
 const (
-	defaultTTL   = 3600
-	failCooldown = 300
+	defaultTTL           = 3600
+	failCooldown         = 300
+	OfflineModelsSetting = "workbuddy_offline_models"
 )
 
 // modalityOverride forces the true modality of models the upstream mislabels.
@@ -90,6 +91,7 @@ type Registry struct {
 	// catalogCache 按 (profile, uid, url) 保存各来源的成功快照：单一路失败
 	// 不砍掉另一来源的专属模型（上游 0.6.3 _catalog_cache 同款）。
 	catalogCache map[[3]string][]fetchedModel
+	offline      map[string]map[string]int64
 }
 
 // New builds a Registry over an account pool.
@@ -102,7 +104,7 @@ func NewWithCatalogClient(p *pool.Pool, db Settings, client *http.Client) *Regis
 	if client == nil {
 		client = httpclient.New(20 * time.Second)
 	}
-	return &Registry{
+	r := &Registry{
 		maintenance:  provider.NewMaintenanceGuard(""),
 		pool:         p,
 		db:           db,
@@ -111,6 +113,15 @@ func NewWithCatalogClient(p *pool.Pool, db Settings, client *http.Client) *Regis
 		catalogCache: map[[3]string][]fetchedModel{},
 		source:       "static",
 	}
+	if db != nil {
+		if settings, err := db.GetSettings(); err == nil {
+			raw := settings[OfflineModelsSetting]
+			if len(raw) > 0 && len(raw) <= 1<<20 {
+				_ = json.Unmarshal([]byte(raw), &r.offline)
+			}
+		}
+	}
+	return r
 }
 
 func (r *Registry) ttl() int {
@@ -134,14 +145,14 @@ func (r *Registry) ListContext(ctx context.Context) []map[string]any {
 	ttl := float64(r.ttl())
 	r.mu.Lock()
 	if len(r.models) > 0 && (now-r.fetchedAt) < ttl {
-		out := withStandardAll(r.models)
+		out := r.catalogViewLocked()
 		r.mu.Unlock()
 		return out
 	}
 	inFailCooldown := r.lastFail != 0 && (now-r.lastFail) < failCooldown
 	r.mu.Unlock()
 	if inFailCooldown {
-		return withStandardAll(r.fallback())
+		return r.ListCached()
 	}
 	return r.RefreshContext(ctx)
 }
@@ -150,7 +161,156 @@ func (r *Registry) ListContext(ctx context.Context) []map[string]any {
 func (r *Registry) ListCached() []map[string]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.catalogViewLocked()
+}
+
+func (r *Registry) AccessModels() []map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	return withStandardAll(r.models)
+}
+
+func (r *Registry) ModelOfflineInScope(model string, scope map[string]bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	marks := r.offline[model]
+	if len(marks) == 0 || r.pool == nil {
+		return false
+	}
+	now := time.Now().Unix()
+	var matches bool
+	for uid := range scope {
+		if !scope[uid] {
+			continue
+		}
+		account := r.pool.RouteIdentity(uid)
+		if account == nil || marks[account.Endpoint()] <= now {
+			return false
+		}
+		matches = true
+	}
+	return matches
+}
+
+func (r *Registry) catalogViewLocked() []map[string]any {
+	if len(r.offline) == 0 {
+		return withStandardAll(r.models)
+	}
+	now := time.Now().Unix()
+	accounts := make(map[string]*pool.Account)
+	out := make([]map[string]any, 0, len(r.models))
+	for _, entry := range r.models {
+		if visible := r.visibleEntryLocked(entry, now, accounts); visible != nil {
+			out = append(out, withStandardFields(visible))
+		}
+	}
+	return out
+}
+
+func (r *Registry) visibleEntryLocked(entry map[string]any, now int64, accounts map[string]*pool.Account) map[string]any {
+	if entry == nil {
+		return nil
+	}
+	marks := r.offline[str(entry["id"])]
+	if len(marks) == 0 {
+		return cloneMap(entry)
+	}
+	uids, _ := entry["account_uids"].([]string)
+	remaining := make([]string, 0, len(uids))
+	var profiles []string
+	regions := make(map[string]float64)
+	removed := false
+	for _, uid := range uids {
+		acc, cached := accounts[uid]
+		if !cached && r.pool != nil {
+			acc = r.pool.RouteIdentity(uid)
+			accounts[uid] = acc
+		}
+		if acc != nil && marks[acc.Endpoint()] > now {
+			removed = true
+			continue
+		}
+		remaining = append(remaining, uid)
+		if acc == nil {
+			continue
+		}
+		if !contains(profiles, acc.Profile) {
+			profiles = append(profiles, acc.Profile)
+		}
+		cost, known := r.accountCosts[[2]string{acc.Profile, uid}][str(entry["id"])]
+		if region := siterouting.ProfileSite(acc.Profile); known {
+			if current, ok := regions[region]; !ok || cost < current {
+				regions[region] = cost
+			}
+		}
+	}
+	if !removed {
+		return cloneMap(entry)
+	}
+	if len(remaining) == 0 {
+		return nil
+	}
+	out := cloneMap(entry)
+	out["account_uids"], out["profiles"] = remaining, profiles
+	delete(out, "credits")
+	delete(out, "credits_by_region")
+	if len(regions) > 0 {
+		out["credits_by_region"] = regions
+	}
+	return out
+}
+
+func (r *Registry) SetModelOffline(uid, model string, offline bool) {
+	if r.pool == nil || model == "" || len(model) > 200 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !offline && len(r.offline[model]) == 0 {
+		return
+	}
+	account := r.pool.RouteIdentity(uid)
+	if account == nil {
+		return
+	}
+	site := account.Endpoint()
+	if site == "" {
+		return
+	}
+	now := time.Now()
+	if offline {
+		if r.offline[model][site] > now.Unix() {
+			return
+		}
+		if r.offline == nil {
+			r.offline = make(map[string]map[string]int64)
+		}
+		if r.offline[model] == nil {
+			r.offline[model] = make(map[string]int64)
+		}
+		r.offline[model][site] = now.Add(7 * 24 * time.Hour).Unix()
+	} else {
+		if _, exists := r.offline[model][site]; !exists {
+			return
+		}
+		delete(r.offline[model], site)
+	}
+	for id, sites := range r.offline {
+		for origin, expiry := range sites {
+			if expiry <= now.Unix() {
+				delete(sites, origin)
+			}
+		}
+		if len(sites) == 0 {
+			delete(r.offline, id)
+		}
+	}
+	if storage, ok := r.db.(interface{ SaveSettings(map[string]string) error }); ok {
+		raw, _ := json.Marshal(r.offline)
+		if err := storage.SaveSettings(map[string]string{OfflineModelsSetting: string(raw)}); err != nil {
+			log.Print("保存 WorkBuddy 下线模型状态失败")
+		}
+	}
 }
 
 // CachedModel reads one catalog entry without projecting the whole directory.
@@ -293,13 +453,13 @@ func (r *Registry) RefreshWithStatus(ctx context.Context) ([]map[string]any, err
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return withStandardAll(r.fallback()), ctx.Err()
+			return r.ListCached(), ctx.Err()
 		case <-timer.C:
 		}
 	}
 	defer r.refreshMu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return withStandardAll(r.fallback()), err
+		return r.ListCached(), err
 	}
 	failures := 0
 	fetched := r.fetchFromUpstreamContext(context.WithValue(ctx, catalogFailureKey{}, &failures))
@@ -307,7 +467,7 @@ func (r *Registry) RefreshWithStatus(ctx context.Context) ([]map[string]any, err
 	defer r.mu.Unlock()
 	if ctx.Err() != nil {
 		r.stale = true
-		return withStandardAll(r.models), ctx.Err()
+		return r.catalogViewLocked(), ctx.Err()
 	}
 	if fetched == nil {
 		r.lastFail = nowSec()
@@ -317,7 +477,7 @@ func (r *Registry) RefreshWithStatus(ctx context.Context) ([]map[string]any, err
 		} else {
 			r.source = "empty"
 		}
-		return withStandardAll(r.models), ErrRefreshFailed
+		return r.catalogViewLocked(), ErrRefreshFailed
 	}
 	r.models = nil
 	r.modelIndex = nil
@@ -332,7 +492,7 @@ func (r *Registry) RefreshWithStatus(ctx context.Context) ([]map[string]any, err
 	r.lastFail = 0
 	r.source = "dynamic"
 	r.stale = failures > 0
-	out := withStandardAll(r.models)
+	out := r.catalogViewLocked()
 	log.Printf("模型列表已刷新: %d 个", len(fetched))
 	if failures > 0 {
 		return out, ErrPartialRefresh
@@ -433,12 +593,6 @@ func (r *Registry) MaxOutputTokens(model string) int {
 		}
 	}
 	return 0
-}
-
-func (r *Registry) fallback() []map[string]any {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return cloneAll(r.models)
 }
 
 type fetchedModel struct {

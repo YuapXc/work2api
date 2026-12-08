@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sort"
 	"strconv"
@@ -262,7 +263,12 @@ func (s *maintenanceState) doCheckin() []string {
 			}
 			log.Printf("签到失败 %s: %v", acc.UID, err)
 			job.attempts++
-			job.retryAt = time.Now().Add(2 * time.Hour)
+			delay := 2 * time.Hour
+			var query *billing.QueryError
+			if errors.As(err, &query) && query.Kind == "checkin_offline" {
+				delay = time.Minute << (job.attempts - 1)
+			}
+			job.retryAt = time.Now().Add(delay)
 			s.checkinJobs[acc.UID] = job
 			failed = append(failed, acc.UID)
 			continue

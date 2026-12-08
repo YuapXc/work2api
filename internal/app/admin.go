@@ -762,6 +762,7 @@ func (s *Server) adminSaveSettings(w http.ResponseWriter, r *http.Request) {
 	for k, v := range body {
 		kv[k] = toStrLoose(v)
 	}
+	delete(kv, "workbuddy_offline_models")
 	for _, key := range []string{"workbuddy_merge_reasoning", "trae_settled_usage"} {
 		if raw, present := kv[key]; present && raw != "0" && raw != "1" {
 			writeAPIErr(w, errBody(400, "渠道开关需为0或1", "invalid_request_error"))
@@ -844,7 +845,7 @@ func (s *Server) adminSaveSettings(w http.ResponseWriter, r *http.Request) {
 func settingsForClient(settings map[string]string) map[string]any {
 	out := map[string]any{}
 	for k, v := range settings {
-		if k == "aa_api_key" {
+		if k == "aa_api_key" || k == "workbuddy_offline_models" {
 			continue
 		}
 		out[k] = v

@@ -325,6 +325,7 @@ func TestEnterpriseRenewalRetainsAccountOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc["auth"].(map[string]any)["domain"] = "team.sso.codebuddy.cn"
+	doc["auth"].(map[string]any)["enterpriseId"] = "example-enterprise"
 	raw, _ = json.Marshal(doc)
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
@@ -336,11 +337,12 @@ func TestEnterpriseRenewalRetainsAccountOrigin(t *testing.T) {
 		}
 		return refreshResponse(r, `{"code":0,"data":{"accessToken":"new","expiresIn":3600}}`), nil
 	})}
-	if _, err := m.GetChatHeadersContext(context.Background()); err != nil {
+	headers, err := m.GetChatHeadersContext(context.Background())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Endpoint() != "https://team.sso.codebuddy.cn" {
-		t.Fatal("renewal lost enterprise", m.Endpoint())
+	if m.Endpoint() != "https://team.sso.codebuddy.cn" || headers["X-Enterprise-Id"] != "example-enterprise" {
+		t.Fatal("renewal lost enterprise origin or account scope")
 	}
 }
 

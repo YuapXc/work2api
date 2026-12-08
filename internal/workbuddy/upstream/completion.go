@@ -2,12 +2,56 @@ package upstream
 
 import (
 	"encoding/json"
+	"regexp"
 	"strconv"
 	"strings"
 	"work2api/internal/core/protocol"
 )
 
 type BusinessFault struct{ Code, Message string }
+
+var offlineModelMessage = regexp.MustCompile(`(?i)\bmodel \[([^\]\s]{1,200})\] is offline since [^\s()]{1,40}(?:\s*\(replacement:\s*([^\s()]{1,200})\))?`)
+
+func OfflineModel(raw []byte) (model, replacement string, offline bool) {
+	if len(raw) > 1<<20 {
+		return "", "", false
+	}
+	fault := ParseBusinessFault(raw)
+	match := offlineModelMessage.FindStringSubmatch(fault.Message)
+	if match == nil {
+		var envelope struct {
+			Message string          `json:"message"`
+			Msg     string          `json:"msg"`
+			Error   json.RawMessage `json:"error"`
+			Data    json.RawMessage `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &envelope); err == nil {
+			for _, candidate := range []string{envelope.Message, envelope.Msg} {
+				if match = offlineModelMessage.FindStringSubmatch(candidate); match != nil {
+					break
+				}
+			}
+			for _, nested := range []json.RawMessage{envelope.Error, envelope.Data} {
+				if match != nil {
+					break
+				}
+				var candidate string
+				if json.Unmarshal(nested, &candidate) != nil {
+					var detail struct{ Message, Msg string }
+					_ = json.Unmarshal(nested, &detail)
+					candidate = detail.Message + " " + detail.Msg
+				}
+				match = offlineModelMessage.FindStringSubmatch(candidate)
+			}
+		} else if body := strings.TrimSpace(string(raw)); strings.HasPrefix(strings.ToLower(body), "model [") {
+			match = offlineModelMessage.FindStringSubmatch(body)
+		}
+	}
+	if match != nil {
+		return match[1], match[2], true
+	}
+	return "", "", fault.Code == "11166"
+}
 
 // Only explicit error fields and known envelopes are traversed, never arbitrary
 // prose, request messages, tool arguments or user-controlled numeric substrings.
@@ -91,7 +135,7 @@ func (e *UpstreamError) Normalized() *UpstreamError {
 	status := e.StatusCode
 	fault := ParseBusinessFault(e.Raw)
 	switch fault.Code {
-	case "11101", "11133", "11135", "11150", "11151", "11153", "11159":
+	case "11101", "11133", "11135", "11150", "11151", "11153", "11159", "11166":
 		status = 400
 	case "11128":
 		if status != 403 && status != 429 && (status < 500 || e.HTTPStatus == 200) {
@@ -118,6 +162,11 @@ func (e *UpstreamError) Normalized() *UpstreamError {
 	default:
 		if n, err := strconv.Atoi(fault.Code); err == nil && n >= 400 && n <= 599 && status >= 500 {
 			status = n
+		}
+	}
+	if status >= 400 && status != 400 && strings.Contains(strings.ToLower(string(e.Raw)), "is offline since") {
+		if _, _, offline := OfflineModel(e.Raw); offline {
+			status = 400
 		}
 	}
 	if status == e.StatusCode {

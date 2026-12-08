@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"work2api/internal/core/provider"
 	"work2api/internal/workbuddy/billing"
 	"work2api/internal/workbuddy/credentials"
@@ -59,6 +60,10 @@ func (r *Runtime) prepareBillingMaintenance(ctx context.Context, acc *pool.Accou
 	return err
 }
 func (r *Runtime) checkinAccount(ctx context.Context, acc *pool.Account) (billing.CheckinResult, error) {
+	if _, running := r.checkingIn.LoadOrStore(acc.UID, true); running {
+		return billing.CheckinResult{}, provider.ErrMaintenancePaused
+	}
+	defer r.checkingIn.Delete(acc.UID)
 	if err := r.prepareBillingMaintenance(ctx, acc); err != nil {
 		return billing.CheckinResult{}, err
 	}
@@ -66,17 +71,59 @@ func (r *Runtime) checkinAccount(ctx context.Context, acc *pool.Account) (billin
 	if mgr == nil {
 		return billing.CheckinResult{}, errors.New("账号不存在")
 	}
-	if _, err := mgr.GetHeadersContext(ctx); err != nil {
+	headers, err := mgr.GetHeadersContext(ctx)
+	if err != nil {
 		r.observeBilling(acc.UID, mgr, err)
 		return billing.CheckinResult{}, err
 	}
 	identity, _ := mgr.MaintenanceIdentity()
+	valid := func() bool {
+		current, _ := mgr.MaintenanceIdentity()
+		return current == identity && r.Manager(acc.UID) == mgr
+	}
+	day := today()
+	if pending, _ := r.checkinPending.Load(acc.UID); pending != nil {
+		if pending == day {
+			status, err := billing.CheckinStatus(ctx, mgr)
+			if err != nil || !valid() {
+				return billing.CheckinResult{Outcome: "pending"}, &billing.QueryError{Kind: "checkin_pending"}
+			}
+			if status.Outcome != "available" {
+				r.checkinPending.Delete(acc.UID)
+				return status, nil
+			}
+		}
+		r.checkinPending.Delete(acc.UID)
+	}
 	res, err := BillingCheckin(ctx, mgr)
+	var query *billing.QueryError
+	if errors.As(err, &query) && query.Kind == "login_expired" && valid() && ctx.Err() == nil {
+		rejected := strings.TrimPrefix(headers["Authorization"], "Bearer ")
+		if refreshErr := mgr.RefreshBillingAuthorization(ctx, rejected); refreshErr != nil {
+			err = refreshErr
+		} else if r.Manager(acc.UID) == mgr {
+			identity, _ = mgr.MaintenanceIdentity()
+			res, err = BillingCheckin(ctx, mgr)
+		}
+	}
+	if errors.As(err, &query) && query.Kind == "checkin_pending" {
+		r.checkinPending.Store(acc.UID, day)
+		if valid() && ctx.Err() == nil {
+			if status, statusErr := billing.CheckinStatus(ctx, mgr); statusErr == nil && valid() && status.Outcome != "available" {
+				r.checkinPending.Delete(acc.UID)
+				return status, nil
+			}
+		}
+		res.Outcome = "pending"
+		return res, err
+	}
 	current, _ := mgr.MaintenanceIdentity()
 	if current != identity || r.Manager(acc.UID) != mgr {
 		return billing.CheckinResult{}, provider.ErrMaintenancePaused
 	}
-	r.observeBilling(acc.UID, mgr, err)
+	if !errors.As(err, &query) || query.Kind != "checkin_offline" {
+		r.observeBilling(acc.UID, mgr, err)
+	}
 	if err == nil && res.OK {
 		r.RefreshCreditsFor(ctx, r.db, acc)
 	}

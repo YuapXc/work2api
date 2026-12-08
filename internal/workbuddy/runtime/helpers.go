@@ -4,6 +4,7 @@
 package runtime
 
 import (
+	"bytes"
 	"encoding/json"
 	"regexp"
 	"strconv"
@@ -111,6 +112,26 @@ func ErrAnthropic(status int, message string) string {
 func SafeErr(raw []byte, status int) map[string]any {
 	if len(raw) > 1<<20 {
 		return errBody(status, "WorkBuddy 上游错误详情过大", "upstream_error").Body
+	}
+	if status >= 400 && (bytes.Contains(raw, []byte("11166")) || bytes.Contains(bytes.ToLower(raw), []byte("is offline since"))) {
+		if model, replacement, offline := upstream.OfflineModel(raw); offline {
+			detail := workBuddyErrorDetail(raw)
+			if detail == nil {
+				detail = map[string]any{"message": "WorkBuddy 已下线模型 " + model}
+			}
+			if code, ok := detail["code"]; ok {
+				detail["upstream_code"] = code
+			}
+			detail["type"], detail["code"] = "invalid_request_error", "model_not_found"
+			detail["reason"] = "model_offline"
+			if replacement != "" {
+				detail["replacement"] = replacement
+				if !strings.Contains(ToStr(detail["message"]), replacement) {
+					detail["message"] = ToStr(detail["message"]) + "。上游建议改用 " + replacement
+				}
+			}
+			return map[string]any{"error": detail}
+		}
 	}
 	if detail := workBuddyErrorDetail(raw); detail != nil {
 		if detail["code"] == nil {

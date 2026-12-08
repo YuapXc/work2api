@@ -243,7 +243,7 @@ func (s *Server) routeCandidatesWithFacts(p *Principal, route store.ModelRoute, 
 		}
 		if p.UserID > 0 {
 			portal, ok := rt.(provider.PortalProvider)
-			if !ok || !portal.SupportsPortal() || !p.PortalModels[resolved] || len(p.ModelScopes[resolved]) == 0 {
+			if !ok || !portal.SupportsPortal() || !p.PortalModels[resolved] || len(p.ModelScopes[resolved]) == 0 || s.workBuddyOfflineInScope(p, resolved) {
 				continue
 			}
 		}
@@ -264,6 +264,12 @@ func (s *Server) routeCandidatesWithFacts(p *Principal, route store.ModelRoute, 
 		out = append(out, member)
 	}
 	return out, nil
+}
+
+func (s *Server) workBuddyOfflineInScope(p *Principal, resolved string) bool {
+	physical := physicalModel(resolved)
+	id, ok := strings.CutPrefix(physical, "workbuddy/")
+	return ok && s.o.wb != nil && s.o.wb.Catalog != nil && s.o.wb.Catalog.ModelOfflineInScope(id, p.ModelScopes[resolved])
 }
 
 func requestHasImages(v any) bool {
@@ -873,8 +879,9 @@ func (w *routeWriter) canTryNext(model string) bool {
 	}
 	var body struct {
 		Error struct {
-			Type string          `json:"type"`
-			Code json.RawMessage `json:"code"`
+			Type   string          `json:"type"`
+			Code   json.RawMessage `json:"code"`
+			Reason string          `json:"reason"`
 		} `json:"error"`
 	}
 	channel, _, _ := strings.Cut(physicalModel(model), "/")
@@ -885,7 +892,7 @@ func (w *routeWriter) canTryNext(model string) bool {
 		return false
 	}
 	code := strings.Trim(string(body.Error.Code), `"`)
-	return channel == "workbuddy" && code == "11133" ||
+	return channel == "workbuddy" && (code == "11133" || code == "11166" || code == "model_not_found" && body.Error.Reason == "model_offline") ||
 		channel == "trae" && body.Error.Type == "model_unavailable" &&
 			(w.status == 403 && code == "1005" || w.status == 400 && code == "4001")
 }

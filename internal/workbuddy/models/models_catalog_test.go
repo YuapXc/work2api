@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"work2api/internal/store"
 	"work2api/internal/workbuddy/credentials"
 	"work2api/internal/workbuddy/pool"
 )
@@ -170,6 +171,54 @@ func TestCachedModelIndexRefreshAndSnapshot(t *testing.T) {
 	}
 	if entry, _ := r.CachedModel("new"); entry == nil {
 		t.Fatal("new model absent")
+	}
+}
+
+func TestOfflineModelDirectoryIsScopedAndRestored(t *testing.T) {
+	db, err := store.New(filepath.Join(t.TempDir(), "catalog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	p := pool.New(map[string]pool.Credential{
+		"international": catalogTestCredential{profile: "intl-work"},
+		"domestic":      catalogTestCredential{profile: "cn-cli"},
+	}, "")
+	makeRegistry := func() *Registry {
+		r := New(p, db)
+		r.models = []map[string]any{{
+			"id": "m", "account_uids": []string{"international", "domestic"},
+			"profiles": []string{"intl-work", "cn-cli"},
+		}}
+		return r
+	}
+	r := makeRegistry()
+	r.SetModelOffline("international", "m", true)
+	check := func(r *Registry) {
+		t.Helper()
+		list := r.ListCached()
+		raw, _ := r.CachedModel("m")
+		if len(list) != 1 || fmt.Sprint(list[0]["account_uids"]) != "[domestic]" ||
+			!r.ModelOfflineInScope("m", map[string]bool{"international": true}) ||
+			r.ModelOfflineInScope("m", map[string]bool{"domestic": true}) ||
+			fmt.Sprint(raw["account_uids"]) != "[international domestic]" {
+			t.Fatalf("offline mark changed another site or removed request access: %v %v", list, raw)
+		}
+	}
+	check(r)
+	r = makeRegistry()
+	check(r)
+	r.SetModelOffline("domestic", "m", true)
+	if len(r.ListCached()) != 0 {
+		t.Fatal("fully offline model still advertised")
+	}
+	r.SetModelOffline("international", "m", false)
+	if list := makeRegistry().ListCached(); len(list) != 1 || fmt.Sprint(list[0]["account_uids"]) != "[international]" {
+		t.Fatal("a successful request should restore only its site", list)
+	}
+	r.offline["m"][p.Get("domestic").Endpoint()] = time.Now().Add(-time.Minute).Unix()
+	if list := r.ListCached(); len(list) != 1 || fmt.Sprint(list[0]["account_uids"]) != "[international domestic]" {
+		t.Fatal("expired offline mark survived", list)
 	}
 }
 

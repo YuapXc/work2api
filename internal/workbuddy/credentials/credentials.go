@@ -368,6 +368,14 @@ func (m *Manager) refreshContext(ctx context.Context, force bool) error {
 	if empty(newAuth["domain"]) {
 		newAuth["domain"] = s.Auth["domain"]
 	}
+	if enterprise, ok := s.Auth["enterpriseId"]; ok && empty(newAuth["enterpriseId"]) {
+		newAuth["enterpriseId"] = enterprise
+	}
+	previousEnterprise, previousKnown := profiles.EnterpriseIdentity(s.Auth, s.Account)
+	renewedEnterprise, renewedKnown := profiles.EnterpriseIdentity(newAuth, s.Account)
+	if previousKnown && renewedKnown && previousEnterprise != renewedEnterprise {
+		return ErrCredentialsChanged
+	}
 	if empty(newAuth["tokenType"]) {
 		newAuth["tokenType"] = s.Auth["tokenType"]
 	}
@@ -646,8 +654,8 @@ func (m *Manager) GetHeadersContext(ctx context.Context) (map[string]string, err
 
 // Share the existing cancellable/CAS-safe refresh flight after billing rejects
 // an otherwise locally fresh access token.
-func (m *Manager) RefreshBillingAuthorization(ctx context.Context) error {
-	return m.ensureFresh(ctx, true)
+func (m *Manager) RefreshBillingAuthorization(ctx context.Context, rejected ...string) error {
+	return m.ensureFresh(ctx, true, rejected...)
 }
 func (m *Manager) GetChatHeaders() (map[string]string, error) {
 	return m.GetChatHeadersContext(context.Background())

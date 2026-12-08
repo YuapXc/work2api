@@ -64,6 +64,13 @@ func (o *Runtime) penalizeAccount(acc *pool.Account, model string, ue *upstream.
 	now := nowSec()
 	kind := ClassifyUpstream(ue.StatusCode, ue.Raw, ue.Header)
 	act := ActionFor(kind, ue.Raw, ue.Header, now)
+	if kind == ErrModelOffline && o.Catalog != nil && o.Manager(acc.UID) == mgr {
+		retired, _, _ := upstream.OfflineModel(ue.Raw)
+		if retired == "" {
+			retired = model
+		}
+		o.Catalog.SetModelOffline(acc.UID, retired, true)
+	}
 	switch {
 	case act.Disable:
 		if !o.authorizationInvalid(acc.UID) {
@@ -510,6 +517,9 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 		}
 		streamwatch.AttemptResult(ctx, status)
 		if err == nil {
+			if o.Catalog != nil && o.Manager(acc.UID) == attemptManager {
+				o.Catalog.SetModelOffline(acc.UID, model, false)
+			}
 			return acc, nil
 		}
 		if errors.Is(err, streamwatch.ErrResponseTooLarge) {
@@ -527,7 +537,7 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 				if kind == ErrEmptyText || kind == ErrModelState {
 					return acc, err
 				}
-				if kind == ErrModelProvider || kind == ErrModelRate {
+				if kind == ErrModelProvider || kind == ErrModelRate || kind == ErrModelOffline {
 					o.penalizeAccount(acc, model, ue, attemptManager)
 					return acc, err
 				}
@@ -605,6 +615,17 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 		act := o.penalizeAccount(acc, model, ue, attemptManager)
 		if act.FailFast || !act.Rotate {
 			return acc, err
+		}
+		if act.Offline {
+			failed := o.Pool.RouteIdentity(acc.UID)
+			if failed != nil {
+				site := failed.Endpoint()
+				for _, other := range o.Pool.Accounts() {
+					if identity := o.Pool.RouteIdentity(other.UID); identity != nil && identity.Endpoint() == site {
+						tried[other.UID] = true
+					}
+				}
+			}
 		}
 		if sessionKey != "" {
 			o.Sessions.UnbindMatching(sessionKey, acc.UID)

@@ -11,9 +11,11 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/http/httptrace"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"work2api/internal/workbuddy/httpclient"
@@ -118,7 +120,7 @@ func postJSONStatus(ctx context.Context, mgr Credential, url string, body map[st
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		noteQuery(ctx, "network", err)
-		return nil, 0, err
+		return nil, 0, &QueryError{Kind: "network", cause: err}
 	}
 	defer resp.Body.Close()
 	switch {
@@ -695,6 +697,10 @@ func (e *QueryError) Error() string {
 		return "无法获取有效授权，请核实登录状态"
 	case "network":
 		return "额度查询网络异常，请稍后重试"
+	case "checkin_offline":
+		return "签到服务连接失败，请稍后重试"
+	case "checkin_pending":
+		return "签到结果待上游确认，下次先查询状态"
 	case "forbidden":
 		return "额度接口访问被拒绝，请核实上游权限或防护"
 	case "upstream":
@@ -715,28 +721,42 @@ func noteQuery(ctx context.Context, kind string, cause error) {
 }
 
 // DailyCheckin performs the daily check-in.
+func CheckinStatus(ctx context.Context, mgr Credential) (CheckinResult, error) {
+	data, status, err := postJSONStatus(ctx, mgr, mgr.Endpoint()+"/v2/billing/meter/checkin-activity-status", map[string]any{})
+	if err != nil {
+		return CheckinResult{}, err
+	}
+	code := knownCredit(data["code"])
+	activity, ok := data["data"].(map[string]any)
+	active, activeKnown := activity["active"].(bool)
+	checked, checkedKnown := activity["today_checked_in"].(bool)
+	if status < 200 || status >= 300 || code == nil || *code != 0 || !ok || !activeKnown || active && !checkedKnown {
+		return CheckinResult{}, &QueryError{Kind: "checkin_pending"}
+	}
+	if checked {
+		return CheckinResult{Already: true, Outcome: "done", Message: "上游确认今日已签到"}, nil
+	}
+	if !active {
+		return CheckinResult{Outcome: "inactive", Message: "签到活动未开启"}, nil
+	}
+	return CheckinResult{Outcome: "available"}, nil
+}
+
 func DailyCheckin(ctx context.Context, mgr Credential) (CheckinResult, error) {
 	url := mgr.Endpoint() + "/v2/billing/meter/daily-checkin"
-	var data map[string]any
-	var status int
-	for attempt := 0; ; attempt++ {
-		var err error
-		data, status, err = postJSONStatus(ctx, mgr, url, map[string]any{})
-		if err != nil {
-			return CheckinResult{}, err
+	var connected atomic.Bool
+	claimCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
+	data, status, err := postJSONStatus(claimCtx, mgr, url, map[string]any{})
+	if err != nil {
+		var query *QueryError
+		if errors.As(err, &query) && query.Kind == "network" {
+			kind := "checkin_offline"
+			if connected.Load() {
+				kind = "checkin_pending"
+			}
+			return CheckinResult{}, &QueryError{Kind: kind, cause: err}
 		}
-		msg := strings.ToLower(str(data["msg"]) + " " + str(data["message"]))
-		processing := strings.Contains(msg, "请求处理中") || strings.Contains(msg, "request is being processed") || strings.Contains(msg, "request processing")
-		if status != http.StatusTooManyRequests || !processing || attempt >= 3 {
-			break
-		}
-		timer := time.NewTimer([]time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second}[attempt])
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return CheckinResult{}, ctx.Err()
-		case <-timer.C:
-		}
+		return CheckinResult{}, err
 	}
 	// 必须存在明确的 code 字段才判成功——否则非 JSON / 网关 404 / WAF 拦截等
 	// 会被 num(nil)==0 误判为「签到成功」（国际站无签到活动即属此类）。
@@ -750,9 +770,17 @@ func DailyCheckin(ctx context.Context, mgr Credential) (CheckinResult, error) {
 		if err == nil && probeStatus >= 200 && probeStatus < 300 && code != nil && *code == 0 && (packages || groups || accounts) {
 			return CheckinResult{Outcome: "ineligible", Message: "账号额度授权有效，但签到接口不接受当前客户端，请在官方客户端签到"}, nil
 		}
+		if err == nil && (probeStatus == http.StatusUnauthorized || code != nil && *code == 12153) {
+			return CheckinResult{}, &QueryError{Kind: "login_expired"}
+		}
 		return CheckinResult{}, &QueryError{Kind: "unauthorized"}
 	}
-	if status >= 500 || status == http.StatusTooManyRequests {
+	lower := strings.ToLower(str(data["msg"]) + " " + str(data["message"]))
+	processing := status == http.StatusTooManyRequests && (strings.Contains(lower, "请求处理中") || strings.Contains(lower, "request is being processed") || strings.Contains(lower, "request processing"))
+	if processing || status >= 500 {
+		return CheckinResult{}, &QueryError{Kind: "checkin_pending"}
+	}
+	if status == http.StatusTooManyRequests {
 		return CheckinResult{}, &QueryError{Kind: "upstream"}
 	}
 	codeRaw, hasCode := data["code"]
@@ -761,6 +789,9 @@ func DailyCheckin(ctx context.Context, mgr Credential) (CheckinResult, error) {
 		msg = str(data["message"])
 	}
 	if !hasCode {
+		if status >= 200 && status < 300 {
+			return CheckinResult{}, &QueryError{Kind: "checkin_pending"}
+		}
 		if msg == "" {
 			msg = "签到接口无有效响应（该站点可能不支持签到）"
 		}

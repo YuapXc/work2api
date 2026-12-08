@@ -684,6 +684,17 @@ func (p *Pool) Get(uid string) *Account {
 	return nil
 }
 
+func (p *Pool) RouteIdentity(uid string) *Account {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accounts {
+		if a.UID == uid {
+			return &Account{UID: a.UID, Profile: a.Profile, Mgr: a.Mgr}
+		}
+	}
+	return nil
+}
+
 func (p *Pool) EnabledForCredential(uid string, mgr Credential) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -3,7 +3,9 @@ package billing
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -135,15 +137,51 @@ func TestDailyCheckinBoundaries(t *testing.T) {
 			}
 		})
 	}
+	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
 		w.WriteHeader(429)
 		_, _ = w.Write([]byte(`{"code":1,"msg":"请求处理中"}`))
 	}))
 	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
-	defer cancel()
-	if _, err := DailyCheckin(ctx, checkinCredential{srv.URL}); err == nil {
-		t.Fatal("processing retry ignored cancellation")
+	var query *QueryError
+	if _, err := DailyCheckin(t.Context(), checkinCredential{srv.URL}); !errors.As(err, &query) || query.Kind != "checkin_pending" || calls != 1 {
+		t.Fatal("processing response retried claim", err, calls)
+	}
+}
+
+func TestCheckinTransportStatusAndReadOnlyConfirmation(t *testing.T) {
+	const claimPath = "/v2/billing/meter/daily-checkin"
+	const statusPath = "/v2/billing/meter/checkin-activity-status"
+	test := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case claimPath:
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		case statusPath:
+			_, _ = w.Write([]byte(`{"code":0,"data":{"active":true,"today_checked_in":true}}`))
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer test.Close()
+	var query *QueryError
+	if _, err := DailyCheckin(t.Context(), checkinCredential{test.URL}); !errors.As(err, &query) || query.Kind != "checkin_pending" {
+		t.Fatal("lost response was treated as no dispatch", err)
+	}
+	status, err := CheckinStatus(t.Context(), checkinCredential{test.URL})
+	if err != nil || !status.Already || status.OK || status.Credit != nil {
+		t.Fatal("status query invented a new claim", status, err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	_ = listener.Close()
+	if _, err := DailyCheckin(t.Context(), checkinCredential{"http://" + addr}); !errors.As(err, &query) || query.Kind != "checkin_offline" {
+		t.Fatal("dial failure was treated as transmitted", err)
 	}
 }
 
