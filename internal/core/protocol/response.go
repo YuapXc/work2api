@@ -403,6 +403,8 @@ func chatStop(stop string) string {
 
 func anthropicStop(stop string) string {
 	switch stop {
+	case "content_filter":
+		return "refusal"
 	case "tool_use", "tool_calls":
 		return "tool_use"
 	case "max_tokens", "length":
@@ -420,7 +422,7 @@ func canonicalChatStop(stop string) string {
 		return "tool_calls"
 	case "length":
 		return "length"
-	case "content_filter":
+	case "content_filter", "content-filter":
 		return "content_filter"
 	case "error", "failed", "failure", "network_error", "server_error":
 		return "error"
@@ -435,6 +437,8 @@ func canonicalAnthropicStop(stop string) string {
 		return "tool_calls"
 	case "max_tokens":
 		return "length"
+	case "content_filter", "content-filter":
+		return "content_filter"
 	case "stop_sequence", "pause_turn", "refusal":
 		return stop
 	case "error", "failed", "failure", "network_error", "server_error":
@@ -474,7 +478,7 @@ func usableToolBlocks(tools []bridgeBlock) []bridgeBlock {
 
 func canonicalResponsesIncomplete(reason string) string {
 	switch reason {
-	case "content_filter":
+	case "content_filter", "content-filter":
 		return "content_filter"
 	default:
 		return "length"

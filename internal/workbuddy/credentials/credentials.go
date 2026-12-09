@@ -82,22 +82,23 @@ type Session struct {
 
 // Manager manages one account's credentials: read, expiry, refresh, write-back.
 type Manager struct {
-	authGuard     *provider.MaintenanceGuard
-	authKey       string
-	path          string
-	client        *http.Client
-	mu            sync.Mutex
-	cached        *Session
-	mtime         time.Time
-	retired       bool
-	flight        *refreshTask
-	deniedToken   [32]byte
-	deniedAt      time.Time
-	deniedErr     error
-	aheadAt       time.Time
-	aheadFailures int
-	aheadIdentity [32]byte
-	pendingBase   []byte
+	authGuard      *provider.MaintenanceGuard
+	authKey        string
+	path           string
+	client         *http.Client
+	mu             sync.Mutex
+	cached         *Session
+	mtime          time.Time
+	retired        bool
+	flight         *refreshTask
+	deniedToken    [32]byte
+	deniedAt       time.Time
+	deniedErr      error
+	aheadAt        time.Time
+	aheadFailures  int
+	aheadIdentity  [32]byte
+	pendingBase    []byte
+	revokedRefresh string
 }
 
 type refreshTask struct {
@@ -342,15 +343,20 @@ func (m *Manager) refreshContext(ctx context.Context, force bool) error {
 	if len(body) > 1<<20 {
 		return errors.New("刷新 token 响应过大")
 	}
-	if resp.StatusCode == 401 {
-		return m.reissued(ctx, s)
-	}
 	var data map[string]any
-	if err := json.Unmarshal(body, &data); err != nil {
-		return errors.New("刷新 token 失败（非 JSON 响应）")
+	decodeErr := json.Unmarshal(body, &data)
+	code, _ := data["code"].(float64)
+	if resp.StatusCode == 401 || code == 12153 || code == 11140 {
+		err := m.reissued(ctx, s)
+		if (resp.StatusCode == 401 || code == 12153) && errors.Is(err, ErrLoginRequired) && strings.Contains(strings.ToLower(string(body)), "refresh token revoked") {
+			m.mu.Lock()
+			m.revokedRefresh = refreshToken
+			m.mu.Unlock()
+		}
+		return err
 	}
-	if code, _ := data["code"].(float64); code == 12153 || code == 11140 {
-		return m.reissued(ctx, s)
+	if decodeErr != nil {
+		return errors.New("刷新 token 失败（非 JSON 响应）")
 	}
 	if resp.StatusCode >= 400 {
 		return errors.New("刷新 token 失败（HTTP " + itoa(resp.StatusCode) + "）")
@@ -543,6 +549,10 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 		m.mu.Unlock()
 		return ErrLoginRequired
 	}
+	if m.revokedRefresh != "" && s.Auth["refreshToken"] == m.revokedRefresh {
+		m.mu.Unlock()
+		return ErrLoginRequired
+	}
 	identity := maintenanceIdentity(s)
 	guard, key := m.authGuard, m.authKey
 	if guard != nil && guard.State(key, identity).NeedsLogin {
@@ -598,7 +608,11 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 					m.aheadFailures, m.aheadAt = 0, time.Time{}
 				}
 			}
-			if !early && guard != nil && errors.Is(err, ErrLoginRequired) {
+			revoked := m.revokedRefresh != "" && m.cached != nil && m.cached.Auth["refreshToken"] == m.revokedRefresh
+			if early && err != nil && !revoked && sameAccess && !m.isExpired() && !errors.Is(err, errRefreshUnchanged) {
+				log.Printf("WorkBuddy 提前续期失败，继续使用当前有效凭据并延后重试（%T）", err)
+			}
+			if (!early || revoked) && guard != nil && errors.Is(err, ErrLoginRequired) {
 				if current, e := m.session(); e == nil && maintenanceIdentity(current) == identity {
 					guard.Observe(key, identity, "authorization_expired", true)
 				}
@@ -635,7 +649,7 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 			early && task.proactive && task.err != nil && !errors.Is(task.err, ErrCredentialsChanged)
 		if canKeepAccess {
 			m.mu.Lock()
-			usable := !m.retired && !m.isExpired()
+			usable := !m.retired && !m.isExpired() && (m.revokedRefresh == "" || m.cached == nil || m.cached.Auth["refreshToken"] != m.revokedRefresh)
 			m.mu.Unlock()
 			if usable {
 				return nil

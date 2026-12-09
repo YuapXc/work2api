@@ -142,6 +142,13 @@ type PreparedStreamBody struct {
 	gzipWire  []byte
 }
 
+func (b *PreparedStreamBody) Size() int {
+	if b == nil {
+		return 0
+	}
+	return len(b.payload)
+}
+
 func PrepareStreamBody(body map[string]any) (*PreparedStreamBody, error) {
 	if err := ValidateChoiceCount(body); err != nil {
 		return nil, err

@@ -1645,6 +1645,35 @@ func TestResponsesSummaryParagraphsInCrossProtocolReplies(t *testing.T) {
 	}
 }
 
+func TestTranslatedStreamPreservesErrorCodeAndStatus(t *testing.T) {
+	for _, sample := range []struct {
+		from   Protocol
+		event  string
+		data   string
+		status string
+	}{
+		{Anthropic, "error", `{"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","status":429,"message":"busy"}}`, "429"},
+		{Responses, "error", `{"type":"error","code":"rate_limit_exceeded","message":"busy"}`, "429"},
+		{Responses, "response.failed", `{"type":"response.failed","status":503,"response":{"error":{"code":"rate_limit_exceeded","message":"busy"}}}`, "503"},
+		{Chat, "", `{"error":{"code":"rate_limit_exceeded","status":429,"message":"busy"}}`, "429"},
+	} {
+		wire := "event: " + sample.event + "\ndata: " + sample.data + "\n\n"
+		for _, to := range []Protocol{Chat, Anthropic, Responses} {
+			w := httptest.NewRecorder()
+			err := transcodeStream(w, strings.NewReader(wire), sample.from, to, "sample")
+			got := w.Body.String()
+			if err == nil || !strings.Contains(got, `"code":"rate_limit_exceeded"`) || !strings.Contains(got, `"status":`+sample.status) || !strings.Contains(got, `"message":"busy"`) {
+				t.Fatalf("%s %s to %s: %s (%v)", sample.from, sample.event, to, got, err)
+			}
+		}
+	}
+	if canonicalChatStop("content-filter") != "content_filter" ||
+		anthropicStop(canonicalAnthropicStop("content-filter")) != "refusal" ||
+		canonicalResponsesIncomplete("content-filter") != "content_filter" {
+		t.Fatal("lost content filter reason")
+	}
+}
+
 func TestToolCallIndexesSeparateReusedSourceIndexes(t *testing.T) {
 	var indexes ToolCallIndexes
 	for _, step := range []struct {

@@ -74,6 +74,8 @@ func checkinHeaders(deviceToken string) map[string]string {
 
 // doCheckinRequest 发送签到相关请求，返回 (httpStatus, parsedJSON, rawBody)
 // reqBody 为 nil 时发送空 body（抓包确认 campaigns/claim 即为空 body）
+type checkinFingerprintKey struct{}
+
 func doCheckinRequest(ctx context.Context, method, path, deviceToken string, reqBody interface{}) (int, interface{}, string) {
 	url := "https://" + checkinHost + path
 
@@ -89,6 +91,13 @@ func doCheckinRequest(ctx context.Context, method, path, deviceToken string, req
 	}
 	for k, v := range checkinHeaders(deviceToken) {
 		req.Header.Set(k, v)
+	}
+	if fp, ok := ctx.Value(checkinFingerprintKey{}).(*account.CheckinFingerprint); ok && fp != nil {
+		for k, v := range map[string]string{"Cosy-MachineCode": fp.HeaderMachineCode(), "Cosy-MachineToken": fp.MachineToken, "Cosy-MachineType": fp.MachineType} {
+			if v != "" && strings.IndexFunc(v, func(r rune) bool { return r < ' ' || r > '~' }) < 0 {
+				req.Header.Set(k, v)
+			}
+		}
 	}
 	if method == "POST" {
 		req.Header.Set("origin", "https://"+checkinHost)
@@ -366,6 +375,9 @@ func checkinAccount(ctx context.Context, acct *account.Account) CheckinResult {
 		res.Status = checkinStatusNoToken
 		res.Message = "无 device token"
 		return res
+	}
+	if acct.CheckinFingerprint != nil {
+		ctx = context.WithValue(ctx, checkinFingerprintKey{}, acct.CheckinFingerprint)
 	}
 
 	// ========== 权威领取：campaigns 流程（真实发放积分的系统） ==========

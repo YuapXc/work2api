@@ -12,6 +12,13 @@ import (
 
 const clientUA = "Trae/" + IdeVersion
 
+func desktopVersionHeaders(req *http.Request) {
+	for _, prefix := range []string{"X-App", "X-Ide"} {
+		req.Header.Set(prefix+"-Version", "3.4.30")
+		req.Header.Set(prefix+"-Version-Code", "20261201")
+	}
+}
+
 func SOLOHeaders(req *http.Request, a *auth.Auth, stream bool) {
 	req.Header.Set("Content-Type", "application/json")
 	if stream {

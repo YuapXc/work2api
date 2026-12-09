@@ -86,13 +86,17 @@ func billingHeaders(ctx context.Context, mgr Credential) (map[string]string, err
 	if err != nil {
 		return nil, err
 	}
+	return withBillingIdentity(h), nil
+}
+
+func withBillingIdentity(h map[string]string) map[string]string {
 	out := make(map[string]string, len(h))
 	for k, v := range h {
 		out[k] = v
 	}
 	out["User-Agent"] = browserUA
 	profiles.ApplyBillingIdentity(out)
-	return out, nil
+	return out
 }
 
 func postJSON(ctx context.Context, mgr Credential, url string, body map[string]any) (map[string]any, error) {
@@ -109,6 +113,10 @@ func postJSONStatus(ctx context.Context, mgr Credential, url string, body map[st
 		noteQuery(ctx, "credential", err)
 		return nil, 0, err
 	}
+	return postWithBillingHeaders(ctx, headers, url, body)
+}
+
+func postWithBillingHeaders(ctx context.Context, headers map[string]string, url string, body map[string]any) (map[string]any, int, error) {
 	payload, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
@@ -740,6 +748,12 @@ func CheckinStatus(ctx context.Context, mgr Credential) (CheckinResult, error) {
 		return CheckinResult{Outcome: "inactive", Message: "签到活动未开启"}, nil
 	}
 	return CheckinResult{Outcome: "available"}, nil
+}
+
+func MeterRejectsAuthorization(ctx context.Context, endpoint string, headers map[string]string) bool {
+	data, status, err := postWithBillingHeaders(ctx, withBillingIdentity(headers), endpoint+"/billing/meter/get-user-resource-summary", map[string]any{})
+	code := knownCredit(data["code"])
+	return err == nil && (status == http.StatusUnauthorized || code != nil && *code == 12153)
 }
 
 func DailyCheckin(ctx context.Context, mgr Credential) (CheckinResult, error) {

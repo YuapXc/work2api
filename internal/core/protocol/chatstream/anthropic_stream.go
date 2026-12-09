@@ -460,7 +460,7 @@ func mapStopReason(sr string) string {
 		return "tool_use"
 	case "length":
 		return "max_tokens"
-	case "content_filter":
+	case "content_filter", "content-filter":
 		return "refusal"
 	default:
 		return "end_turn"

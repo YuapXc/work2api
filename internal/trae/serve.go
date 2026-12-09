@@ -50,8 +50,10 @@ func (r *eventReader) next() (*upstream.SOLOEvent, error) {
 			r.event = ""
 			continue
 		}
-		if r.event == "" && len(r.data) == 0 && strings.HasPrefix(strings.TrimSpace(line), "{") && upstream.BusinessCode([]byte(line)) == 4245 {
-			return nil, &upstream.SOLOStreamError{Code: 4245}
+		if r.event == "" && len(r.data) == 0 && strings.HasPrefix(strings.TrimSpace(line), "{") {
+			if code := upstream.BusinessCode([]byte(line)); code == 4245 || code == 4011 {
+				return nil, &upstream.SOLOStreamError{Code: code}
+			}
 		}
 		if strings.HasPrefix(line, "event:") {
 			r.event = strings.TrimSpace(line[6:])
@@ -323,7 +325,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			settlement = r.beginSettlement(ref.LocalID + "\x00" + identity.Variant + "\x00" + wireSession)
 			defer settlement.close()
 		}
-		stream, status, errorBody, headers, sendErr, beforeSend := r.sendPreparedChat(ctx, identity, prepared, consoleRoute)
+		stream, status, errorBody, headers, sendErr, beforeSend := r.sendPreparedChat(ctx, identity, prepared, consoleRoute, identityInfo.Desktop)
 		streamwatch.AttemptHeaders(ctx, status, headers)
 		streamwatch.AttemptResult(ctx, status)
 		if sendErr != nil {
@@ -350,7 +352,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 					}
 					attempt++ // the same-identity retry shares the total dispatch budget
 					streamwatch.StartAttempt(ctx)
-					stream, status, errorBody, headers, sendErr, beforeSend = r.sendPreparedChat(ctx, identity, prepared, consoleRoute)
+					stream, status, errorBody, headers, sendErr, beforeSend = r.sendPreparedChat(ctx, identity, prepared, consoleRoute, identityInfo.Desktop)
 					streamwatch.AttemptHeaders(ctx, status, headers)
 					streamwatch.AttemptResult(ctx, status)
 					if sendErr != nil {

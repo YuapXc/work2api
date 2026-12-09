@@ -67,10 +67,11 @@ func (k ErrKind) String() string {
 }
 
 type Error struct {
-	Kind    ErrKind
-	Status  int
-	Msg     string
-	BizCode int32
+	Kind             ErrKind
+	Status           int
+	Msg              string
+	BizCode          int32
+	permanentRefresh bool
 }
 
 func (e *Error) Error() string {
@@ -82,7 +83,7 @@ func (e *Error) Error() string {
 func bizError(code int32, prefix, upstreamMsg string) *Error {
 	detail := strings.TrimSpace(upstreamMsg)
 	if detail == "" {
-		if code == 9074 {
+		if code == 9074 || code == 4011 {
 			detail = "当前参与用户太多，请稍后再试"
 		} else {
 			detail = "Token 已过期，请重新登录"
@@ -90,7 +91,7 @@ func bizError(code int32, prefix, upstreamMsg string) *Error {
 	}
 	msg := fmt.Sprintf("%s (code=%d): %s", prefix, code, detail)
 	kind := ErrSessionDead
-	if code == 9074 {
+	if code == 9074 || code == 4011 {
 		kind = ErrSoftRate
 	}
 	return &Error{Kind: kind, Msg: msg, BizCode: code}
@@ -122,7 +123,10 @@ func Classify(status int, body string) ErrKind {
 	if status == http.StatusUnauthorized {
 		return ErrSessionDead
 	}
-	if status == http.StatusTooManyRequests {
+	if status < 400 && (code == 401 || code == 1001) {
+		return ErrSessionDead
+	}
+	if status == http.StatusTooManyRequests || code == 4011 {
 		return ErrSoftRate
 	}
 	if code == 4026 {
@@ -268,6 +272,10 @@ func (c *Client) refreshLocked(a *auth.Auth) error {
 		return fmt.Errorf("no refreshToken")
 	}
 	if err := c.boundExchangeLocked(a); err != nil {
+		var fault *Error
+		if errors.As(err, &fault) && (fault.Kind == ErrSoftRate || fault.permanentRefresh) {
+			return err
+		}
 		log.Printf("Trae device-bound refresh unavailable; trying legacy exchange for the same product")
 	} else {
 		return nil
@@ -291,7 +299,19 @@ func (c *Client) refreshLocked(a *auth.Auth) error {
 		OAuthHeaders(req)
 		data, lastErr = c.doJSON(req)
 		if lastErr == nil {
+			if refreshRejected(data) {
+				return expiredRefresh()
+			}
 			break
+		}
+		var fault *Error
+		if errors.As(lastErr, &fault) {
+			if fault.BizCode == 10101 || fault.Status < 500 && refreshRejected([]byte(fault.Msg)) {
+				return expiredRefresh()
+			}
+			if fault.Status == http.StatusTooManyRequests {
+				return lastErr
+			}
 		}
 	}
 	if lastErr != nil {
@@ -340,12 +360,15 @@ func (c *Client) ChatStreamWithHeaders(a *auth.Auth, body []byte, resolvedModel 
 }
 
 // prepared is request-local and already normalized for this identity/model.
-func (c *Client) ChatPreparedStreamWithHeaders(a *auth.Auth, prepared []byte, console bool) (rc io.ReadCloser, status int, respBody []byte, headers http.Header, err error) {
+func (c *Client) ChatPreparedStreamWithHeaders(a *auth.Auth, prepared []byte, console bool, desktop ...bool) (rc io.ReadCloser, status int, respBody []byte, headers http.Header, err error) {
 	req, err := http.NewRequest(http.MethodPost, c.agentBaseFor(console)+EpChat, bytes.NewReader(prepared))
 	if err != nil {
 		return nil, 0, nil, nil, err
 	}
 	SOLOHeaders(req, a, true)
+	if !console && len(desktop) > 0 && desktop[0] {
+		desktopVersionHeaders(req)
+	}
 	hc := c.HTTP
 	if c.StreamHTTP != nil {
 		hc = c.StreamHTTP
@@ -366,6 +389,7 @@ func (c *Client) ChatPreparedStreamWithHeaders(a *auth.Auth, prepared []byte, co
 }
 
 type ModelInfo struct {
+	Desktop                bool             `json:"desktop,omitempty"`
 	Function               string           `json:"function,omitempty"`
 	NativeModel            string           `json:"native_model,omitempty"`
 	MaxFunction            string           `json:"max_function,omitempty"`
@@ -612,7 +636,7 @@ func (c *Client) parseModelConfigs(a *auth.Auth, enterpriseRoute bool, groups []
 				}
 			}
 			out = append(out, ModelInfo{
-				Function: group.Function, NativeModel: nativeModel,
+				Function: group.Function, NativeModel: nativeModel, Desktop: group.Desktop,
 				MaxNativeModel: maxNativeModel, MaxNativeTokens: maxNativeTokens,
 				ConfigName:      cfg.ConfigName,
 				Enterprise:      enterpriseInfo,
@@ -833,6 +857,9 @@ func (c *Client) CheckinStatus(a *auth.Auth, deviceID ...string) (*CheckinStatus
 			}
 			log.Printf("checkin status: %s scheme %s -> biz_code=%d msg=%q", ugBodyLabel(body), scheme, code, msg)
 			lastBiz = bizError(code, "获取签到状态失败", msg)
+			if code == 401 || code == 1001 || code == 4011 {
+				return nil, lastBiz
+			}
 			if code == 9074 {
 				break // 活动校验拒绝：换 req_source 再试（v0.12.41），同源换鉴权方案无意义
 			}
@@ -876,7 +903,7 @@ func (c *Client) CheckinClaim(a *auth.Auth, deviceID ...string) (*CheckinClaimRe
 			}
 			log.Printf("checkin claim: %s scheme %s -> biz_code=%d msg=%q", ugBodyLabel(body), scheme, code, msg)
 			lastBiz = bizError(code, "签到领取失败", msg)
-			if code == 9095 {
+			if code == 9095 || code == 401 || code == 1001 || code == 4011 {
 				return nil, lastBiz
 			}
 			if code == 9074 {
@@ -888,6 +915,17 @@ func (c *Client) CheckinClaim(a *auth.Auth, deviceID ...string) (*CheckinClaimRe
 		lastBiz.Msg += " " + ugProbeDetail(a, attempted)
 	}
 	return nil, lastBiz
+}
+func refreshRejected(raw []byte) bool {
+	if BusinessCode(raw) == 10101 {
+		return true
+	}
+	text := strings.ToLower(string(raw))
+	return strings.Contains(text, "refresh token is not matched to the client") ||
+		strings.Contains(text, "invalid_grant") || strings.Contains(text, "invalid refresh token")
+}
+func expiredRefresh() *Error {
+	return &Error{Kind: ErrSessionDead, Status: 401, Msg: "Trae 刷新凭据已失效", permanentRefresh: true}
 }
 func pickCreditField(data []byte) *int64 {
 	var probe map[string]any

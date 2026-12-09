@@ -31,7 +31,15 @@ type CheckinFingerprint struct {
 	MachineID    string `json:"machine_id"`
 	MachineToken string `json:"machine_token"`
 	MachineType  string `json:"machine_type"`
+	MachineCode  string `json:"machine_code,omitempty"`
 	ClientIP     string `json:"client_ip,omitempty"`
+}
+
+func (f *CheckinFingerprint) HeaderMachineCode() string {
+	if f == nil || len(f.MachineCode) > 4096 || strings.IndexFunc(f.MachineCode, func(r rune) bool { return r < ' ' || r > '~' }) >= 0 {
+		return ""
+	}
+	return f.MachineCode
 }
 
 type OAuthSession struct {

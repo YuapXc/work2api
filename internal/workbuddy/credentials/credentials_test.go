@@ -113,6 +113,25 @@ func TestRefreshRefusalAdoptsOtherProcessToken(t *testing.T) {
 	}
 }
 
+func TestRevokedRefreshTokenIsNotUsedAgain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "revoked.info")
+	writeTestCredential(t, path, "old")
+	m := NewManager(path)
+	var attempts atomic.Int32
+	m.client = &http.Client{Transport: refreshTransport(func(req *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		return refreshResponse(req, `{"code":12153,"msg":"invalid_grant: refresh token revoked"}`), nil
+	})}
+	for range 2 {
+		if _, err := m.GetChatHeadersContext(t.Context()); !errors.Is(err, ErrLoginRequired) {
+			t.Fatal(err)
+		}
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("revoked refresh repeated: %d", attempts.Load())
+	}
+}
+
 func TestRefreshSharedCancellationAndBackup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.info")
 	writeTestCredential(t, path, "old")

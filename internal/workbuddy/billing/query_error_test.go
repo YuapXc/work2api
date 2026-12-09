@@ -36,3 +36,27 @@ func TestCreditFailuresRetainSafeClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestMeterProbeConfirmsOnlyAuthorizationRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		denied bool
+	}{
+		{401, `{}`, true}, {200, `{"code":12153}`, true},
+		{200, `{"code":0}`, false}, {403, `{}`, false}, {503, `{}`, false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/billing/meter/get-user-resource-summary" || r.Header.Get("Authorization") != "Bearer original" {
+				t.Error("probe did not use matching account credentials")
+			}
+			w.WriteHeader(tc.status)
+			w.Write([]byte(tc.body))
+		}))
+		got := MeterRejectsAuthorization(t.Context(), server.URL, map[string]string{"Authorization": "Bearer original"})
+		server.Close()
+		if got != tc.denied {
+			t.Fatal(tc, got)
+		}
+	}
+}

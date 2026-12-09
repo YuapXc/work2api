@@ -9,9 +9,12 @@ import (
 	"maps"
 	"reflect"
 	"strings"
+	"syscall"
+	"time"
 	"work2api/internal/core/provider"
 	"work2api/internal/streamwatch"
 	"work2api/internal/toolschema"
+	"work2api/internal/workbuddy/billing"
 	"work2api/internal/workbuddy/credentials"
 	"work2api/internal/workbuddy/pool"
 	"work2api/internal/workbuddy/ratelimit"
@@ -192,6 +195,7 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 	}
 	var prepared *upstream.PreparedStreamBody
 	authorizationRetried := false
+	authorizationProbed := false
 	signatureRetried := false
 	emptyTextRetried := false
 	imageStage, maxTransmissions := 0, 3
@@ -333,6 +337,20 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 				preambleBytes = 0
 				responseBytes = 0
 				continue
+			}
+		}
+		if !started && !authorizationRetried && !authorizationProbed && ctx.Err() == nil && recoveryAvailable(ctx) &&
+			(rejected != nil && rejected.StatusCode == 550 && strings.TrimSpace(string(rejected.Raw)) == "" ||
+				err != nil && prepared.Size() >= 2<<20 && errors.Is(err, syscall.ECONNRESET)) {
+			if mgr := r.Manager(acc.UID); mgr != nil {
+				authorizationProbed = true
+				probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				denied := billing.MeterRejectsAuthorization(probeCtx, acc.Endpoint(), headers)
+				cancel()
+				if denied && r.Manager(acc.UID) == mgr {
+					rejected = chatAuthorizationError("WorkBuddy 额度接口确认本次授权已失效")
+					err = rejected
+				}
 			}
 		}
 		if started || ctx.Err() != nil || !errors.As(err, &rejected) || rejected.StatusCode != 401 {

@@ -100,6 +100,101 @@ func TestClaimAcceptedWaitsForConfirmationAndSurvivesRestart(t *testing.T) {
 	}
 }
 
+func TestCheckinRenewsRejectedLiveTokenOnlyOnce(t *testing.T) {
+	for _, permanent := range []bool{false, true} {
+		t.Run(fmt.Sprint(permanent), func(t *testing.T) {
+			var reads, exchanges, claims atomic.Int32
+			r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+				switch req.URL.Path {
+				case upstream.EpCheckinStatus:
+					reads.Add(1)
+					if req.Header.Get("Authorization") == "Cloud-IDE-JWT old" {
+						w.WriteHeader(401)
+						return
+					}
+					io.WriteString(w, `{"code":0,"enable":true,"checked_in":true}`)
+				case upstream.EpCheckinClaim:
+					claims.Add(1)
+				case upstream.EpExchange:
+					exchanges.Add(1)
+					if permanent {
+						w.WriteHeader(400)
+						io.WriteString(w, `{"code":10101,"message":"refresh token is not matched to the client"}`)
+					} else {
+						io.WriteString(w, `{"Result":{"Token":"new","RefreshToken":"new-refresh","TokenExpireDuration":3600}}`)
+					}
+				default:
+					t.Error("unexpected upstream request", req.URL.Path)
+					w.WriteHeader(404)
+				}
+			})
+			a := &auth.Auth{UID: "renew-checkin", Variant: "cn", AccessToken: "old", RefreshToken: "refresh", DeviceID: "1234567890123456", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+			id := accountID(a.UID)
+			a.FilePath = filepath.Join(r.dir, id+"-cn.json")
+			r.accounts[id] = &accountState{Auth: a, Enabled: true, Identities: map[string]*auth.Auth{"cn": a}}
+			result, err := r.AdminCheckin(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows := result["results"].([]map[string]any)
+			want, wantReads := "already", int32(2)
+			if permanent {
+				want, wantReads = "reauthorize", 1
+			}
+			if len(rows) != 1 || rows[0]["status"] != want || reads.Load() != wantReads || exchanges.Load() != 1 || claims.Load() != 0 {
+				t.Fatal(rows, reads.Load(), exchanges.Load(), claims.Load())
+			}
+		})
+	}
+}
+
+func TestCheckinMarkerFollowsLastClaimAttempt(t *testing.T) {
+	for _, exchangeStatus := range []int{200, 400, 429} {
+		t.Run(fmt.Sprint(exchangeStatus), func(t *testing.T) {
+			var claims atomic.Int32
+			r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+				switch req.URL.Path {
+				case upstream.EpCheckinStatus:
+					io.WriteString(w, `{"code":0,"enable":true,"checked_in":false}`)
+				case upstream.EpCheckinClaim:
+					if claims.Add(1) == 1 {
+						w.WriteHeader(401)
+					} else {
+						io.WriteString(w, `{"code":`)
+					}
+				case upstream.EpExchange:
+					w.WriteHeader(exchangeStatus)
+					if exchangeStatus == 200 {
+						io.WriteString(w, `{"Result":{"Token":"new","RefreshToken":"new-refresh","TokenExpireDuration":3600}}`)
+					} else if exchangeStatus == 400 {
+						io.WriteString(w, `{"code":10101}`)
+					}
+				default:
+					t.Error("unexpected upstream request", req.URL.Path)
+					w.WriteHeader(404)
+				}
+			})
+			a := &auth.Auth{UID: "claim-renewal", Variant: "cn", AccessToken: "old", RefreshToken: "refresh", DeviceID: "1234567890123456", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+			id := accountID(a.UID)
+			a.FilePath = filepath.Join(r.dir, id+"-cn.json")
+			r.accounts[id] = &accountState{Auth: a, Enabled: true, Identities: map[string]*auth.Auth{"cn": a}}
+			if _, err := r.AdminCheckin(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			wantPending := exchangeStatus == 200
+			wantClaims := int32(1)
+			if wantPending {
+				wantClaims = 2
+			}
+			day := time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("2006-01-02")
+			pending, err := r.checkinSent(id, day)
+			if err != nil || pending != wantPending || claims.Load() != wantClaims {
+				t.Fatal(pending, claims.Load(), err)
+			}
+		})
+	}
+}
+
 func TestCheckinRewardUsesConfirmedKnownAmountsOnly(t *testing.T) {
 	for _, tc := range []struct {
 		name, claim, status string

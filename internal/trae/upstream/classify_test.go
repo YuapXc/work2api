@@ -443,6 +443,76 @@ func TestModelPlanRejectionAndMaxModeCatalog(t *testing.T) {
 	}
 }
 
+func TestDomesticRateLimit4011(t *testing.T) {
+	raw := `{"code":4011,"message":"requests have exceeded the rate limit"}`
+	for _, status := range []int{200, 400, 502} {
+		if Classify(status, raw) != ErrSoftRate {
+			t.Fatalf("HTTP %d did not classify 4011 as temporary", status)
+		}
+	}
+	for _, name := range []string{"", "error"} {
+		for _, body := range []string{raw, strings.Replace(raw, `"code"`, `"biz_code"`, 1)} {
+			event, err := ParseSOLOLine(name, body)
+			if err != nil || event.Event != "error" || (&SOLOStreamError{Code: event.ErrorCode}).Kind() != ErrSoftRate {
+				t.Fatal(event, err)
+			}
+		}
+	}
+}
+
+func TestDesktopOnlyCatalogKeepsSourceAndFunction(t *testing.T) {
+	const base = `{"config_name":"shared","display_config":{"display_name":"SOLO name"}}`
+	const desktopOnly = `{"config_name":"Kuka-T","display_config":{"display_name":"Kuka-T"}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		desktop := req.Header.Get("X-App-Version") == "3.4.30"
+		switch req.URL.Path {
+		case "/api/ide/v1/batch_get_detail_param":
+			configs := base
+			if desktop {
+				if req.Header.Get("X-Ide-Version") != "3.4.30" || req.Header.Get("X-Ide-Version-Code") != "20261201" || req.Header.Get("X-App-Version-Code") != "20261201" {
+					t.Error("desktop version headers inconsistent")
+				}
+				configs = strings.Replace(base, "SOLO name", "IDE name", 1) + "," + desktopOnly
+			}
+			io.WriteString(w, `{"function_configs":[{"function":"solo_agent","config_info_list":[`+configs+`]}]}`)
+		case EpChat:
+			if !desktop {
+				t.Error("desktop-only model sent as SOLO")
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "event: done\ndata: {}\n\n")
+		default:
+			t.Error("unexpected path", req.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	c := New()
+	c.AgentHost = srv.URL
+	c.StreamHTTP = srv.Client()
+	a := &auth.Auth{Variant: "cn", AccessToken: "fixture"}
+	entries, err := c.FetchModels(a)
+	if err != nil || len(entries) != 2 {
+		t.Fatal(entries, err)
+	}
+	for _, model := range entries {
+		if model.ID == "shared" && (model.Desktop || model.Name != "SOLO name") {
+			t.Fatal(model)
+		}
+		if model.ID == "Kuka-T" {
+			if !model.Desktop || model.Function != "solo_agent" {
+				t.Fatal(model)
+			}
+			body, _ := PrepareBodyResolvedWithLimits([]byte(`{"messages":[]}`), "cn", model.ID, model)
+			stream, status, _, _, err := c.ChatPreparedStreamWithHeaders(a, body, false, model.Desktop)
+			if err != nil || status != 200 || stream == nil {
+				t.Fatal(status, err)
+			}
+			stream.Close()
+		}
+	}
+}
+
 func TestCNModelCatalogFiltersOnlyKnownPersonalPlans(t *testing.T) {
 	catalog := `{"config_info_list":[{"config_name":"baseline","display_config":{"display_name":"Base"}},{"config_name":"restricted","display_config":{"display_name":"Wide","max_mode":true},"display_contact_config":"{\"access\":{\"data\":{\"identity_list\":[\"3\"]}}}","context_window_tokens":{"dev":116000,"max":1000000}}]}`
 	for _, tc := range []struct {

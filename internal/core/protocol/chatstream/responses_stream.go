@@ -231,6 +231,9 @@ func (c *ResponsesStreamConverter) processChunk(chunk map[string]any) string {
 		}
 		delta, _ := choice["delta"].(map[string]any)
 		finish, _ := choice["finish_reason"].(string)
+		if finish == "content-filter" {
+			finish = "content_filter"
+		}
 
 		if delta != nil {
 			if reasoning, ok := delta["reasoning_content"].(string); ok && reasoning != "" && !c.nativeMessages {

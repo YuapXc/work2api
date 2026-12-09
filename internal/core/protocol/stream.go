@@ -45,6 +45,8 @@ type bridgeStreamEvent struct {
 	Stop           string
 	Error          string
 	ErrorType      string
+	ErrorCode      any
+	ErrorStatus    int
 	Encrypted      string
 	Usage          *Usage
 }

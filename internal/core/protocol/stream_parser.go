@@ -121,10 +121,10 @@ func (parser *bridgeStreamParser) parseChatEvent(eventName string, value map[str
 	parser.chatIndexes.NormalizeChunk(value)
 	events := make([]bridgeStreamEvent, 0, 4)
 	if eventName == "error" {
-		return []bridgeStreamEvent{{Kind: "error", Error: streamErrorMessage(value, "upstream Chat stream error"), ErrorType: streamErrorType(value)}}
+		return []bridgeStreamEvent{streamFault(value, "upstream Chat stream error")}
 	}
 	if rawError, exists := value["error"]; exists && rawError != nil {
-		return []bridgeStreamEvent{{Kind: "error", Error: streamErrorMessage(value, "upstream Chat stream error"), ErrorType: streamErrorType(value)}}
+		return []bridgeStreamEvent{streamFault(value, "upstream Chat stream error")}
 	}
 	if !parser.started {
 		if id := jsonutil.StringAt(value, "id"); id != "" {
@@ -301,8 +301,7 @@ func (parser *bridgeStreamParser) parseAnthropicEvent(eventName string, value ma
 	case "message_stop":
 		return []bridgeStreamEvent{{Kind: "done"}}, nil
 	case "error":
-		message := jsonutil.FirstString(jsonutil.StringAt(value, "error", "message"), "upstream Anthropic stream error")
-		return []bridgeStreamEvent{{Kind: "error", Error: message, ErrorType: jsonutil.FirstString(jsonutil.StringAt(value, "error", "type"), "upstream_error")}}, nil
+		return []bridgeStreamEvent{streamFault(value, "upstream Anthropic stream error")}, nil
 	}
 	return nil, nil
 }
@@ -317,7 +316,7 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 	}
 	switch typeName {
 	case "error":
-		return []bridgeStreamEvent{{Kind: "error", Error: streamErrorMessage(value, "upstream Responses stream error"), ErrorType: streamErrorType(value)}}
+		return []bridgeStreamEvent{streamFault(value, "upstream Responses stream error")}
 	case "response.created", "response.in_progress":
 		response := jsonutil.MapAt(value, "response")
 		var events []bridgeStreamEvent
@@ -438,8 +437,8 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 		response := jsonutil.MapAt(value, "response")
 		usageMap := jsonutil.MapAt(response, "usage")
 		if typeName == "response.failed" || jsonutil.StringAt(response, "status") == "failed" {
-			message := jsonutil.FirstString(jsonutil.StringAt(response, "error", "message"), jsonutil.StringAt(value, "error", "message"), "upstream Responses request failed")
-			events := []bridgeStreamEvent{{Kind: "error", Error: message, ErrorType: jsonutil.FirstString(jsonutil.StringAt(response, "error", "code"), "upstream_error")}}
+			fault := streamFault(response, streamErrorMessage(value, "upstream Responses request failed"), value)
+			events := []bridgeStreamEvent{fault}
 			if len(usageMap) > 0 {
 				usage := parser.readUsage(usageMap, false)
 				events = append([]bridgeStreamEvent{{Kind: "usage", Usage: &usage}}, events...)
@@ -504,8 +503,71 @@ func streamErrorMessage(value map[string]any, fallback string) string {
 	return fallback
 }
 
-func streamErrorType(value map[string]any) string {
-	return jsonutil.FirstString(jsonutil.StringAt(value, "error", "type"), jsonutil.StringAt(value, "error", "code"), "upstream_error")
+func streamFault(value map[string]any, fallback string, envelope ...map[string]any) bridgeStreamEvent {
+	fault := bridgeStreamEvent{Kind: "error", Error: streamErrorMessage(value, fallback)}
+	nested := jsonutil.MapAt(value, "error")
+	objects := []map[string]any{nested, value}
+	if len(envelope) > 0 {
+		outerError := jsonutil.MapAt(envelope[0], "error")
+		objects = append(objects, outerError, envelope[0])
+		if nested == nil {
+			nested = outerError
+		}
+	}
+	for _, obj := range objects {
+		if fault.ErrorCode == nil {
+			switch code := obj["code"].(type) {
+			case string:
+				if code != "" && len(code) <= 128 {
+					fault.ErrorCode = code
+				}
+			case float64:
+				if code == float64(int64(code)) {
+					fault.ErrorCode = code
+				}
+			}
+		}
+		if fault.ErrorStatus == 0 {
+			for _, key := range []string{"status", "status_code", "http_status"} {
+				if n, ok := obj[key].(float64); ok && n >= 400 && n <= 599 && n == float64(int(n)) {
+					fault.ErrorStatus = int(n)
+					break
+				}
+			}
+		}
+	}
+	code, _ := fault.ErrorCode.(string)
+	fault.ErrorType = jsonutil.FirstString(jsonutil.StringAt(nested, "type"), "upstream_error")
+	kind, status := "", 0
+	for _, name := range []string{code, fault.ErrorType} {
+		switch name {
+		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded":
+			kind, status = "rate_limit_error", 429
+		case "context_length_exceeded", "invalid_request_error", "invalid_request":
+			kind, status = "invalid_request_error", 400
+		case "authentication_error", "invalid_api_key":
+			kind, status = "authentication_error", 401
+		case "permission_error":
+			kind, status = "permission_error", 403
+		case "overloaded_error", "server_is_overloaded":
+			kind, status = "overloaded_error", 529
+		case "server_error":
+			kind, status = "upstream_error", 502
+		}
+		if status != 0 {
+			break
+		}
+	}
+	if fault.ErrorStatus == 0 {
+		fault.ErrorStatus = status
+		if fault.ErrorStatus == 0 && jsonutil.StringAt(nested, "type") == "upstream_error" {
+			fault.ErrorStatus = 502
+		}
+	}
+	if fault.ErrorType == "upstream_error" && kind != "" {
+		fault.ErrorType = kind
+	}
+	return fault
 }
 
 func isStreamErrorFinish(stop string) bool {

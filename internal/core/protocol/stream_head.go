@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"work2api/internal/jsonutil"
 	"work2api/internal/streamwatch"
 )
 
@@ -66,27 +65,23 @@ func ReadStreamHead(reader *bufio.Reader, from Protocol) ([]byte, error) {
 		ready := false
 		for _, ev := range events {
 			if ev.Kind == "error" {
-				status := 400
+				status := ev.ErrorStatus
+				if status == 0 {
+					status = 400
+				}
 				if ev.ErrorType == "empty_response" {
 					status = 502
 				}
 				var raw map[string]any
 				_ = json.Unmarshal([]byte(payload), &raw)
-				kind := jsonutil.FirstString(jsonutil.StringAt(raw, "error", "type"), jsonutil.StringAt(raw, "error", "code"), jsonutil.StringAt(raw, "response", "error", "code"))
-				switch kind {
-				case "rate_limit_error", "rate_limit_exceeded":
-					status = 429
-				case "authentication_error", "invalid_api_key":
-					status = 401
-				case "overloaded_error", "server_error", "upstream_error":
-					status = 502
+				detail := map[string]any{"message": ev.Error, "type": ev.ErrorType}
+				if ev.ErrorCode != nil {
+					detail["code"] = ev.ErrorCode
 				}
-				for _, value := range []any{jsonutil.MapAt(raw, "error")["status"], raw["status"]} {
-					if n, ok := value.(float64); ok && n >= 400 && n <= 599 && n == float64(int(n)) {
-						status = int(n)
-					}
+				if ev.ErrorStatus != 0 {
+					detail["status"] = ev.ErrorStatus
 				}
-				body, _ := json.Marshal(map[string]any{"error": map[string]any{"message": ev.Error, "type": ev.ErrorType}})
+				body, _ := json.Marshal(map[string]any{"error": detail})
 				// Keep explicit business codes and correlation fields instead of
 				// replacing a structured rejection with a generic message.
 				if _, ok := raw["error"].(map[string]any); ok {

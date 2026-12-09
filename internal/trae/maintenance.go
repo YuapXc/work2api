@@ -99,8 +99,14 @@ func (r *Runtime) refreshQuotaRaw(ctx context.Context, id string, force bool, ex
 		bounded, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()
 		ctx = bounded
+		var renewed bool
+		query := func(call func() error) error { return r.retryMaintenanceAuthorization(ctx, identity, &renewed, call) }
 		if enterprisePrimary {
-			enterprise, err = r.client(ctx).EnterpriseUsage(ctx, identity)
+			err = query(func() error {
+				var err error
+				enterprise, err = r.client(ctx).EnterpriseUsage(ctx, identity)
+				return err
+			})
 			usage = &upstream.EntUsageResult{}
 			if err == nil && force {
 				if reference, referenceErr := r.client(ctx).UserEntUsage(identity); referenceErr == nil {
@@ -108,10 +114,17 @@ func (r *Runtime) refreshQuotaRaw(ctx context.Context, id string, force bool, ex
 				}
 			}
 		} else {
-			usage, err = r.client(ctx).UserEntUsage(identity)
+			err = query(func() error {
+				var err error
+				usage, err = r.client(ctx).UserEntUsage(identity)
+				return err
+			})
 			if identity.EnterpriseConsole && err == nil && force {
 				enterprise, _ = r.client(ctx).EnterpriseUsage(ctx, identity)
 			}
+		}
+		if renewed {
+			fingerprint, _ = identity.TryMaintenanceIdentity()
 		}
 	}
 	r.mu.Lock()
@@ -371,11 +384,15 @@ func (r *Runtime) AdminCheckin(ctx context.Context) (map[string]any, error) {
 		if err == nil {
 			fingerprint = a.Auth.MaintenanceIdentity()
 			c := r.client(ctx)
+			var renewed bool
 			var status *upstream.CheckinStatusResult
 			probe := func(ctx context.Context) error {
-				fingerprint := a.Auth.MaintenanceIdentity()
 				var e error
-				status, e = c.CheckinStatus(a.Auth)
+				e = r.retryMaintenanceAuthorization(ctx, a.Auth, &renewed, func() error {
+					status, e = c.CheckinStatus(a.Auth)
+					return e
+				})
+				fingerprint = a.Auth.MaintenanceIdentity()
 				r.observeMaintenance(a.Auth, "checkin", fingerprint, e)
 				return e
 			}
@@ -409,11 +426,16 @@ func (r *Runtime) AdminCheckin(ctx context.Context) (map[string]any, error) {
 						r.mu.Unlock()
 						fingerprint := a.Auth.MaintenanceIdentity()
 						var claim *upstream.CheckinClaimResult
-						claim, err = c.CheckinClaim(a.Auth)
+						var claimErr error
+						err = r.retryMaintenanceAuthorization(ctx, a.Auth, &renewed, func() error {
+							claim, claimErr = c.CheckinClaim(a.Auth)
+							return claimErr
+						})
+						fingerprint = a.Auth.MaintenanceIdentity()
 						r.observeMaintenance(a.Auth, "checkin", fingerprint, err)
 						if err != nil {
 							var rejection *upstream.Error
-							if errors.As(err, &rejection) && (rejection.BizCode != 0 || rejection.Status == 401 || rejection.Status == 403) {
+							if errors.As(claimErr, &rejection) && (rejection.BizCode != 0 || rejection.Status == 401 || rejection.Status == 403) {
 								if rejection.BizCode == 9095 {
 									result["status"] = "device_checked"
 									result["message"] = "设备已参与，未确认该账号签到成功"
@@ -434,7 +456,13 @@ func (r *Runtime) AdminCheckin(ctx context.Context) (map[string]any, error) {
 							// code:0 acknowledges the claim, not the day's check-in status.
 							result["status"] = "pending"
 							result["message"] = "领取已受理，等待上游确认签到"
-							after, readErr := c.CheckinStatus(a.Auth)
+							var after *upstream.CheckinStatusResult
+							readErr := r.retryMaintenanceAuthorization(ctx, a.Auth, &renewed, func() error {
+								var readErr error
+								after, readErr = c.CheckinStatus(a.Auth)
+								return readErr
+							})
+							fingerprint = a.Auth.MaintenanceIdentity()
 							r.observeMaintenance(a.Auth, "checkin", fingerprint, readErr)
 							if readErr == nil && after.CheckedIn {
 								result["status"] = "ok"
@@ -455,9 +483,10 @@ func (r *Runtime) AdminCheckin(ctx context.Context) (map[string]any, error) {
 			if result["status"] != "device_checked" {
 				result["message"] = "上游未确认签到成功，请刷新状态核实"
 			}
-			if errors.Is(err, provider.ErrMaintenanceLogin) {
+			var refresh *credentialRefreshError
+			if errors.Is(err, provider.ErrMaintenanceLogin) || errors.As(err, &refresh) && refresh.requiresLogin() {
 				result["status"] = "reauthorize"
-				result["message"] = err.Error()
+				result["message"] = provider.ErrMaintenanceLogin.Error()
 			} else if errors.Is(err, provider.ErrMaintenancePaused) {
 				result["status"] = "paused"
 				result["message"] = err.Error()

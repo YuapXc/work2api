@@ -204,7 +204,7 @@ func (emitter *bridgeStreamEmitter) Emit(event bridgeStreamEvent) error {
 		emitter.usage.FinishReason = event.Stop
 	case "error":
 		emitter.done = true
-		if err := emitter.emitError(jsonutil.FirstString(event.Error, "upstream stream failed"), jsonutil.FirstString(event.ErrorType, "upstream_error")); err != nil {
+		if err := emitter.emitError(event); err != nil {
 			return err
 		}
 		return errStreamUpstreamFailure
@@ -214,28 +214,37 @@ func (emitter *bridgeStreamEmitter) Emit(event bridgeStreamEvent) error {
 	return nil
 }
 
-func (emitter *bridgeStreamEmitter) emitError(message, errorType string) error {
+func (emitter *bridgeStreamEmitter) emitError(event bridgeStreamEvent) error {
+	message := jsonutil.FirstString(event.Error, "upstream stream failed")
+	errorType := jsonutil.FirstString(event.ErrorType, "upstream_error")
+	detail := map[string]any{"message": message}
+	if event.ErrorStatus != 0 {
+		detail["status"] = event.ErrorStatus
+	}
+	if event.ErrorCode != nil {
+		detail["code"] = event.ErrorCode
+	}
 	switch emitter.target {
 	case Anthropic:
+		detail["type"] = errorType
 		return emitter.sse("error", map[string]any{
 			"type":  "error",
-			"error": map[string]any{"type": errorType, "message": message},
+			"error": detail,
 		})
 	case Responses:
 		response := emitter.responsesBase("failed", []any{})
-		response["error"] = map[string]any{"code": errorType, "message": message}
+		if event.ErrorCode == nil {
+			detail["code"] = errorType
+		}
+		response["error"] = detail
 		return emitter.sse("response.failed", map[string]any{
 			"type":            "response.failed",
 			"response":        response,
 			"sequence_number": emitter.nextSequence(),
 		})
 	default:
-		if err := emitter.sse("", map[string]any{"error": map[string]any{
-			"message": message,
-			"type":    errorType,
-			"param":   nil,
-			"code":    nil,
-		}}); err != nil {
+		detail["type"], detail["param"], detail["code"] = errorType, nil, event.ErrorCode
+		if err := emitter.sse("", map[string]any{"error": detail}); err != nil {
 			return err
 		}
 		return emitter.rawSSE("", "[DONE]")

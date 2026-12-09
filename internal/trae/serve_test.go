@@ -1313,7 +1313,7 @@ func TestMaintenanceAuthFailureStopsCheckinForDisabledAccount(t *testing.T) {
 	}
 }
 
-func TestQuotaUnauthorizedPreservesRecoverySignal(t *testing.T) {
+func TestQuotaUnauthorizedAndRefreshRejectionRequiresLogin(t *testing.T) {
 	r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(401)
 		io.WriteString(w, `{"message":"private upstream detail"}`)
@@ -1327,8 +1327,8 @@ func TestQuotaUnauthorizedPreservesRecoverySignal(t *testing.T) {
 		t.Fatal("quota error lost type or leaked remote message", err)
 	}
 	state := r.authGuard().State(id+":cn:auth", a.MaintenanceIdentity())
-	if state.Kind != "authorization_unverified" || state.NeedsLogin {
-		t.Fatal("quota rejection did not request revalidation", state)
+	if state.Kind != "authorization_expired" || !state.NeedsLogin {
+		t.Fatal("explicit refresh rejection did not require reauthorization", state)
 	}
 }
 

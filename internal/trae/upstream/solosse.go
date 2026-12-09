@@ -40,7 +40,7 @@ func IsModelMismatchCode(code int64) bool {
 	return ok
 }
 func (e *SOLOStreamError) Kind() ErrKind {
-	if e.Code == 429 {
+	if e.Code == 429 || e.Code == 4011 {
 		return ErrSoftRate
 	}
 	if e.Code == 401 {
@@ -85,7 +85,11 @@ func ParseSOLOLine(eventName, dataLine string) (*SOLOEvent, error) {
 	if err := json.Unmarshal([]byte(dataLine), &raw); err != nil {
 		return nil, err
 	}
-	if ev.Event == "" && BusinessCode([]byte(dataLine)) == 4245 {
+	code, _ := raw["code"].(float64)
+	if code == 0 {
+		code, _ = raw["biz_code"].(float64)
+	}
+	if ev.Event == "" && (code == 4245 || code == 4011) {
 		ev.Event = "error"
 	}
 	switch ev.Event {
@@ -109,9 +113,7 @@ func ParseSOLOLine(eventName, dataLine string) (*SOLOEvent, error) {
 		}
 	case "error":
 		ev.PlanPresent = HasPlan([]byte(dataLine))
-		if v, ok := raw["code"].(float64); ok {
-			ev.ErrorCode = int64(v)
-		}
+		ev.ErrorCode = int64(code)
 		if v, ok := raw["message"].(string); ok {
 			ev.ErrorMessage = v
 		}

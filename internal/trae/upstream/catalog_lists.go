@@ -16,6 +16,7 @@ var modelFunctions = []string{"chat_v3", "solo_work_lite", "solo_agent", "solo_a
 type modelConfigGroup struct {
 	Function string        `json:"function"`
 	Configs  []modelConfig `json:"config_info_list"`
+	Desktop  bool          `json:"-"`
 }
 
 func modelListBody(function string) map[string]any {
@@ -23,13 +24,16 @@ func modelListBody(function string) map[string]any {
 		"current_config_info": nil, "poly_prompt": true, "mode_type": nil, "agent_type": nil}
 }
 
-func (c *Client) readModelConfig(a *auth.Auth, endpoint string, body map[string]any, limit int64) ([]byte, error) {
+func (c *Client) readModelConfig(a *auth.Auth, endpoint string, body map[string]any, limit int64, desktop bool) ([]byte, error) {
 	raw, _ := json.Marshal(body)
 	req, err := http.NewRequest(http.MethodPost, c.agentBaseFor(false)+endpoint, bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
 	SOLOHeaders(req, a, false)
+	if desktop {
+		desktopVersionHeaders(req)
+	}
 	data, err := c.readJSONLimit(req, limit)
 	if err == nil {
 		switch code := BusinessCode(data); code {
@@ -59,38 +63,83 @@ func decodeModelConfigList(data []byte) ([]modelConfig, error) {
 	return *doc.Configs, nil
 }
 
-func (c *Client) personalModelGroups(a *auth.Auth) ([]modelConfigGroup, error) {
+func (c *Client) batchModelGroups(a *auth.Auth, desktop bool) ([]modelConfigGroup, error) {
 	raw, err := c.readModelConfig(a, "/api/ide/v1/batch_get_detail_param", map[string]any{
 		"functions": modelFunctions, "agent_type": "", "current_config_info": map[string]any{"config_name": "", "is_custom_model": false},
 		"mode_type": 0, "access_type": 0, "ab_force_vids": "", "ab_autotest_advanced_mode": 0, "show_custom_model": true,
-	}, 8<<20)
-	var fault *Error
-	if errors.As(err, &fault) && fault.Status == http.StatusUnauthorized {
+	}, 8<<20, desktop)
+	if err != nil {
 		return nil, err
 	}
-	if err == nil {
-		var batch struct {
+	var batch struct {
+		Groups []modelConfigGroup `json:"function_configs"`
+		Data   struct {
 			Groups []modelConfigGroup `json:"function_configs"`
-			Data   struct {
-				Groups []modelConfigGroup `json:"function_configs"`
-			} `json:"data"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &batch) == nil {
+		if batch.Groups == nil {
+			batch.Groups = batch.Data.Groups
 		}
-		if json.Unmarshal(raw, &batch) == nil {
-			if batch.Groups == nil {
-				batch.Groups = batch.Data.Groups
-			}
-			groups := make([]modelConfigGroup, len(modelFunctions))
-			for i, fn := range modelFunctions {
-				groups[i].Function = fn
-				for _, group := range batch.Groups {
-					if group.Function == fn {
-						groups[i].Configs = append(groups[i].Configs, group.Configs...)
-					}
+		groups := make([]modelConfigGroup, len(modelFunctions))
+		for i, fn := range modelFunctions {
+			groups[i].Function = fn
+			groups[i].Desktop = desktop
+			for _, group := range batch.Groups {
+				if group.Function == fn {
+					groups[i].Configs = append(groups[i].Configs, group.Configs...)
 				}
 			}
-			if hasModelEntries(groups) {
-				return groups, nil
+		}
+		if hasModelEntries(groups) {
+			return groups, nil
+		}
+	}
+	return nil, errors.New("Trae batch catalog returned no model entries")
+}
+
+func (c *Client) personalModelGroups(a *auth.Auth) ([]modelConfigGroup, error) {
+	if a.EnterpriseConsole {
+		return c.soloModelGroups(a)
+	}
+	desktop := make(chan []modelConfigGroup, 1)
+	go func() {
+		groups, _ := c.batchModelGroups(a, true)
+		desktop <- groups
+	}()
+	solo, err := c.soloModelGroups(a)
+	extra := <-desktop
+	if err != nil {
+		return nil, err
+	}
+	known := make(map[string]bool)
+	for _, group := range solo {
+		for _, item := range group.Configs {
+			known[item.ConfigName] = true
+		}
+	}
+	for _, group := range extra {
+		models := group.Configs[:0]
+		for _, item := range group.Configs {
+			if item.ConfigName != "" && !known[item.ConfigName] {
+				models = append(models, item)
 			}
+		}
+		if len(models) > 0 {
+			group.Configs = models
+			solo = append(solo, group)
+		}
+	}
+	return solo, nil
+}
+
+func (c *Client) soloModelGroups(a *auth.Auth) ([]modelConfigGroup, error) {
+	if groups, err := c.batchModelGroups(a, false); err == nil {
+		return groups, nil
+	} else {
+		var fault *Error
+		if errors.As(err, &fault) && fault.Status == http.StatusUnauthorized {
+			return nil, err
 		}
 	}
 
@@ -102,7 +151,7 @@ func (c *Client) personalModelGroups(a *auth.Auth) ([]modelConfigGroup, error) {
 	ch := make(chan result, len(modelFunctions))
 	for i, fn := range modelFunctions {
 		go func() {
-			data, err := c.readModelConfig(a, EpModels, modelListBody(fn), 2<<20)
+			data, err := c.readModelConfig(a, EpModels, modelListBody(fn), 2<<20, false)
 			var models []modelConfig
 			if err == nil {
 				models, err = decodeModelConfigList(data)
@@ -112,9 +161,10 @@ func (c *Client) personalModelGroups(a *auth.Auth) ([]modelConfigGroup, error) {
 	}
 	groups := make([]modelConfigGroup, len(modelFunctions))
 	var refusal error
+	var fault *Error
 	for range modelFunctions {
 		r := <-ch
-		groups[r.index] = modelConfigGroup{modelFunctions[r.index], r.models}
+		groups[r.index] = modelConfigGroup{Function: modelFunctions[r.index], Configs: r.models}
 		if errors.As(r.err, &fault) && fault.Status == http.StatusUnauthorized {
 			refusal = r.err
 		}

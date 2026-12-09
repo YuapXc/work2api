@@ -46,7 +46,7 @@ func (r *Runtime) observeMaintenance(a *auth.Auth, scope, fingerprint string, er
 			hard = true
 		}
 		var remote *upstream.Error
-		if errors.As(err, &remote) && remote.Status == 401 {
+		if !hard && errors.As(err, &remote) && remote.Status == 401 {
 			kind = "authorization_unverified"
 			if scope == "auth" {
 				hard = true
@@ -78,6 +78,36 @@ func (r *Runtime) ensureMaintenance(ctx context.Context, a *auth.Auth) error {
 		return err
 	}
 	return verify(ctx)
+}
+
+func (r *Runtime) retryMaintenanceAuthorization(ctx context.Context, a *auth.Auth, renewed *bool, call func() error) error {
+	old := a.JWT()
+	err := call()
+	var fault *upstream.Error
+	if *renewed || ctx.Err() != nil || !errors.As(err, &fault) ||
+		(fault.Status != 401 && fault.Status != 403 && fault.BizCode != 401 && fault.BizCode != 1001) {
+		return err
+	}
+	*renewed = true
+	if a.JWT() == old {
+		if err := r.forceRefresh(ctx, accountID(a.UID), a); err != nil {
+			return err
+		}
+	}
+	r.mu.Lock()
+	account := r.accounts[accountID(a.UID)]
+	valid := account != nil && account.Identities[a.Variant] == a
+	r.mu.Unlock()
+	if !valid || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return provider.ErrMaintenancePaused
+	}
+	if a.JWT() == old {
+		return err
+	}
+	return call()
 }
 
 // Caller holds r.mu. A failure belongs to the product identity, not every

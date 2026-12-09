@@ -23,10 +23,15 @@ func TestOptionalDesktopFingerprintPreservesLegacy(t *testing.T) {
 	if e != nil || h["cosy-clienttype"] != "5" || h["cosy-machineid"] != "legacy-id" {
 		t.Fatal("legacy changed")
 	}
-	c.fingerprint = &account.CheckinFingerprint{MachineID: "real-id", MachineToken: "real-token", MachineType: "windows"}
+	c.fingerprint = &account.CheckinFingerprint{MachineID: "real-id", MachineToken: "real-token", MachineType: "windows", MachineCode: "fixture-device"}
 	h, e = c.buildHeaders("/models", "", "application/json", nil)
-	if e != nil || h["cosy-clienttype"] != "10" || h["cosy-machineid"] != "real-id" || h["cosy-version"] != cosy.AppVersion {
+	if e != nil || h["cosy-clienttype"] != "10" || h["cosy-machineid"] != "real-id" || h["cosy-version"] != "1.1.102-hotfix.6" || h["cosy-machinecode"] != "fixture-device" {
 		t.Fatal("desktop identity not forwarded")
+	}
+	c.fingerprint.MachineCode = "unsafe\r\n"
+	h, e = c.buildHeaders("/models", "", "application/json", nil)
+	if e != nil || h["cosy-machinecode"] != "" || h["cosy-machinetoken"] != "real-token" {
+		t.Fatal("invalid optional code dropped the valid desktop identity")
 	}
 }
 

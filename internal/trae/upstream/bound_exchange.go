@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -109,8 +110,18 @@ func (c *Client) boundExchangeLocked(a *auth.Auth) error {
 			OAuthHeaders(req)
 			data, err := c.doJSON(req)
 			if err != nil {
+				var fault *Error
+				if errors.As(err, &fault) && fault.Status == http.StatusTooManyRequests {
+					return fault
+				}
+				if errors.As(err, &fault) && (fault.BizCode == 10101 || fault.Status < 500 && refreshRejected([]byte(fault.Msg))) {
+					return expiredRefresh()
+				}
 				lastErr = err
 				continue
+			}
+			if refreshRejected(data) {
+				return expiredRefresh()
 			}
 			token, refreshToken, expiresAt, ok := parseBoundExchange(data)
 			if !ok {
