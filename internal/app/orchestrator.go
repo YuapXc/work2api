@@ -15,6 +15,7 @@ import (
 	"work2api/internal/benchmarks"
 	"work2api/internal/config"
 	"work2api/internal/core/provider"
+	"work2api/internal/croli"
 	"work2api/internal/crypto"
 	"work2api/internal/opencode"
 	"work2api/internal/qoder"
@@ -147,6 +148,11 @@ func (o *Orchestrator) registerRuntimes(dataDir, logLevel string) {
 			panic(err)
 		}
 		oc.BindRegistry(o.runtimes)
+	}
+	if cr, err := croli.New(dataDir, nil); err != nil {
+		log.Printf("Croli 运行时初始化失败（已跳过）: %v", err)
+	} else if err := o.runtimes.Register(cr); err != nil {
+		panic(err)
 	}
 }
 
