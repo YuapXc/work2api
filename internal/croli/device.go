@@ -152,11 +152,10 @@ func (d *deviceIdentity) signedHeaders(apiKey, method, path string, body []byte)
 		return nil, err
 	}
 	return map[string]string{
-		"x-croli-device-id":    d.DeviceID,
-		"x-croli-timestamp":    timestamp,
-		"x-croli-nonce":        nonce,
-		"x-croli-signature":    signature,
-		"x-croli-device-model": d.Model,
+		"x-croli-device-id": d.DeviceID,
+		"x-croli-timestamp": timestamp,
+		"x-croli-nonce":     nonce,
+		"x-croli-signature": signature,
 	}, nil
 }
 
@@ -191,7 +190,7 @@ func (rt *Runtime) registerDevice(ctx context.Context, acct *account) error {
 		"publicKey":   device.PublicKey,
 		"challenge":   challenge,
 		"signature":   signature,
-		"keyStorage":  "file",
+		"keyStorage":  "keychain",
 		"machineHash": device.MachineHash,
 		"deviceName":  device.Name,
 		"deviceModel": device.Model,
