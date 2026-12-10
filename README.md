@@ -1,6 +1,6 @@
 # work2api
 
-将 **WorkBuddy / CodeBuddy、Qoder、OpenCode、国内 Trae IDE / Work-SOLO** 接入同一个 2api 网关，提供 OpenAI Chat、Anthropic Messages 和 OpenAI Responses 兼容接口。
+将 **WorkBuddy / CodeBuddy、Qoder、OpenCode、Croli、国内 Trae IDE / Work-SOLO** 接入同一个 2api 网关，提供 OpenAI Chat、Anthropic Messages 和 OpenAI Responses 兼容接口。
 
 Go 单程序内置管理台与用户门户，使用本地 SQLite，无需外部数据库。各渠道独立配置，不依赖 WorkBuddy 账号启动。
 
