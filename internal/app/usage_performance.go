@@ -41,7 +41,7 @@ func (s *Server) persistUsageTiming(rows *usageTimingRows, t streamwatch.TimingS
 		value.ExecutionMS = &ms
 	}
 	for _, stage := range t.AttemptStages {
-		value.Stages = append(value.Stages, store.UsageAttempt{UpstreamRequestID: stage.UpstreamRequestID, Number: stage.Number, HeaderWaitMS: stage.HeaderWaitMS, HTTPStatus: stage.HTTPStatus, Finished: stage.Finished})
+		value.Stages = append(value.Stages, store.UsageAttempt{UpstreamRequestID: stage.UpstreamRequestID, Number: stage.Number, HeaderWaitMS: stage.HeaderWaitMS, HTTPStatus: stage.HTTPStatus, StreamErrorStatus: stage.StreamErrorStatus, Finished: stage.Finished})
 	}
 	for _, params := range pending {
 		if params.Diagnostics == nil {

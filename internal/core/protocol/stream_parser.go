@@ -31,6 +31,10 @@ type bridgeStreamParser struct {
 	toolNames                map[string]string
 	toolOrder                []string
 	responseArgs             map[string]bool
+	translateResponseCalls   bool
+	peekResponseTools        bool
+	responseCustomCalls      map[string]*responseCustomCall
+	responseCustomIndexes    map[int]*responseCustomCall
 	responseReasoning        map[string]bool
 	responseSummaryParts     map[string]responseSummaryPart
 	captureResponsesTerminal func(map[string]any)
@@ -39,6 +43,11 @@ type bridgeStreamParser struct {
 type responseSummaryPart struct {
 	index          int
 	indexed, added bool
+}
+
+type responseCustomCall struct {
+	key                  string
+	emittedInput, closed bool
 }
 
 func (parser *bridgeStreamParser) Parse(eventName, data string) ([]bridgeStreamEvent, error) {
@@ -190,7 +199,7 @@ func (parser *bridgeStreamParser) parseChatEvent(eventName string, value map[str
 		if stop := jsonutil.StringAt(choice, "finish_reason"); stop != "" {
 			parser.chatFinish = true
 			if isStreamErrorFinish(stop) {
-				events = append(events, bridgeStreamEvent{Kind: "error", Error: jsonutil.FirstString(jsonutil.StringAt(choice, "error", "message"), "upstream Chat stream failed"), ErrorType: "upstream_error"})
+				events = append(events, streamFault(choice, "upstream Chat stream failed", value))
 				continue
 			}
 			for _, key := range parser.toolOrder {
@@ -314,6 +323,21 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 	if parser.captureResponsesEvent != nil {
 		parser.captureResponsesEvent(typeName, value)
 	}
+	if parser.translateResponseCalls {
+		switch typeName {
+		case "response.output_item.added", "response.output_item.done":
+			item := jsonutil.MapAt(value, "item")
+			kind := jsonutil.StringAt(item, "type")
+			if kind == "custom_tool_call" {
+				return parser.translateResponseCall(value, item, typeName)
+			}
+			if clientOnlyResponsesItem(item) {
+				return []bridgeStreamEvent{unsupportedResponsesItem(kind)}
+			}
+		case "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
+			return parser.translateResponseCall(value, nil, typeName)
+		}
+	}
 	switch typeName {
 	case "error":
 		return []bridgeStreamEvent{streamFault(value, "upstream Responses stream error")}
@@ -366,9 +390,12 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 		return []bridgeStreamEvent{{Kind: "reasoning", Text: text}}
 	case "response.output_item.added":
 		item := jsonutil.MapAt(value, "item")
+		if parser.peekResponseTools && jsonutil.StringAt(item, "type") == "custom_tool_call" {
+			return []bridgeStreamEvent{{Kind: "tool_start", ToolID: jsonutil.StringAt(item, "call_id"), ToolName: responsesCallName(item)}}
+		}
 		if jsonutil.StringAt(item, "type") == "function_call" {
 			key := responseToolKey(value, item)
-			parser.rememberTool(key, jsonutil.StringAt(item, "call_id"), jsonutil.StringAt(item, "name"))
+			parser.rememberTool(key, jsonutil.FirstString(jsonutil.StringAt(item, "call_id"), jsonutil.StringAt(item, "id")), responsesCallName(item))
 			if parser.toolNames[key] != "" {
 				parser.tools[key] = true
 				return []bridgeStreamEvent{{Kind: "tool_start", ToolKey: key, ToolID: parser.toolIDs[key], ToolName: parser.toolNames[key]}}
@@ -420,7 +447,7 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 		}
 		if jsonutil.StringAt(item, "type") == "function_call" {
 			key := responseToolKey(value, item)
-			parser.rememberTool(key, jsonutil.StringAt(item, "call_id"), jsonutil.StringAt(item, "name"))
+			parser.rememberTool(key, jsonutil.FirstString(jsonutil.StringAt(item, "call_id"), jsonutil.StringAt(item, "id")), responsesCallName(item))
 			events := make([]bridgeStreamEvent, 0, 2)
 			if !parser.tools[key] {
 				parser.tools[key] = true
@@ -428,6 +455,7 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 			}
 			if !parser.responseArgs[key] {
 				if arguments := jsonutil.StringAt(item, "arguments"); arguments != "" {
+					parser.responseArgs[key] = true
 					events = append(events, bridgeStreamEvent{Kind: "tool_delta", ToolKey: key, Text: arguments})
 				}
 			}
@@ -455,10 +483,39 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 			stop = parser.responsesCompletedStop(response)
 		}
 		events := make([]bridgeStreamEvent, 0, 3)
-		for i, raw := range jsonutil.SliceAt(response, "output") {
+		output := jsonutil.SliceAt(response, "output")
+		known := len(output) == 0
+		for i, raw := range output {
 			item, _ := raw.(map[string]any)
-			if item["type"] == "reasoning" {
+			kind := jsonutil.StringAt(item, "type")
+			if kind == "reasoning" {
 				events = append(events, parser.parseResponses("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": i, "item": item})...)
+			}
+			if !parser.translateResponseCalls {
+				continue
+			}
+			if clientOnlyResponsesItem(item) {
+				return []bridgeStreamEvent{unsupportedResponsesItem(kind)}
+			}
+			switch kind {
+			case "message", "reasoning", "function_call", "custom_tool_call":
+				known = true
+			default:
+				known = known || serverResponsesItem(item)
+			}
+			if kind == "function_call" || kind == "custom_tool_call" {
+				events = append(events, parser.parseResponses("response.output_item.done", map[string]any{"output_index": float64(i), "item": item})...)
+			}
+		}
+		if parser.translateResponseCalls && !known {
+			item, _ := output[0].(map[string]any)
+			return []bridgeStreamEvent{unsupportedResponsesItem(jsonutil.StringAt(item, "type"))}
+		}
+		if parser.translateResponseCalls && stop != "length" && stop != "content_filter" {
+			for _, call := range parser.responseCustomCalls {
+				if !call.closed || parser.toolNames[call.key] == "" {
+					return []bridgeStreamEvent{unsupportedResponsesItem("incomplete custom_tool_call")}
+				}
 			}
 		}
 		if len(usageMap) > 0 {
@@ -468,6 +525,93 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 		return append(events, bridgeStreamEvent{Kind: "finish", Stop: stop}, bridgeStreamEvent{Kind: "done"})
 	}
 	return nil
+}
+
+func clientOnlyResponsesItem(item map[string]any) bool {
+	switch jsonutil.StringAt(item, "type") {
+	case "local_shell_call", "shell_call", "apply_patch_call", "computer_call", "mcp_approval_request":
+		return true
+	case "tool_search_call":
+		return !serverResponsesItem(item)
+	}
+	return false
+}
+
+func unsupportedResponsesItem(kind string) bridgeStreamEvent {
+	return bridgeStreamEvent{Kind: "error", ErrorType: "upstream_error", ErrorStatus: 502,
+		Error: fmt.Sprintf("Responses output item %q cannot be delivered in the requested protocol", kind)}
+}
+
+func (parser *bridgeStreamParser) translateResponseCall(event, item map[string]any, kind string) []bridgeStreamEvent {
+	if parser.responseCustomCalls == nil {
+		parser.responseCustomCalls = map[string]*responseCustomCall{}
+		parser.responseCustomIndexes = map[int]*responseCustomCall{}
+	}
+	key := responseToolKey(event, item)
+	index, indexed := event["output_index"].(float64)
+	call := parser.responseCustomCalls[key]
+	if call == nil && indexed && kind != "response.output_item.added" {
+		call = parser.responseCustomIndexes[int(index)]
+	}
+	if call == nil && item == nil && !indexed && jsonutil.StringAt(event, "item_id") == "" {
+		for _, candidate := range parser.responseCustomCalls {
+			if !candidate.closed {
+				if call != nil && call != candidate {
+					return []bridgeStreamEvent{unsupportedResponsesItem("ambiguous custom_tool_call input")}
+				}
+				call = candidate
+			}
+		}
+	}
+	if call == nil {
+		call = &responseCustomCall{key: "custom:" + key}
+	}
+	parser.responseCustomCalls[key] = call
+	if indexed {
+		parser.responseCustomIndexes[int(index)] = call
+	}
+	key = call.key
+	var events []bridgeStreamEvent
+	if item != nil {
+		parser.rememberTool(key, jsonutil.FirstString(jsonutil.StringAt(item, "call_id"), jsonutil.StringAt(item, "id")), responsesCallName(item))
+		if !parser.tools[key] && parser.toolNames[key] != "" {
+			parser.tools[key] = true
+			events = append(events, bridgeStreamEvent{Kind: "tool_start", ToolKey: key, ToolID: parser.toolIDs[key], ToolName: parser.toolNames[key]})
+		}
+	}
+	if call.closed {
+		return events
+	}
+	args := ""
+	switch kind {
+	case "response.custom_tool_call_input.delta":
+		value := jsonutil.StringAt(event, "delta")
+		if value == "" {
+			return events
+		}
+		encoded, _ := json.Marshal(value)
+		if !call.emittedInput {
+			args = `{"input":"`
+		}
+		args += string(encoded[1 : len(encoded)-1])
+		call.emittedInput = true
+	case "response.custom_tool_call_input.done", "response.output_item.done":
+		if call.emittedInput {
+			args = `"}`
+		} else {
+			input := jsonutil.StringAt(event, "input")
+			if item != nil {
+				input = jsonutil.StringAt(item, "input")
+			}
+			encoded, _ := json.Marshal(map[string]string{"input": input})
+			args = string(encoded)
+		}
+		call.closed = true
+	}
+	if args != "" {
+		events = append(events, bridgeStreamEvent{Kind: "tool_delta", ToolKey: key, ToolID: parser.toolIDs[key], ToolName: parser.toolNames[key], Text: args})
+	}
+	return events
 }
 
 // responsesCompletedStop decides how a finished Responses turn is reported
@@ -480,7 +624,7 @@ func (parser *bridgeStreamParser) responsesCompletedStop(response map[string]any
 	for _, raw := range jsonutil.SliceAt(response, "output") {
 		item, _ := raw.(map[string]any)
 		kind := jsonutil.StringAt(item, "type")
-		if kind == "function_call" || (kind == "custom_tool_call" && parser.captureResponsesTerminal != nil) {
+		if kind == "function_call" || (kind == "custom_tool_call" && (parser.captureResponsesTerminal != nil || parser.translateResponseCalls)) {
 			return "tool_calls"
 		}
 	}

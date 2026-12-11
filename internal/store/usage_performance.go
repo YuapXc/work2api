@@ -5,6 +5,7 @@ type UsageAttempt struct {
 	Number            int    `json:"number"`
 	HeaderWaitMS      int64  `json:"header_wait_ms"`
 	HTTPStatus        int    `json:"http_status"`
+	StreamErrorStatus int    `json:"stream_error_status,omitempty"`
 	Finished          bool   `json:"headers_finished"`
 }
 

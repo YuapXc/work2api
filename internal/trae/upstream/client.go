@@ -254,13 +254,19 @@ func (c *Client) readJSONLimit(req *http.Request, limit int64) (json.RawMessage,
 func (c *Client) RefreshToken(a *auth.Auth) error {
 	a.Lock()
 	defer a.Unlock()
+	if a.RefreshRefused {
+		return expiredRefresh()
+	}
 	return c.refreshLocked(a)
 }
 func (c *Client) RefreshTokenIfNeeded(a *auth.Auth, skew time.Duration) (bool, error) {
 	a.Lock()
 	defer a.Unlock()
-	if !a.NeedsRefreshLocked(skew) && !auth.IssuedTooLongLocked(a.AccessToken) {
+	if !a.NeedsRefreshLocked(skew) && !auth.IssuedTooLongLocked(a.AccessToken) && !a.RefreshExpiryDueLocked() {
 		return false, nil
+	}
+	if a.RefreshRefused {
+		return false, expiredRefresh()
 	}
 	if err := c.refreshLocked(a); err != nil {
 		return false, err
@@ -334,9 +340,7 @@ func (c *Client) refreshLocked(a *auth.Auth) error {
 	}
 	log.Printf("exchange refresh: uid=%s variant=%q client=%s", a.UID, a.Variant, lineageClient)
 	a.AccessToken = resp.Result.Token
-	if resp.Result.RefreshToken != "" {
-		a.RefreshToken = resp.Result.RefreshToken
-	}
+	a.ApplyRefreshExpiryLocked(resp.Result.RefreshToken, resp.Result.RefreshExpireAt)
 	if resp.Result.TokenExpireAt > 0 {
 		a.ExpiresAt = normalizeExpiresAt(resp.Result.TokenExpireAt)
 	} else if resp.Result.TokenExpireDuration > 0 {

@@ -457,6 +457,67 @@ func TestQueuedRequestsAcrossPublicProtocols(t *testing.T) {
 	}
 }
 
+func TestAllowancePaidConfirmationIsExplicitAndLocal(t *testing.T) {
+	for _, tc := range []struct {
+		name, body                        string
+		enabled, stream, output, rejected bool
+		wantSends                         int32
+		wantStatus                        int
+	}{
+		{"off", `{"code":146,"message":"Daily allowance exhausted"}`, false, false, false, false, 1, 429},
+		{"enabled", `{"code":"145","message":"Free usage limit reached"}`, true, false, false, false, 2, 0},
+		{"stream", `{"code":146,"message":"Daily allowance exhausted"}`, true, true, false, false, 2, 0},
+		{"second refusal", `{"code":146,"message":"Daily allowance exhausted"}`, true, false, false, true, 2, 429},
+		{"plain text", "User quota exhausted", true, false, false, false, 1, 429},
+		{"pack warning", `{"code":147,"message":"Daily allowance exhausted"}`, true, false, false, false, 1, 429},
+		{"diagnostic", `{"code":146,"message":"Daily allowance exhausted"}`, true, false, false, false, 1, 429},
+		{"signed out", `{"code":105,"message":"Daily allowance exhausted"}`, true, false, false, false, 1, 403},
+		{"after output", `{"code":146,"message":"Daily allowance exhausted"}`, true, true, true, false, 1, 429},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sends atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := sends.Add(1)
+				if got := r.Header.Get("Cosy-Paid-Confirmed"); (n == 2 && got != "true") || (n != 2 && got != "") {
+					t.Errorf("request %d carried confirmation %q", n, got)
+				}
+				emit := func(status int, raw string) {
+					frame, _ := json.Marshal(map[string]any{"statusCodeValue": status, "body": raw})
+					fmt.Fprintf(w, "data: %s\n\n", frame)
+				}
+				if n == 2 && !tc.rejected {
+					emit(200, `{"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}`)
+					fmt.Fprint(w, "data: [DONE]\n\n")
+					return
+				}
+				if tc.stream {
+					if tc.output {
+						emit(200, `{"choices":[{"delta":{"content":"partial"}}]}`)
+					}
+					emit(403, tc.body)
+					return
+				}
+				w.WriteHeader(403)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer server.Close()
+			sess, err := cosy.NewSession(cosy.AuthIdentity{Uid: "fixture", UserType: "personal_standard"}, "fixture", "fixture", "fixture")
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := &Bridge{sess: sess, client: NewBearerClient(sess), templateBase: map[string]any{}, chatStreamURL: server.URL}
+			ctx := WithContinueWithCredits(t.Context(), func() bool { return tc.enabled })
+			if tc.name == "diagnostic" {
+				ctx = provider.WithInvocation(ctx, provider.Invocation{Diagnostic: true})
+			}
+			err = b.CallQoderWithOpts(ctx, "codex", nil, "qfmodel", nil, CallOpts{Stream: true}, func(Delta) {})
+			if sends.Load() != tc.wantSends || tc.wantStatus == 0 && err != nil || tc.wantStatus != 0 && ErrorStatus(err) != tc.wantStatus {
+				t.Fatal(sends.Load(), err, ErrorStatus(err))
+			}
+		})
+	}
+}
+
 func TestQuota112AcrossErrorEnvelopes(t *testing.T) {
 	for _, code := range []string{`112`, `"112"`} {
 		raw := `{"code":` + code + `,"message":"quota exhausted","pricingUrl":"https://example.invalid/pricing"}`

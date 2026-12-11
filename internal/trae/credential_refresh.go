@@ -12,9 +12,10 @@ import (
 )
 
 type credentialFlight struct {
-	done      chan struct{}
-	err       error
-	refreshed bool
+	keptAccess bool
+	done       chan struct{}
+	err        error
+	refreshed  bool
 }
 
 var errRefreshInterrupted = errors.New("credential refresh leader canceled")
@@ -46,13 +47,16 @@ func (r *Runtime) refreshCredentials(ctx context.Context, a *auth.Auth, force bo
 	}
 }
 
-func (r *Runtime) waitCredential(ctx context.Context, active *credentialFlight) error {
+func (r *Runtime) waitCredential(ctx context.Context, active *credentialFlight, force bool) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-active.done:
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if force && active.keptAccess {
+			return errRefreshInterrupted
 		}
 		if errors.Is(active.err, context.Canceled) || errors.Is(active.err, context.DeadlineExceeded) {
 			if active.refreshed {
@@ -81,14 +85,14 @@ func (r *Runtime) refreshCredentialsOnce(ctx context.Context, a *auth.Auth, forc
 		return errors.New("Trae 账号授权已变更，请重试")
 	}
 	if active != nil {
-		return r.waitCredential(ctx, active)
+		return r.waitCredential(ctx, active, force)
 	}
 	for !a.TryRLock() {
 		r.mu.Lock()
 		active = r.credentialFlights[a]
 		r.mu.Unlock()
 		if active != nil {
-			return r.waitCredential(ctx, active)
+			return r.waitCredential(ctx, active, force)
 		}
 		select {
 		case <-ctx.Done():
@@ -98,7 +102,10 @@ func (r *Runtime) refreshCredentialsOnce(ctx context.Context, a *auth.Auth, forc
 	}
 	refreshable := a.RefreshToken != ""
 	expired := a.ExpiresAt > 0 && time.Now().Unix() >= a.ExpiresAt
-	needed := refreshable && (a.NeedsRefreshLocked(10*time.Minute) || auth.IssuedTooLongLocked(a.AccessToken))
+	dueAccess := a.NeedsRefreshLocked(10*time.Minute) || auth.IssuedTooLongLocked(a.AccessToken)
+	dueRefresh := a.RefreshExpiryDueLocked()
+	early := !force && dueRefresh && !dueAccess
+	needed := refreshable && (dueAccess || dueRefresh)
 	a.RUnlock()
 	if !refreshable {
 		if expired {
@@ -112,7 +119,7 @@ func (r *Runtime) refreshCredentialsOnce(ctx context.Context, a *auth.Auth, forc
 	r.mu.Lock()
 	if active = r.credentialFlights[a]; active != nil {
 		r.mu.Unlock()
-		return r.waitCredential(ctx, active)
+		return r.waitCredential(ctx, active, force)
 	}
 	if r.credentialFlights == nil {
 		r.credentialFlights = map[*auth.Auth]*credentialFlight{}
@@ -167,6 +174,18 @@ func (r *Runtime) refreshCredentialsOnce(ctx context.Context, a *auth.Auth, forc
 		if errors.As(err, &remote) && (remote.Status == 401 || remote.Status == 403) && r.adoptTraeRenewal(ctx, id, a) {
 			flight.refreshed = true
 			return ctx.Err()
+		}
+		if early {
+			a.Lock()
+			validAccess := a.ExpiresAt > time.Now().Unix()
+			if validAccess && remote != nil && remote.Status == 401 {
+				a.RefreshRefused = true
+			}
+			a.Unlock()
+			if validAccess {
+				flight.keptAccess = true
+				return ctx.Err()
+			}
 		}
 		return &credentialRefreshError{cause: err}
 	}
@@ -240,6 +259,7 @@ func (r *Runtime) adoptTraeRenewal(ctx context.Context, id string, a *auth.Auth)
 			next.DeviceID == a.DeviceID && next.AccessToken != a.AccessToken && next.RefreshToken != ""
 		if match {
 			a.AccessToken, a.RefreshToken, a.ExpiresAt = next.AccessToken, next.RefreshToken, next.ExpiresAt
+			a.RefreshExpiresAt, a.RefreshLead, a.RefreshEndSettled, a.RefreshRefused = next.RefreshExpiresAt, next.RefreshLead, next.RefreshEndSettled, false
 			a.DevicePrivateKey, a.DevicePublicKey = next.DevicePrivateKey, next.DevicePublicKey
 		}
 		a.Unlock()

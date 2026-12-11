@@ -74,14 +74,15 @@ func TranscodeStreamWithRewrite(ctx context.Context, w http.ResponseWriter, read
 		return Usage{}, false, fmt.Errorf("response writer does not support streaming")
 	}
 	parser := &bridgeStreamParser{
-		generationCtx:     ctx,
-		rewrite:           rewrite,
-		protocol:          from,
-		tools:             map[string]bool{},
-		toolIDs:           map[string]string{},
-		toolNames:         map[string]string{},
-		responseArgs:      map[string]bool{},
-		responseReasoning: map[string]bool{},
+		generationCtx:          ctx,
+		rewrite:                rewrite,
+		protocol:               from,
+		translateResponseCalls: from == Responses && to != Responses,
+		tools:                  map[string]bool{},
+		toolIDs:                map[string]string{},
+		toolNames:              map[string]string{},
+		responseArgs:           map[string]bool{},
+		responseReasoning:      map[string]bool{},
 	}
 	emitter := newBridgeStreamEmitter(w, w, to, model)
 	termination := streamOpen
@@ -100,6 +101,7 @@ func TranscodeStreamWithRewrite(ctx context.Context, w http.ResponseWriter, read
 				termination = streamNormalTermination
 			case "error":
 				termination = streamErrorTermination
+				streamwatch.StreamError(ctx, event.ErrorStatus)
 			}
 			if err := emitter.Emit(event); err != nil {
 				// The whole frame was parsed even if delivering its delta failed.
@@ -451,6 +453,9 @@ func (observer *streamUsageObserver) consume(frame []byte) {
 			case "error":
 				observer.error = true
 				observer.empty = event.ErrorType == "empty_response"
+				if observer.parser.generationCtx != nil {
+					streamwatch.StreamError(observer.parser.generationCtx, event.ErrorStatus)
+				}
 			}
 			if event.Usage != nil {
 				observer.reported = true

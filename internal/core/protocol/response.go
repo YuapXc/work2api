@@ -93,15 +93,22 @@ func decodeBridgeResponse(protocol Protocol, input map[string]any) (bridgeRespon
 					return response, err
 				}
 				response.Text += text
-			case "function_call":
+			case "function_call", "custom_tool_call":
+				name, arguments := responsesCallName(item), jsonutil.StringAt(item, "arguments")
+				if item["type"] == "custom_tool_call" {
+					args, _ := json.Marshal(map[string]string{"input": jsonutil.StringAt(item, "input")})
+					arguments = string(args)
+				}
 				response.Tools = append(response.Tools, bridgeBlock{
 					Kind:          "tool_call",
 					ID:            jsonutil.FirstString(jsonutil.StringAt(item, "call_id"), jsonutil.StringAt(item, "id")),
-					Name:          jsonutil.StringAt(item, "name"),
-					ArgumentsJSON: jsonutil.StringAt(item, "arguments"),
+					Name:          name,
+					ArgumentsJSON: arguments,
 				})
 			default:
-				return response, fmt.Errorf("Responses response has unsupported output item type %q", jsonutil.StringAt(item, "type"))
+				if !serverResponsesItem(item) {
+					return response, fmt.Errorf("Responses response has unsupported output item type %q", jsonutil.StringAt(item, "type"))
+				}
 			}
 		}
 		response.Stop = "stop"
@@ -140,6 +147,26 @@ func decodeBridgeResponse(protocol Protocol, input map[string]any) (bridgeRespon
 		return response, fmt.Errorf("unsupported response protocol %q", protocol)
 	}
 	return response, nil
+}
+
+func responsesCallName(item map[string]any) string {
+	name := jsonutil.StringAt(item, "name")
+	if namespace := jsonutil.StringAt(item, "namespace"); namespace != "" && name != "" {
+		return namespace + "__" + name
+	}
+	return name
+}
+
+func serverResponsesItem(item map[string]any) bool {
+	switch jsonutil.StringAt(item, "type") {
+	case "web_search_call", "tool_search_output", "file_search_call", "code_interpreter_call", "image_generation_call",
+		"mcp_call", "mcp_list_tools", "x_search_call", "compaction":
+		return true
+	case "tool_search_call":
+		return jsonutil.StringAt(item, "execution") == "server"
+	default:
+		return false
+	}
 }
 
 func encodeBridgeResponse(protocol Protocol, response bridgeResponse) map[string]any {

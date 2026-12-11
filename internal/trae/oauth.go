@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	"work2api/internal/trae/auth"
@@ -26,6 +27,7 @@ type loginState struct {
 	Listener                                     net.Listener
 	Code                                         string
 	RefreshToken                                 string
+	RefreshExpiresAt                             int64
 	EnterpriseConsole                            bool
 	Account                                      map[string]any
 	Busy                                         bool
@@ -224,7 +226,7 @@ func (r *Runtime) captureCallback(id, callback string, ownerID int64) error {
 			}
 		}
 	}
-	refresh := callbackRefreshToken(query)
+	refresh, refreshExpiry := callbackRefreshToken(query)
 	if code == "" && refresh == "" || len(code) > 8192 || len(refresh) > 32768 {
 		return errors.New("回调缺少授权码")
 	}
@@ -256,10 +258,20 @@ func (r *Runtime) captureCallback(id, callback string, ownerID int64) error {
 	}
 	state.Code = code
 	state.RefreshToken = refresh
+	state.RefreshExpiresAt = refreshExpiry
 	return nil
 }
 
-func callbackRefreshToken(query url.Values) string {
+func callbackRefreshToken(query url.Values) (string, int64) {
+	expiry, _ := strconv.ParseInt(query.Get("refreshExpireAt"), 10, 64)
+	namedExpiry := func(doc map[string]any) int64 {
+		for _, key := range []string{"RefreshExpireAt", "refreshExpireAt"} {
+			if value := int64(number(doc[key])); value > 0 {
+				return value
+			}
+		}
+		return expiry
+	}
 	for _, key := range []string{"credential", "userJwt"} {
 		blob := query.Get(key)
 		if len(blob) > 65536 {
@@ -273,32 +285,32 @@ func callbackRefreshToken(query url.Values) string {
 		}
 		if nested, ok := document["userJwt"].(map[string]any); ok {
 			if token := text(nested["RefreshToken"]); token != "" {
-				return token
+				return token, namedExpiry(nested)
 			}
 		}
 		for _, name := range []string{"RefreshToken", "refreshToken", "refresh_token"} {
 			if token := text(document[name]); token != "" {
-				return token
+				return token, namedExpiry(document)
 			}
 		}
 		if key == "credential" {
 			inner, _ := url.ParseQuery(blob)
 			if token := inner.Get("refreshToken"); token != "" {
-				return token
+				return token, expiry
 			}
 			if json.Unmarshal([]byte(inner.Get("userJwt")), &document) == nil {
 				if token := text(document["RefreshToken"]); token != "" {
-					return token
+					return token, namedExpiry(document)
 				}
 			}
 		}
 	}
 	for _, name := range []string{"refreshToken", "refresh_token", "RefreshToken", "refresh-token"} {
 		if token := query.Get(name); token != "" {
-			return token
+			return token, expiry
 		}
 	}
-	return ""
+	return "", 0
 }
 func (r *Runtime) OAuthComplete(id, callback string) error { return r.captureCallback(id, callback, 0) }
 func (r *Runtime) CompleteOwnedLogin(id, callback string, userID int64) error {
@@ -348,10 +360,11 @@ func (r *Runtime) pollLogin(id string, ownerID int64) (map[string]any, error) {
 	var err error
 	if state.RefreshToken != "" {
 		identity := &auth.Auth{RefreshToken: state.RefreshToken, Variant: state.Product, Domain: "trae.cn", APIHost: upstream.OAuthHost, MachineID: state.Machine, DeviceID: state.Device}
+		identity.ApplyRefreshExpiryLocked("", state.RefreshExpiresAt)
 		if err = r.client(ctx).RefreshToken(identity); err != nil {
 			return nil, errors.New("Trae 登录态交换失败，请重新授权")
 		}
-		raw, _ = json.Marshal(map[string]any{"accessToken": identity.AccessToken, "refreshToken": identity.RefreshToken, "expiresAt": identity.ExpiresAt, "domain": "trae.cn", "variant": state.Product, "enterpriseConsole": state.EnterpriseConsole, "machineId": state.Machine, "deviceId": state.Device})
+		raw, _ = json.Marshal(map[string]any{"accessToken": identity.AccessToken, "refreshToken": identity.RefreshToken, "expiresAt": identity.ExpiresAt, "refreshExpiresAt": identity.RefreshExpiresAt, "refreshLead": identity.RefreshLead, "refreshEndSettled": identity.RefreshEndSettled, "domain": "trae.cn", "variant": state.Product, "enterpriseConsole": state.EnterpriseConsole, "machineId": state.Machine, "deviceId": state.Device})
 	} else {
 		public, private, err := auth.GenerateDeviceKeyPair()
 		if err != nil {
@@ -368,8 +381,8 @@ func (r *Runtime) pollLogin(id string, ownerID int64) (map[string]any, error) {
 		defer response.Body.Close()
 		var document struct {
 			Result struct {
-				Token, RefreshToken                string
-				TokenExpireAt, TokenExpireDuration int64
+				Token, RefreshToken                                 string
+				TokenExpireAt, TokenExpireDuration, RefreshExpireAt int64
 			}
 		}
 		if response.StatusCode != 200 || json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&document) != nil || document.Result.Token == "" {
@@ -382,7 +395,11 @@ func (r *Runtime) pollLogin(id string, ownerID int64) (map[string]any, error) {
 		if expiry == 0 {
 			expiry = time.Now().Unix() + document.Result.TokenExpireDuration
 		}
-		raw, _ = json.Marshal(map[string]any{"accessToken": document.Result.Token, "refreshToken": document.Result.RefreshToken, "expiresAt": expiry, "domain": "trae.cn", "variant": state.Product, "enterpriseConsole": state.EnterpriseConsole, "machineId": state.Machine, "deviceId": state.Device, "devicePublicKey": public, "devicePrivateKey": private})
+		refreshExpiry := document.Result.RefreshExpireAt
+		if refreshExpiry == 0 {
+			refreshExpiry = state.RefreshExpiresAt
+		}
+		raw, _ = json.Marshal(map[string]any{"accessToken": document.Result.Token, "refreshToken": document.Result.RefreshToken, "expiresAt": expiry, "refreshExpiresAt": refreshExpiry, "domain": "trae.cn", "variant": state.Product, "enterpriseConsole": state.EnterpriseConsole, "machineId": state.Machine, "deviceId": state.Device, "devicePublicKey": public, "devicePrivateKey": private})
 	}
 	var account map[string]any
 	if ownerID > 0 {

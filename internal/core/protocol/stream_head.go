@@ -22,7 +22,7 @@ func (e *StreamHeadError) Error() string { return "upstream rejected stream befo
 // ReadStreamHead retains all prefix bytes and waits for an answer or a true
 // terminal event. It imposes no new time limit; the caller owns cancellation.
 func ReadStreamHead(reader *bufio.Reader, from Protocol) ([]byte, error) {
-	parser := &bridgeStreamParser{protocol: from, tools: map[string]bool{}, toolIDs: map[string]string{}, toolNames: map[string]string{}, responseArgs: map[string]bool{}, responseReasoning: map[string]bool{}}
+	parser := &bridgeStreamParser{protocol: from, peekResponseTools: true, tools: map[string]bool{}, toolIDs: map[string]string{}, toolNames: map[string]string{}, responseArgs: map[string]bool{}, responseReasoning: map[string]bool{}}
 	var prefix, line []byte
 	var event string
 	var data []string

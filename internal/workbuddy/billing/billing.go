@@ -95,6 +95,7 @@ func withBillingIdentity(h map[string]string) map[string]string {
 		out[k] = v
 	}
 	out["User-Agent"] = browserUA
+	delete(out, "X-Private-Data")
 	profiles.ApplyBillingIdentity(out)
 	return out
 }

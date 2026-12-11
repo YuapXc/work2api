@@ -39,6 +39,10 @@ type Auth struct {
 	AccessToken       string // Cloud-IDE-JWT 头用
 	RefreshToken      string // 每次 ExchangeToken 轮换
 	ExpiresAt         int64  // Unix 秒（accessToken 过期时刻）
+	RefreshExpiresAt  int64
+	RefreshLead       int64
+	RefreshEndSettled bool
+	RefreshRefused    bool
 	Domain            string // "trae.cn"
 	APIHost           string // "https://api.trae.com.cn"（ExchangeToken host）
 	MachineID         string // x-machine-id
@@ -79,6 +83,38 @@ func (a *Auth) NeedsRefreshLocked(within time.Duration) bool {
 		return true
 	}
 	return time.Now().Add(within).Unix() >= a.ExpiresAt
+}
+
+func (a *Auth) RefreshExpiryDueLocked() bool {
+	lead := a.RefreshLead
+	if lead <= 0 || lead > 86400 {
+		lead = 86400
+	}
+	return !a.RefreshEndSettled && !a.RefreshRefused && a.RefreshExpiresAt > 0 &&
+		a.RefreshExpiresAt-time.Now().Unix() <= lead
+}
+
+func (a *Auth) ApplyRefreshExpiryLocked(token string, expiry int64) {
+	now := time.Now().Unix()
+	if expiry > 1e12 {
+		expiry /= 1000
+	}
+	if expiry <= now {
+		expiry = 0
+	}
+	same := token == "" || token == a.RefreshToken
+	if expiry > 0 {
+		a.RefreshEndSettled = same && expiry <= a.RefreshExpiresAt
+		a.RefreshExpiresAt, a.RefreshLead = expiry, min(86400, max(1, (expiry-now)/2))
+	} else if !same {
+		a.RefreshExpiresAt, a.RefreshLead, a.RefreshEndSettled = 0, 0, false
+	} else {
+		a.RefreshEndSettled = a.RefreshExpiresAt > 0
+	}
+	if token != "" {
+		a.RefreshToken = token
+	}
+	a.RefreshRefused = false
 }
 func parseNested(raw []byte) (*Auth, error) {
 	var n struct {
@@ -191,6 +227,15 @@ func Parse(raw []byte) (*Auth, error) {
 	if v, ok := node["consoleChat"].(bool); ok {
 		a.ConsoleChat = &v
 	}
+	expiry, _ := node["refreshExpiresAt"].(float64)
+	if _, exists := node["refreshExpiresAt"]; !exists {
+		expiry, _ = node["refreshExpireAt"].(float64)
+	}
+	a.ApplyRefreshExpiryLocked("", int64(expiry))
+	if v, ok := node["refreshLead"].(float64); ok && v >= 1 && v <= 86400 && a.RefreshExpiresAt > 0 {
+		a.RefreshLead = int64(v)
+	}
+	a.RefreshEndSettled = a.RefreshExpiresAt > 0 && node["refreshEndSettled"] == true
 	return a, nil
 }
 func (a *Auth) SaveAtomic() error {
@@ -206,6 +251,9 @@ func (a *Auth) saveAtomicLocked() error {
 		"accessToken":       a.AccessToken,
 		"refreshToken":      a.RefreshToken,
 		"expiresAt":         a.ExpiresAt,
+		"refreshExpiresAt":  a.RefreshExpiresAt,
+		"refreshLead":       a.RefreshLead,
+		"refreshEndSettled": a.RefreshEndSettled,
 		"domain":            a.Domain,
 		"apiHost":           a.APIHost,
 		"enterpriseConsole": a.EnterpriseConsole,

@@ -1645,6 +1645,83 @@ func TestResponsesSummaryParagraphsInCrossProtocolReplies(t *testing.T) {
 	}
 }
 
+func TestTranslatedResponsesCustomCallInput(t *testing.T) {
+	a := `{"type":"custom_tool_call","id":"a","call_id":"call_a","namespace":"sample","name":"first","input":"line\n\u4e2d"}`
+	b := `{"type":"custom_tool_call","id":"b","call_id":"call_b","name":"second","input":"quote \""}`
+	var wire strings.Builder
+	for _, frame := range []string{
+		`{"type":"response.output_item.added","output_index":0,"item":` + a + `}`,
+		`{"type":"response.output_item.added","output_index":1,"item":` + b + `}`,
+		`{"type":"response.custom_tool_call_input.delta","item_id":"b","delta":"quote "}`,
+		`{"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"different","delta":"line\n"}`,
+		`{"type":"response.custom_tool_call_input.delta","item_id":"b","delta":"\""}`,
+		`{"type":"response.custom_tool_call_input.delta","item_id":"a","delta":"中"}`,
+		`{"type":"response.custom_tool_call_input.done","item_id":"b","input":"quote \""}`,
+		`{"type":"response.output_item.done","output_index":0,"item":` + a + `}`,
+		`{"type":"response.completed","response":{"status":"completed","output":[` + a + "," + b + `]}}`,
+	} {
+		wire.WriteString("data: " + frame + "\n\n")
+	}
+	w := httptest.NewRecorder()
+	if _, _, err := TranscodeStream(t.Context(), w, strings.NewReader(wire.String()), Responses, Chat, "model"); err != nil {
+		t.Fatal(err, w.Body.String())
+	}
+	streamed, err := CollapseStream(strings.NewReader(w.Body.String()), Chat, "model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole, err := ConvertResponse(Responses, Chat, []byte(`{"status":"completed","output":[`+a+","+b+`]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range [][]byte{streamed, whole} {
+		var doc struct {
+			Choices []struct {
+				Finish  string `json:"finish_reason"`
+				Message struct {
+					Tools []struct {
+						ID       string
+						Function struct{ Name, Arguments string }
+					} `json:"tool_calls"`
+				}
+			}
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Choices) != 1 || doc.Choices[0].Finish != "tool_calls" {
+			t.Fatal(string(raw), err)
+		}
+		calls := doc.Choices[0].Message.Tools
+		if len(calls) != 2 {
+			t.Fatal(string(raw))
+		}
+		if calls[0].ID == "call_b" {
+			calls[0], calls[1] = calls[1], calls[0]
+		}
+		if calls[0].ID != "call_a" || calls[1].ID != "call_b" || calls[0].Function.Name != "sample__first" || calls[1].Function.Name != "second" ||
+			calls[0].Function.Arguments != `{"input":"line\n中"}` || calls[1].Function.Arguments != `{"input":"quote \""}` {
+			t.Fatal(string(raw))
+		}
+	}
+	refusal := "data: " + `{"type":"response.completed","response":{"output":[{"type":"shell_call"}]}}` + "\n\n"
+	w = httptest.NewRecorder()
+	if _, _, err := TranscodeStream(t.Context(), w, strings.NewReader(refusal), Responses, Chat, "m"); err == nil || strings.Contains(w.Body.String(), `"finish_reason":"stop"`) {
+		t.Fatal(w.Body.String(), err)
+	}
+}
+
+func TestRelayedStreamRecordsLateRateLimit(t *testing.T) {
+	ctx, timing := streamwatch.WithTiming(t.Context())
+	streamwatch.StartAttempt(ctx)
+	streamwatch.AttemptHeaders(ctx, 200)
+	frame := "data: " + `{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"busy"}}}` + "\n\n"
+	w := httptest.NewRecorder()
+	_, _, err := ForwardStream(ctx, w, strings.NewReader(frame), Responses, "model")
+	snapshot := timing.Snapshot()
+	if err == nil || w.Code != 200 || w.Body.String() != frame || snapshot.StreamErrorStatus != 429 || snapshot.Upstream429 != 1 ||
+		len(snapshot.AttemptStages) != 1 || snapshot.AttemptStages[0].HTTPStatus != 200 || snapshot.AttemptStages[0].StreamErrorStatus != 429 {
+		t.Fatal(err, w.Code, w.Body.String(), snapshot)
+	}
+}
+
 func TestTranslatedStreamPreservesErrorCodeAndStatus(t *testing.T) {
 	for _, sample := range []struct {
 		from   Protocol

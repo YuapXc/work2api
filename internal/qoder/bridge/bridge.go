@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 	"work2api/internal/core/protocol"
+	"work2api/internal/core/provider"
 	"work2api/internal/qoder/cosy"
 
 	"work2api/internal/qoder/account"
@@ -632,6 +634,11 @@ func (b *Bridge) CallQoderWithOpts(ctx context.Context, agent string, messages [
 type AccountFallback func(context.Context, string, error) (*Bridge, error)
 type accountFallbackKey struct{}
 type resolvedModelKey struct{}
+type continueWithCreditsKey struct{}
+
+func WithContinueWithCredits(ctx context.Context, enabled func() bool) context.Context {
+	return context.WithValue(ctx, continueWithCreditsKey{}, enabled)
+}
 
 func WithResolvedModel(ctx context.Context, model string) context.Context {
 	return context.WithValue(ctx, resolvedModelKey{}, model)
@@ -792,16 +799,17 @@ func (b *Bridge) callQoderWithOpts(ctx context.Context, messages []interface{}, 
 			go b.finishQueue(qurl, model, StrVal(body, "request_set_id"), began)
 		}
 	}()
-	queuedResume := false
+	resume, paid := false, false
+	streamHeaders := extra
 	for attempt := 0; attempt <= TransientMaxRetries; attempt++ {
-		if attempt > 0 && !queuedResume {
+		if attempt > 0 && !resume {
 			if serr := sleepCtx(ctx, RetryBackoff(attempt)); serr != nil {
 				return lastErr
 			}
 			logger.Info("reopen upstream after in-stream error (try %d/%d): %v",
 				attempt+1, TransientMaxRetries+1, lastErr)
 		}
-		queuedResume = false
+		resume = false
 		if check, _ := ctx.Value(queueCheckKey{}).(func(context.Context) error); check != nil {
 			if err := check(ctx); err != nil {
 				return err
@@ -816,7 +824,7 @@ func (b *Bridge) callQoderWithOpts(ctx context.Context, messages []interface{}, 
 			onDelta(d)
 		}
 		dispatch := deltaDispatcher(onDeltaWrapped, &upstreamErr)
-		streamErr := b.client.openStreamLines(ctx, qurl, body, extra, dispatch)
+		streamErr := b.client.openStreamLines(ctx, qurl, body, streamHeaders, dispatch)
 		if streamErr == nil && upstreamErr == nil {
 			dispatch("data: [DONE]")
 		}
@@ -836,6 +844,23 @@ func (b *Bridge) callQoderWithOpts(ctx context.Context, messages []interface{}, 
 			lastErr = upstreamErr
 		} else {
 			lastErr = streamErr
+		}
+		var allowance *UpstreamError
+		if errors.As(lastErr, &allowance) && allowance.allowanceCode != "" {
+			if upstreamErr == nil {
+				streamwatch.AttemptResult(ctx, 429)
+			}
+			enabled, _ := ctx.Value(continueWithCreditsKey{}).(func() bool)
+			if !emitted && !paid && attempt < TransientMaxRetries && ctx.Err() == nil {
+				if enabled != nil && !provider.CurrentInvocation(ctx).Diagnostic && enabled() {
+					streamHeaders = maps.Clone(extra)
+					streamHeaders["Cosy-Paid-Confirmed"] = "true"
+					paid, resume = true, true
+					continue
+				}
+				allowance.Message += "。如需消耗 Credits 继续，请由管理员开启对应设置"
+			}
+			return lastErr
 		}
 		if _, queued := queuedFailure(lastErr); queued {
 			leased = true
@@ -858,7 +883,7 @@ func (b *Bridge) callQoderWithOpts(ctx context.Context, messages []interface{}, 
 					return err
 				}
 				if ready {
-					queuedResume = true
+					resume = true
 					continue
 				}
 			}

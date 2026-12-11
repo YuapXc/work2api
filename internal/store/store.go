@@ -86,6 +86,8 @@ var DefaultSettings = map[string]string{
 	"alert_threshold_percent":    "20",
 	"alert_expiry_days":          "7",
 	"qoder_machine_salt":         "",
+
+	"qoder_continue_with_credits": "0",
 	// 用户门户（阶段 A）：管理员可配置的共享模型禁用列表（JSON 数组），从共享
 	// 权限集中扣除。注册方式等部署级开关走环境变量，不进 settings。
 	"portal_model_policy":            `{"mode":"auto","include":[],"exclude":[]}`,

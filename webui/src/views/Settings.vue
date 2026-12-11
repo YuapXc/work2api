@@ -4,6 +4,7 @@ import { ref, reactive, computed, watch } from 'vue'
 import { api } from '@/api/client'
 import type { Settings, ProviderSummary } from '@/types'
 import { toast } from '@/lib/toast'
+import { confirm } from '@/lib/confirm'
 import UpdateManager from '@/components/UpdateManager.vue'
 import WPage from '@/components/ui/WPage.vue'
 import WCard from '@/components/ui/WCard.vue'
@@ -87,6 +88,9 @@ async function save() {
   if (loading.value || loadFailed.value || saving.value) return
   saving.value = true
   try {
+    if (maintenanceValues.qoder_continue_with_credits && settingsSnapshot?.qoder_continue_with_credits !== '1') {
+      if (!await confirm({ title: '允许 Qoder 使用 Credits 继续调用？', body: '模型当日额度用尽且上游明确要求确认时，网关会再发送一次请求，该次调用可能扣除账号 Credits。', okText: '确认启用' })) return
+    }
     const payload: Record<string, unknown> = {
       ...s,
       account_check_enabled: accountChecks.value ? '1' : '0',

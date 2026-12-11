@@ -123,15 +123,13 @@ func (c *Client) boundExchangeLocked(a *auth.Auth) error {
 			if refreshRejected(data) {
 				return expiredRefresh()
 			}
-			token, refreshToken, expiresAt, ok := parseBoundExchange(data)
+			token, refreshToken, expiresAt, refreshExpiresAt, ok := parseBoundExchange(data)
 			if !ok {
 				lastErr = fmt.Errorf("bound exchange: no token in response")
 				continue
 			}
 			a.AccessToken = token
-			if refreshToken != "" {
-				a.RefreshToken = refreshToken
-			}
+			a.ApplyRefreshExpiryLocked(refreshToken, refreshExpiresAt)
 			if expiresAt > 0 {
 				a.ExpiresAt = expiresAt
 			}
@@ -141,20 +139,21 @@ func (c *Client) boundExchangeLocked(a *auth.Auth) error {
 	}
 	return lastErr
 }
-func parseBoundExchange(data []byte) (token, refreshToken string, expiresAt int64, ok bool) {
+func parseBoundExchange(data []byte) (token, refreshToken string, expiresAt, refreshExpiresAt int64, ok bool) {
 	var resp struct {
 		Result struct {
 			Token               string `json:"Token"`
 			TokenExpireAt       int64  `json:"TokenExpireAt"`
 			TokenExpireDuration int64  `json:"TokenExpireDuration"`
 			RefreshToken        string `json:"RefreshToken"`
+			RefreshExpireAt     int64  `json:"RefreshExpireAt"`
 		} `json:"Result"`
 	}
 	if err := json.Unmarshal(data, &resp); err != nil {
-		return "", "", 0, false
+		return "", "", 0, 0, false
 	}
 	if resp.Result.Token == "" {
-		return "", "", 0, false
+		return "", "", 0, 0, false
 	}
 	exp := int64(0)
 	if resp.Result.TokenExpireAt > 0 {
@@ -162,5 +161,5 @@ func parseBoundExchange(data []byte) (token, refreshToken string, expiresAt int6
 	} else if resp.Result.TokenExpireDuration > 0 {
 		exp = time.Now().Add(time.Duration(resp.Result.TokenExpireDuration) * time.Second).Unix()
 	}
-	return resp.Result.Token, resp.Result.RefreshToken, exp, true
+	return resp.Result.Token, resp.Result.RefreshToken, exp, resp.Result.RefreshExpireAt, true
 }

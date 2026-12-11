@@ -156,6 +156,7 @@ type UsageDiagnostics struct {
 	UpstreamRoute        string                     `json:"upstream_route,omitempty"`
 	UpstreamModel        string                     `json:"upstream_model,omitempty"`
 	UpstreamFinishReason string                     `json:"upstream_finish_reason,omitempty"`
+	StreamErrorStatus    int                        `json:"stream_error_status,omitempty"`
 	CacheReuse           *UsageCacheReuse           `json:"cache_reuse,omitempty"`
 	MediaTaskID          string                     `json:"media_task_id,omitempty"`
 	Media                map[string]any             `json:"media,omitempty"`

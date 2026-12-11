@@ -263,7 +263,7 @@ export interface UsageDiagnostics {
     execution_ms?: number
     attempts: number
     upstream_429: number
-    attempt_stages?: { number: number; header_wait_ms: number; http_status: number; headers_finished: boolean; upstream_request_id?: string }[]
+    attempt_stages?: { number: number; header_wait_ms: number; http_status: number; headers_finished: boolean; upstream_request_id?: string; stream_error_status?: number }[]
   }
   finish_reason?: string
   requested_output_limits?: Record<string, number>

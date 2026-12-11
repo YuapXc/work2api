@@ -26,6 +26,28 @@ import (
 	"work2api/internal/workbuddy/upstream"
 )
 
+func TestUnifiedRouteImageInspectionUsesMessageContent(t *testing.T) {
+	for _, tc := range []struct {
+		raw      string
+		hasImage bool
+	}{
+		{`{"messages":[{"role":"user","content":"text"}],"tools":[{"name":"sample","input_schema":{"default":{"type":"image"}}}]}`, false},
+		{`{"messages":[{"role":"assistant","content":[{"type":"tool_use","input":{"type":"image"}}]}]}`, false},
+		{`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.org/image"}}]}]}`, true},
+		{`{"messages":[{"role":"user","content":[{"type":"tool_result","content":[{"type":"image"}]}]}]}`, true},
+		{`{"input":[{"type":"function_call_output","call_id":"a","output":[{"type":"input_image"}]}]}`, true},
+		{`{"input":[{"type":"custom_tool_call_output","call_id":"a","output":[{"type":"input_image"}]}]}`, true},
+	} {
+		var body map[string]any
+		if err := json.Unmarshal([]byte(tc.raw), &body); err != nil {
+			t.Fatal(err)
+		}
+		if got := inspectRouteRequest(body).hasImages; got != tc.hasImage {
+			t.Fatal(got, tc.raw)
+		}
+	}
+}
+
 func TestSessionAffinityIsolatedByUserAndModel(t *testing.T) {
 	body := map[string]any{"prompt_cache_key": "same-conversation"}
 	a := principalSessionKey(&Principal{UserID: 1}, "model-a", body)

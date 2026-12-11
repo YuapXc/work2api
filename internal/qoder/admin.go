@@ -82,6 +82,7 @@ func (r *Runtime) AdminData(ctx context.Context) provider.AdminData {
 			{Key: "qoder_auto_renew", Label: "自动续期授权", Description: "每六小时检查；OAuth凭据满十二天续期，PAT及桌面原始凭据不改写"},
 			{Key: "qoder_auto_checkin", Label: "中国站自动签到", Description: "按活动窗口补领，失败最多重试三次；默认关闭"},
 			{Key: "qoder_auto_quota", Label: "定期刷新额度", Description: "沿用全局额度刷新间隔；默认关闭"},
+			{Key: "qoder_continue_with_credits", Label: "额度用尽后继续使用 Credits", Description: "Qoder 明确返回 145 或 146 时允许确认扣除账号 Credits；默认关闭"},
 		},
 		DisplayName:  "Qoder",
 		Ready:        r.Ready(),

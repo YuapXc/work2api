@@ -20,6 +20,7 @@ type Timing struct {
 	GenerationEvents                int
 	BytesSeen                       bool
 	Attempts, Upstream429           int
+	StreamErrorStatus               int
 	Outcome                         string
 	RequestID                       string
 	FirstAttempt, WaitAtAttempt     time.Duration
@@ -33,6 +34,7 @@ type AttemptStage struct {
 	Number            int    `json:"number"`
 	HeaderWaitMS      int64  `json:"header_wait_ms"`
 	HTTPStatus        int    `json:"http_status"`
+	StreamErrorStatus int    `json:"stream_error_status,omitempty"`
 	Finished          bool   `json:"headers_finished"`
 }
 
@@ -60,6 +62,7 @@ func StartAttempt(ctx context.Context) {
 			t.WaitAtAttempt = t.Queue + t.Account
 		}
 		t.Attempts++
+		t.StreamErrorStatus = 0
 		t.FirstGeneration, t.LastGeneration, t.GenerationEvents = 0, 0, 0
 		t.lastAttempt = time.Now()
 		if len(t.AttemptStages) < 16 {
@@ -172,6 +175,23 @@ func AttemptResult(ctx context.Context, status int) {
 		t.mu.Unlock()
 	}
 }
+
+func StreamError(ctx context.Context, status int) {
+	if status < 400 || status > 599 {
+		return
+	}
+	if t := TimingFrom(ctx); t != nil {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.StreamErrorStatus == 0 && status == 429 {
+			t.Upstream429++
+		}
+		t.StreamErrorStatus = status
+		if t.Attempts > 0 && t.Attempts <= len(t.AttemptStages) {
+			t.AttemptStages[t.Attempts-1].StreamErrorStatus = status
+		}
+	}
+}
 func Outcome(ctx context.Context, status string) {
 	if t := TimingFrom(ctx); t != nil {
 		t.mu.Lock()
@@ -195,6 +215,7 @@ type TimingSnapshot struct {
 	FirstGeneration, LastGeneration time.Duration
 	GenerationEvents                int
 	Attempts, Upstream429           int
+	StreamErrorStatus               int
 	Outcome                         string
 	RequestID                       string
 	FirstAttempt, WaitAtAttempt     time.Duration
@@ -204,5 +225,5 @@ type TimingSnapshot struct {
 func (t *Timing) Snapshot() TimingSnapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return TimingSnapshot{Start: t.Start, Queue: t.Queue, Account: t.Account, FirstByte: t.FirstByte, BytesSeen: t.BytesSeen, FirstGeneration: t.FirstGeneration, LastGeneration: t.LastGeneration, GenerationEvents: t.GenerationEvents, Attempts: t.Attempts, Upstream429: t.Upstream429, Outcome: t.Outcome, RequestID: t.RequestID, FirstAttempt: t.FirstAttempt, WaitAtAttempt: t.WaitAtAttempt, AttemptStages: append([]AttemptStage(nil), t.AttemptStages...)}
+	return TimingSnapshot{Start: t.Start, Queue: t.Queue, Account: t.Account, FirstByte: t.FirstByte, BytesSeen: t.BytesSeen, FirstGeneration: t.FirstGeneration, LastGeneration: t.LastGeneration, GenerationEvents: t.GenerationEvents, Attempts: t.Attempts, Upstream429: t.Upstream429, StreamErrorStatus: t.StreamErrorStatus, Outcome: t.Outcome, RequestID: t.RequestID, FirstAttempt: t.FirstAttempt, WaitAtAttempt: t.WaitAtAttempt, AttemptStages: append([]AttemptStage(nil), t.AttemptStages...)}
 }

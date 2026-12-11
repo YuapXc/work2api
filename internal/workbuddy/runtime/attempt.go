@@ -17,6 +17,7 @@ import (
 	"work2api/internal/workbuddy/billing"
 	"work2api/internal/workbuddy/credentials"
 	"work2api/internal/workbuddy/pool"
+	"work2api/internal/workbuddy/profiles"
 	"work2api/internal/workbuddy/ratelimit"
 	"work2api/internal/workbuddy/reasoning"
 	"work2api/internal/workbuddy/siterouting"
@@ -203,6 +204,7 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 		maxTransmissions = 5
 	}
 	for retry := 0; retry < maxTransmissions; retry++ {
+		profiles.ApplyModelHeaders(headers, acc.Profile, model)
 		applyUpstreamConversation(ctx, acc, headers, model)
 		if retry > 0 {
 			streamwatch.StartAttempt(ctx)

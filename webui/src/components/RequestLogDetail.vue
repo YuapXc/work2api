@@ -19,7 +19,10 @@ const explanation=computed(()=>{
 const copied=ref(''),copyError=ref('')
 async function copy(value:string) {try{await navigator.clipboard.writeText(value);copied.value=value;copyError.value=''}catch{copyError.value='复制失败，请手动选择标识复制'}}
 const sections=computed(()=>[{title:'输入（已保存片段）',text:props.record.input_content},{title:'思考内容（已保存片段）',text:props.record.reasoning_content},{title:'输出（已保存片段）',text:props.record.output_content}].filter(v=>v.text))
-function stageLabel(stage:{headers_finished:boolean;http_status:number;header_wait_ms:number}) {return stage.headers_finished?'HTTP '+(stage.http_status || '无响应')+' · 响应头等待 '+latency(stage.header_wait_ms):'未收到响应头'}
+function stageLabel(stage:{headers_finished:boolean;http_status:number;header_wait_ms:number;stream_error_status?:number}) {
+  const headers = stage.headers_finished ? 'HTTP '+(stage.http_status || '无响应')+' · 响应头等待 '+latency(stage.header_wait_ms) : '未收到响应头'
+  return stage.stream_error_status ? headers+' · 流内错误 '+stage.stream_error_status : headers
+}
 </script>
 <template>
  <div class="space-y-4 text-small">

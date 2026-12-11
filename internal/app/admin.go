@@ -763,7 +763,7 @@ func (s *Server) adminSaveSettings(w http.ResponseWriter, r *http.Request) {
 		kv[k] = toStrLoose(v)
 	}
 	delete(kv, "workbuddy_offline_models")
-	for _, key := range []string{"workbuddy_merge_reasoning", "trae_settled_usage"} {
+	for _, key := range []string{"workbuddy_merge_reasoning", "trae_settled_usage", "qoder_continue_with_credits"} {
 		if raw, present := kv[key]; present && raw != "0" && raw != "1" {
 			writeAPIErr(w, errBody(400, "渠道开关需为0或1", "invalid_request_error"))
 			return

@@ -252,7 +252,7 @@ func TestNativeCallbackCredentialShapes(t *testing.T) {
 		{"credential": {`{"userJwt":{"RefreshToken":"test-refresh"}}`}},
 		{"credential": {url.Values{"userJwt": {`{"RefreshToken":"test-refresh"}`}}.Encode()}},
 	} {
-		if callbackRefreshToken(query) != "test-refresh" {
+		if token, _ := callbackRefreshToken(query); token != "test-refresh" {
 			t.Fatal("native callback credential shape rejected")
 		}
 	}
@@ -456,6 +456,60 @@ func fixtureRuntime(t *testing.T, handler http.HandlerFunc) *Runtime {
 		}
 	}
 	return r
+}
+
+func TestRefreshTokenExpiryCanPrecedeAccessExpiry(t *testing.T) {
+	for _, mode := range []string{"rotated", "same", "refused"} {
+		t.Run(mode, func(t *testing.T) {
+			var exchanges atomic.Int32
+			after := time.Now().Add(6 * time.Hour).Unix()
+			r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path != upstream.EpExchange {
+					t.Error(req.URL.Path)
+				}
+				exchanges.Add(1)
+				switch mode {
+				case "rotated":
+					fmt.Fprintf(w, `{"Result":{"Token":"new","RefreshToken":"new-refresh","TokenExpireDuration":86400,"RefreshExpireAt":%d}}`, after*1000)
+				case "same":
+					io.WriteString(w, `{"Result":{"Token":"new","TokenExpireDuration":86400}}`)
+				default:
+					w.WriteHeader(400)
+					io.WriteString(w, `{"code":10101}`)
+				}
+			})
+			now := time.Now()
+			a := &auth.Auth{UID: "refresh-end", Variant: "cn", AccessToken: "old", RefreshToken: "refresh",
+				ExpiresAt: now.Add(6 * time.Hour).Unix(), RefreshExpiresAt: now.Add(20 * time.Minute).Unix(), RefreshLead: 3600}
+			id := accountID(a.UID)
+			a.FilePath = filepath.Join(r.dir, id+"-cn.json")
+			r.accounts[id] = &accountState{Auth: a, Enabled: true, Identities: map[string]*auth.Auth{"cn": a}}
+			for range 2 {
+				if err := r.refreshCredentials(t.Context(), a, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if exchanges.Load() != 1 {
+				t.Fatal(exchanges.Load())
+			}
+			if mode == "refused" {
+				var refresh *credentialRefreshError
+				if err := r.forceRefresh(t.Context(), id, a); !errors.As(err, &refresh) || !refresh.requiresLogin() || a.JWT() != "old" || exchanges.Load() != 1 {
+					t.Fatal(err, exchanges.Load())
+				}
+				return
+			}
+			data, err := os.ReadFile(a.FilePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved, err := auth.Parse(data)
+			if err != nil || saved.JWT() != "new" || saved.RefreshEndSettled != (mode == "same") ||
+				mode == "rotated" && (saved.RefreshExpiresAt != after || saved.RefreshLead > 3*3600 || saved.RefreshLead <= 0) {
+				t.Fatal("refresh expiry not persisted", err)
+			}
+		})
+	}
 }
 
 func TestCredentialRefreshDoesNotBlockOtherAccountsAndPersists(t *testing.T) {

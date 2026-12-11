@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"work2api/internal/core/protocol"
 	"work2api/internal/core/provider"
+	qoderbridge "work2api/internal/qoder/bridge"
 	"work2api/internal/requestdiag"
 	"work2api/internal/store"
 	"work2api/internal/streamwatch"
@@ -15,6 +18,17 @@ import (
 
 // dispatchRuntime executes the registered default or namespaced provider.
 func (s *Server) dispatchRuntime(w http.ResponseWriter, r *http.Request, proto provider.Protocol, payload map[string]any, principal *Principal) bool {
+	if principal.RouteModel != "" || strings.HasPrefix(principal.EffectiveModel, "qoder/") {
+		var continued atomic.Bool
+		ctx := qoderbridge.WithContinueWithCredits(r.Context(), func() bool {
+			if continued.Load() {
+				return false
+			}
+			settings, err := s.o.db.GetSettings()
+			return err == nil && settings["qoder_continue_with_credits"] == "1" && continued.CompareAndSwap(false, true)
+		})
+		r = r.WithContext(ctx)
+	}
 	return s.dispatchRuntimeTo(w, r, proto, payload, principal)
 }
 
@@ -178,7 +192,9 @@ func (o *Orchestrator) logRuntimeUsageDiagnostic(rep provider.UsageReport, proto
 	diagnostics.UpstreamFinishReason = rep.UpstreamFinishReason
 	if ctx != nil {
 		if timing := streamwatch.TimingFrom(ctx); timing != nil {
-			diagnostics.Started = diagnostics.Started || timing.Snapshot().Attempts > 0
+			snapshot := timing.Snapshot()
+			diagnostics.Started = diagnostics.Started || snapshot.Attempts > 0
+			diagnostics.StreamErrorStatus = snapshot.StreamErrorStatus
 		}
 	}
 	if userID > 0 {

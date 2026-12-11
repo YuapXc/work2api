@@ -12,6 +12,31 @@ func testAuth() siterouting.Auth {
 }
 
 // Chat 保留三个共享请求标识，并额外发送独立的 UUID 会话头；不发送 X-Session-ID。
+func TestDesktopVersionsAndModelPrivacyHeaders(t *testing.T) {
+	for profile, ua := range map[string]string{
+		"cn-work":   "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+		"intl-work": "WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0",
+		"cn-cli":    "CLI/2.168.2 CodeBuddy/2.168.2",
+	} {
+		if got := IdentityHeaders(profile)["User-Agent"]; got != ua {
+			t.Fatal(profile, got)
+		}
+	}
+	for _, model := range []string{"glm", "custom:test", "custom-local:test"} {
+		h := CredentialHeaders(testAuth(), nil)
+		if _, ok := h["X-Private-Data"]; ok {
+			t.Fatal("non-model request gained private data header")
+		}
+		ApplyModelHeaders(h, "cn-work", model)
+		if h["x-stainless-package-version"] != "7.39.0" || h["x-stainless-runtime-version"] != "v22.21.1" {
+			t.Fatal("desktop SDK headers")
+		}
+		if model == "glm" && (h["X-Private-Data"] != "true" || h["X-Agent-Intent"] != "craft") || model != "glm" && (h["X-Private-Data"] != "" || h["X-Agent-Intent"] != "") {
+			t.Fatal(model, h["X-Private-Data"], h["X-Agent-Intent"])
+		}
+	}
+}
+
 func TestChatHeadersRequestIDs(t *testing.T) {
 	h := ChatHeaders(testAuth(), Account{"uid": "u1"})
 	rid := h["X-Request-ID"]

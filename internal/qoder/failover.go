@@ -42,7 +42,7 @@ func canFailover(err error) bool {
 		if upstream.ErrType == bridge.ErrTypeQuota || upstream.ErrType == bridge.ErrTypeQueueStalled || upstream.ErrType == bridge.ErrTypeQueueTimeout {
 			return true
 		}
-		if upstream.ErrType == "upstream_queued" || upstream.ErrType == "resource_limit" || upstream.ErrType == bridge.ErrTypeWorkspaceQuota {
+		if upstream.ErrType == "upstream_queued" || upstream.ErrType == "resource_limit" || upstream.ErrType == bridge.ErrTypeWorkspaceQuota || upstream.ErrType == bridge.ErrTypeDailyAllowance {
 			return false
 		}
 		if upstream.ErrType == bridge.ErrTypeContentFilter || bridge.IsContentPolicy(upstream.Detail) {

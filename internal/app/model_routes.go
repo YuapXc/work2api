@@ -272,26 +272,36 @@ func (s *Server) workBuddyOfflineInScope(p *Principal, resolved string) bool {
 	return ok && s.o.wb != nil && s.o.wb.Catalog != nil && s.o.wb.Catalog.ModelOfflineInScope(id, p.ModelScopes[resolved])
 }
 
-func requestHasImages(v any) bool {
-	switch x := v.(type) {
-	case map[string]any:
-		kind, _ := x["type"].(string)
+func requestHasImages(payload map[string]any) bool {
+	for _, field := range []string{"messages", "input"} {
+		turns, _ := payload[field].([]any)
+		for _, raw := range turns {
+			turn, _ := raw.(map[string]any)
+			switch turn["type"] {
+			case "function_call_output", "custom_tool_call_output":
+				if imageParts(turn["output"], false) {
+					return true
+				}
+			case nil, "message":
+				if imageParts(turn["content"], true) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func imageParts(content any, toolResults bool) bool {
+	parts, _ := content.([]any)
+	for _, raw := range parts {
+		part, _ := raw.(map[string]any)
+		kind, _ := part["type"].(string)
 		if kind == "image" || kind == "image_url" || kind == "input_image" {
 			return true
 		}
-		for key, value := range x {
-			if key == "arguments" || key == "parameters" {
-				continue
-			}
-			if requestHasImages(value) {
-				return true
-			}
-		}
-	case []any:
-		for _, item := range x {
-			if requestHasImages(item) {
-				return true
-			}
+		if toolResults && kind == "tool_result" && imageParts(part["content"], false) {
+			return true
 		}
 	}
 	return false

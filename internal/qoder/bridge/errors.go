@@ -30,6 +30,7 @@ const (
 	ErrTypeWorkspaceQuota = "workspace_quota"
 	ErrTypeCallCount      = "call_count_limit"
 	ErrTypeQuota          = "quota_exhausted"
+	ErrTypeDailyAllowance = "daily_allowance_exhausted"
 	ErrTypeQueueStalled   = "upstream_queue_stalled"
 	ErrTypeQueueTimeout   = "upstream_queue_timeout"
 )
@@ -176,12 +177,13 @@ func truncateRunes(s string, max int) string {
 // UpstreamError 携带结构化上游错误：HTTP 状态 + 详情 + 分类后的
 // 错误类型与对客户端可读的中文消息。
 type UpstreamError struct {
-	Status     int    // 上游 HTTP 状态（流内业务错误为 0）
-	Detail     string // 上游原始详情（完整保留，供日志排查）
-	ErrType    string // content_policy_rejected / upstream_transient_error / upstream_error
-	Message    string // 对客户端可读的消息（已做长度截断）
-	RetryAfter time.Duration
-	cause      error
+	Status        int    // 上游 HTTP 状态（流内业务错误为 0）
+	Detail        string // 上游原始详情（完整保留，供日志排查）
+	ErrType       string // content_policy_rejected / upstream_transient_error / upstream_error
+	Message       string // 对客户端可读的消息（已做长度截断）
+	RetryAfter    time.Duration
+	allowanceCode string
+	cause         error
 }
 
 func (e *UpstreamError) Error() string { return e.Message }
@@ -237,6 +239,9 @@ func FriendlyUpstreamError(code int, detail string) (string, string) {
 
 // NewUpstreamError 按 HTTP 状态 + 详情构造结构化错误并完成友好映射。
 func NewUpstreamError(code int, detail string) *UpstreamError {
+	if allowance := allowanceError(code, detail); allowance != nil {
+		return allowance
+	}
 	msg, et := FriendlyUpstreamError(code, detail)
 	return &UpstreamError{Status: code, Detail: detail, ErrType: et, Message: msg}
 }
@@ -244,6 +249,9 @@ func NewUpstreamError(code int, detail string) *UpstreamError {
 // NewStreamBusinessError 流内业务错误（HTTP 200 帧内 code != 0）：
 // 不是 HTTP 层瞬时故障，除内容审核外不做重试指引。
 func NewStreamBusinessError(detail string) *UpstreamError {
+	if allowance := allowanceError(0, detail); allowance != nil {
+		return allowance
+	}
 	if kind := resourceFailure(detail, 0); kind != "" {
 		msg, _ := FriendlyUpstreamError(0, detail)
 		status := 403
@@ -285,7 +293,52 @@ func wireError(err error, defaultType string) map[string]interface{} {
 	if kind == ErrTypeContentFilter {
 		detail["code"] = 406
 	}
+	var upstream *UpstreamError
+	if errors.As(err, &upstream) && upstream.allowanceCode != "" {
+		detail["code"] = upstream.allowanceCode
+	}
 	return detail
+}
+
+func allowanceError(status int, detail string) *UpstreamError {
+	if len(detail) > 65536 || status != 0 && (status < 400 || status >= 500) {
+		return nil
+	}
+	message, code := strings.TrimSpace(detail), ""
+	for range 4 {
+		var obj map[string]any
+		if json.Unmarshal([]byte(message), &obj) != nil {
+			break
+		}
+		if candidate := businessCode(obj["code"]); candidate != "" && candidate != "0" {
+			code = candidate
+		}
+		child := ""
+		if nested, valid := obj["error"].(map[string]any); valid {
+			data, _ := json.Marshal(nested)
+			child = string(data)
+		} else {
+			for _, key := range []string{"message", "msg", "error", "body"} {
+				if value, _ := obj[key].(string); value != "" {
+					child = value
+					break
+				}
+			}
+		}
+		if child == "" {
+			break
+		}
+		message = child
+	}
+	confirm := code == "145" || code == "146"
+	if !confirm {
+		if (status != 401 && status != 403) || code == "105" || code == "112" || sessionBlocked(status, detail) || resourceFailureForStatus(status, detail) != "" ||
+			!containsAny(strings.ToLower(message), []string{"daily allowance exhausted", "billing daily count exceeded", "user quota exhausted"}) {
+			return nil
+		}
+		code = ""
+	}
+	return &UpstreamError{Status: 429, Detail: detail, ErrType: ErrTypeDailyAllowance, Message: "上游套餐当日额度已用尽：" + truncateRunes(message, 300), allowanceCode: code}
 }
 
 // Preserve explicit authentication/payment failures even if their body also

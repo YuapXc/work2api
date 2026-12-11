@@ -36,10 +36,11 @@ func ApplyBillingIdentity(headers map[string]string) {
 // Pinned client versions (from verified official releases; no local desktop
 // config or machine id is read).
 const (
-	cliVersion         = "2.168.2"
-	workbuddyVersion   = "5.8.3"
-	workbuddyCLIVerion = "2.161.0"
-	cliUserAgent       = "CLI/" + cliVersion + " CodeBuddy/" + cliVersion
+	cliVersion          = "2.168.2"
+	workbuddyVersion    = "5.12.3"
+	workbuddyAIVersion  = "5.12.4"
+	workbuddyCLIVersion = "2.181.0"
+	cliUserAgent        = "CLI/" + cliVersion + " CodeBuddy/" + cliVersion
 )
 
 // sdkHeaders are fixed regardless of site: "this is a node-env SDK call".
@@ -54,7 +55,6 @@ var sdkHeaders = map[string]string{
 	"X-Agent-Intent":              "craft",
 	"X-Agent-Purpose":             "conversation",
 	"X-Agent-Type":                "main",
-	"X-Private-Data":              "false",
 	"X-CodeBuddy-Request":         "1",
 }
 
@@ -156,16 +156,30 @@ func IdentityHeaders(profile string) map[string]string {
 			"X-IDE-Version": cliVersion,
 		}
 	}
-	name := "WorkBuddy"
+	name, version := "WorkBuddy", workbuddyVersion
 	if region, _ := siterouting.ProfileRegion(profile); region == "intl" {
-		name = "WorkBuddy AI"
+		name, version = "workbuddy-ai", workbuddyAIVersion
 	}
 	return map[string]string{
-		"User-Agent":    "WorkBuddy/" + workbuddyVersion + " " + name + "/" + workbuddyVersion + " CLI/" + workbuddyCLIVerion,
+		"User-Agent":    "WorkBuddy/" + version + " " + name + "/" + version + " CLI/" + workbuddyCLIVersion,
 		"X-IDE-Type":    "WorkBuddy",
 		"X-IDE-Name":    "WorkBuddy",
-		"X-IDE-Version": workbuddyVersion,
+		"X-IDE-Version": version,
 	}
+}
+
+func ApplyModelHeaders(headers map[string]string, profile, model string) {
+	if product, _ := siterouting.ProfileProduct(profile); product == "workbuddy" {
+		headers["x-stainless-package-version"] = "7.39.0"
+		headers["x-stainless-runtime-version"] = "v22.21.1"
+		headers["X-Agent-Runtime"] = "local-agent"
+	}
+	if strings.HasPrefix(model, "custom:") || strings.HasPrefix(model, "custom-local:") {
+		delete(headers, "X-Private-Data")
+		delete(headers, "X-Agent-Intent")
+		return
+	}
+	headers["X-Private-Data"] = "true"
 }
 
 func EnterpriseIdentity(auth siterouting.Auth, account Account) (string, bool) {
