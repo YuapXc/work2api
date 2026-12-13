@@ -40,9 +40,11 @@ var passthroughBodyKeys = map[string]struct{}{
 
 // UpstreamError carries a non-200 upstream status and its raw body.
 type UpstreamError struct {
-	StatusCode int
-	HTTPStatus int // Original transport status; StatusCode may describe an SSE business failure.
-	Raw        []byte
+	ToolCallCut       bool
+	ToolArgumentsLoop bool
+	StatusCode        int
+	HTTPStatus        int // Original transport status; StatusCode may describe an SSE business failure.
+	Raw               []byte
 	// Header carries the upstream response headers (Retry-After 等) for error
 	// classification. Nil for synthesized errors (invalid stream / bad JSON).
 	Header http.Header
@@ -137,9 +139,10 @@ func (c *Client) StreamUpstream(ctx context.Context, headers map[string]string, 
 
 // PreparedStreamBody is owned by one dispatch and may be reused serially on authorization renewal.
 type PreparedStreamBody struct {
-	payload   []byte
-	toolNames map[string]string
-	gzipWire  []byte
+	offersTools bool
+	payload     []byte
+	toolNames   map[string]string
+	gzipWire    []byte
 }
 
 func (b *PreparedStreamBody) Size() int {
@@ -161,7 +164,9 @@ func PrepareStreamBody(body map[string]any) (*PreparedStreamBody, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &PreparedStreamBody{payload: payload, toolNames: toolNames}, nil
+	tools, _ := body["tools"].([]any)
+	functions, _ := body["functions"].([]any)
+	return &PreparedStreamBody{payload: payload, toolNames: toolNames, offersTools: len(tools)+len(functions) > 0}, nil
 }
 
 func (c *Client) StreamPrepared(ctx context.Context, headers map[string]string, body *PreparedStreamBody, url string, yield LineFunc) error {
@@ -198,13 +203,13 @@ func (c *Client) StreamPrepared(ctx context.Context, headers map[string]string, 
 
 	// Upstream sometimes answers a stream request with a single JSON object.
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json") {
-		return c.handleJSONResponse(resp, yield, body.toolNames)
+		return c.handleJSONResponse(resp, yield, body)
 	}
 
 	if enabled, _ := ctx.Value(coalesceKey{}).(bool); enabled {
-		return coalescedSSE(resp, yield, body.toolNames)
+		return coalescedSSE(resp, yield, body)
 	}
-	return streamSSE(resp, yield, body.toolNames)
+	return streamSSE(resp, yield, body)
 }
 
 func (b *PreparedStreamBody) wire(ctx context.Context, headers http.Header) ([]byte, error) {
@@ -226,7 +231,7 @@ func (b *PreparedStreamBody) wire(ctx context.Context, headers http.Header) ([]b
 
 // handleJSONResponse deals with a non-streaming JSON body returned for a stream
 // request, normalizing it into two SSE lines.
-func (c *Client) handleJSONResponse(resp *http.Response, yield LineFunc, names map[string]string) error {
+func (c *Client) handleJSONResponse(resp *http.Response, yield LineFunc, body *PreparedStreamBody) error {
 	raw, err := streamwatch.ReadBody(resp.Request.Context(), resp.Body, 0)
 	if err != nil {
 		return err
@@ -254,6 +259,11 @@ func (c *Client) handleJSONResponse(resp *http.Response, yield LineFunc, names m
 			}
 		}
 	}
+	if body.offersTools && bytes.Contains(raw, []byte("DSML")) {
+		if _, _, err := new(toolResidue).filter(chunk, true); err != nil {
+			return err
+		}
+	}
 	state := completionState{}
 	if err := state.observe(chunk); err != nil {
 		return err
@@ -264,7 +274,7 @@ func (c *Client) handleJSONResponse(resp *http.Response, yield LineFunc, names m
 	if state.finish == "" {
 		choices[0].(map[string]any)["finish_reason"] = "tool_calls"
 	}
-	restore := toolNameRestorer{reverse: names}
+	restore := toolNameRestorer{reverse: body.toolNames}
 	restore.restore(chunk)
 	if len(restore.pending) > 0 {
 		return invalidStream("上游工具名称未完整返回")
@@ -277,7 +287,7 @@ func (c *Client) handleJSONResponse(resp *http.Response, yield LineFunc, names m
 }
 
 // streamSSE consumes and validates a real SSE stream.
-func streamSSE(resp *http.Response, yield LineFunc, names ...map[string]string) error {
+func streamSSE(resp *http.Response, yield LineFunc, body *PreparedStreamBody) error {
 	watch := streamwatch.NewWatch(resp.Body, resp.Request.Context(), 0, 0)
 	defer watch.Close()
 	scanner := bufio.NewScanner(watch.Reader(resp.Body))
@@ -288,9 +298,28 @@ func streamSSE(resp *http.Response, yield LineFunc, names ...map[string]string) 
 	var terminal []string
 	terminalBytes := 0
 	done := false
-	var restore toolNameRestorer
-	if len(names) > 0 {
-		restore.reverse = names[0]
+	restore := toolNameRestorer{reverse: body.toolNames}
+	var residue *toolResidue
+	if body.offersTools {
+		residue = new(toolResidue)
+	}
+	flushResidue := func() error {
+		if residue == nil || residue.ended {
+			return nil
+		}
+		delta := map[string]any{}
+		chunk := map[string]any{"choices": []any{map[string]any{"index": 0, "delta": delta}}}
+		changed, _, err := residue.filter(chunk, true)
+		if err != nil || !changed {
+			return err
+		}
+		if state.finish == "" {
+			if err := state.observe(chunk); err != nil {
+				return err
+			}
+		}
+		raw, _ := json.Marshal(chunk)
+		return yield("data: " + string(raw))
 	}
 	process := func() error {
 		if event.Len() == 0 {
@@ -299,6 +328,9 @@ func streamSSE(resp *http.Response, yield LineFunc, names ...map[string]string) 
 		data := strings.TrimSuffix(event.String(), "\n")
 		event.Reset()
 		if strings.TrimSpace(data) == "[DONE]" {
+			if err := flushResidue(); err != nil {
+				return err
+			}
 			if len(restore.pending) > 0 {
 				return invalidStream("上游工具名称未完整返回")
 			}
@@ -316,8 +348,12 @@ func streamSSE(resp *http.Response, yield LineFunc, names ...map[string]string) 
 			return invalidStream("上游返回了无效 SSE 数据")
 		}
 		tidied := dropEmptyToolCalls(chunk)
+		changed, skip, err := residue.filter(chunk, false)
+		if err != nil || skip {
+			return err
+		}
 		remapped := state.toolIndexes.NormalizeChunk(chunk)
-		renamed := restore.restore(chunk) || remapped || tidied
+		renamed := restore.restore(chunk) || remapped || tidied || changed
 		if usage, ok := chunk["usage"].(map[string]any); ok {
 			if normalized := tokenusage.ChatUsage(usage); normalized != nil {
 				chunk["usage"] = normalized
@@ -385,6 +421,9 @@ func streamSSE(resp *http.Response, yield LineFunc, names ...map[string]string) 
 	// final blank line. Never infer successful completion from partial text.
 	if !done {
 		if err := process(); err != nil {
+			return err
+		}
+		if err := flushResidue(); err != nil {
 			return err
 		}
 	}

@@ -121,6 +121,6 @@ func (d *DB) UsageToday() (map[string]any, error) {
 	db, release := d.analyticsReader()
 	defer release()
 	var count, tokens int64
-	err := db.QueryRow("SELECT COUNT(*), COALESCE(SUM(total_tokens),0) FROM usage_logs WHERE ts>=?", localMidnight()).Scan(&count, &tokens)
+	err := db.QueryRow("SELECT COUNT(*), COALESCE(SUM(total_tokens),0) FROM usage_logs WHERE ts>=? AND ts<=?", localMidnight(), float64(time.Now().UnixNano())/1e9).Scan(&count, &tokens)
 	return map[string]any{"today_requests": count, "today_tokens": tokens}, err
 }

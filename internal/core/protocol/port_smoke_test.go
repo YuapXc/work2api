@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
@@ -18,6 +19,80 @@ import (
 	"work2api/internal/streamwatch"
 	"work2api/internal/tokenusage"
 )
+
+func TestWhitespaceHeadKeepsLaterRejection(t *testing.T) {
+	for _, from := range []Protocol{Chat, Anthropic, Responses} {
+		var first string
+		switch from {
+		case Chat:
+			first = `{"choices":[{"delta":{"content":"  "}}]}`
+		case Anthropic:
+			first = `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"  "}}`
+		case Responses:
+			first = `{"type":"response.output_text.delta","delta":"  "}`
+		}
+		source := "data: " + first + "\n\ndata: " + `{"type":"error","error":{"type":"rate_limit_error","message":"busy","status":429}}` + "\n\n"
+		_, err := ReadStreamHead(bufio.NewReader(strings.NewReader(source)), from)
+		var head *StreamHeadError
+		if !errors.As(err, &head) || head.Status != 429 {
+			t.Fatalf("%s: %v", from, err)
+		}
+		probe := NewEmptyReplyProbe(from)
+		probe.Observe([]byte("data: " + first + "\n\n"))
+		if probe.Ready {
+			t.Fatalf("%s whitespace became output", from)
+		}
+	}
+}
+
+func TestToolArgumentBlankGuardKeepsCallsIndependent(t *testing.T) {
+	var guard ToolArgumentGuard
+	if guard.Add("a", strings.Repeat(" ", 32767), true) || guard.Add("b", "normal", true) || !guard.Add("a", " ", true) {
+		t.Fatal("threshold or parallel-call state lost")
+	}
+	for _, unit := range []string{`\n`, `\t`, `\r`, `\u0020`, `\u0009`} {
+		var split ToolArgumentGuard
+		for i := 0; i < 32768; i++ {
+			for j := 0; j < len(unit); j++ {
+				got := split.Add("a", unit[j:j+1], true)
+				if got != (i == 32767 && j == len(unit)-1) {
+					t.Fatalf("escape %q at %d/%d", unit, i, j)
+				}
+			}
+		}
+	}
+	var normal ToolArgumentGuard
+	if normal.Add("a", strings.Repeat(`\\n`, 40000), true) || normal.Add("b", strings.Repeat(" \nx", 40000), false) {
+		t.Fatal("ordinary escaped backslash or formatting rejected")
+	}
+	for _, from := range []Protocol{Chat, Anthropic, Responses} {
+		var frame map[string]any
+		switch from {
+		case Chat:
+			frame = map[string]any{"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"tool_calls": []any{map[string]any{"index": 0, "id": "call", "function": map[string]any{"name": "run", "arguments": strings.Repeat(" ", 32768)}}}}}}}
+		case Anthropic:
+			frame = map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "input_json_delta", "partial_json": strings.Repeat(" ", 32768)}}
+		case Responses:
+			frame = map[string]any{"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "call", "delta": strings.Repeat(" ", 32768)}
+		}
+		raw, _ := json.Marshal(frame)
+		for _, to := range []Protocol{Chat, Anthropic, Responses} {
+			w := httptest.NewRecorder()
+			_, _, err := TranscodeStream(context.Background(), w, strings.NewReader("data: "+string(raw)+"\n\n"), from, to, "test")
+			if err == nil || !strings.Contains(w.Body.String(), "reply_loop") {
+				t.Fatalf("%s -> %s guard failed: %v", from, to, err)
+			}
+		}
+		w := httptest.NewRecorder()
+		_, _, err := ForwardStream(context.Background(), w, strings.NewReader("data: "+string(raw)+"\n\n"), from, "test")
+		if !errors.Is(err, ErrToolArgumentsLoop) || !strings.Contains(w.Body.String(), "连续空白") || strings.Contains(w.Body.String(), strings.Repeat(" ", 32768)) {
+			t.Fatalf("native %s guard failed: %v", from, err)
+		}
+		if _, err := CollapseStream(strings.NewReader("data: "+string(raw)+"\n\n"), from, "test"); !errors.Is(err, ErrToolArgumentsLoop) {
+			t.Fatalf("collapse %s lost loop status: %v", from, err)
+		}
+	}
+}
 
 func TestResponsesContinuationCannotLoseHistoryDuringConversion(t *testing.T) {
 	for _, previous := range []any{"resp_previous", " ", 7, map[string]any{"id": "resp_previous"}} {

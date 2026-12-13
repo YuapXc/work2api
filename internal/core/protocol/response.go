@@ -528,6 +528,16 @@ func responseTextBlocks(blocks []bridgeBlock, protocol string) (string, error) {
 	return bridgeBlocksText(blocks), nil
 }
 
+func reasoningContext(response map[string]any) string {
+	if reasoning, ok := response["reasoning"].(map[string]any); ok {
+		if reasoning["context"] == "all_turns" {
+			return "all_turns"
+		}
+		return "current_turn"
+	}
+	return ""
+}
+
 func ResponseUsage(protocol Protocol, body []byte) (Usage, bool) {
 	var payload map[string]any
 	if json.Unmarshal(body, &payload) != nil {
@@ -555,6 +565,7 @@ func ResponseUsage(protocol Protocol, body []byte) (Usage, bool) {
 		}
 	case Responses:
 		result.FinishReason = responsesFinishReason(payload)
+		result.ReasoningContext = reasoningContext(payload)
 	}
 	return result, len(usage) > 0
 }

@@ -350,7 +350,7 @@ func (d *DB) usageSummary() (map[string]any, error) {
 	out["total_requests"], out["total_tokens"] = tc, tt
 	todayStart := localMidnight()
 	var dc, dt int64
-	if err := tx.QueryRow("SELECT COUNT(*), COALESCE(SUM(total_tokens),0) FROM usage_logs WHERE ts >= ?", todayStart).Scan(&dc, &dt); err != nil {
+	if err := tx.QueryRow("SELECT COUNT(*), COALESCE(SUM(total_tokens),0) FROM usage_logs WHERE ts >= ? AND ts <= ?", todayStart, float64(time.Now().UnixNano())/1e9).Scan(&dc, &dt); err != nil {
 		return nil, err
 	}
 	out["today_requests"], out["today_tokens"] = dc, dt
@@ -664,7 +664,8 @@ func (d *DB) UsageTimeseries(granularity string, points int, model string) ([]ma
 	if granularity == "day" {
 		bucketSec = 86400
 	}
-	now := time.Now().Unix()
+	current := time.Now()
+	now := current.Unix()
 	var end int64
 	var bucketExpr string
 	if granularity == "day" {
@@ -676,8 +677,8 @@ func (d *DB) UsageTimeseries(granularity string, points int, model string) ([]ma
 		bucketExpr = "(CAST(ts AS INTEGER) / " + i64(bucketSec) + ") * " + i64(bucketSec)
 	}
 	start := end - int64(points-1)*bucketSec
-	query := "SELECT " + bucketExpr + " AS bucket_ts, COUNT(*), COALESCE(SUM(total_tokens),0) FROM usage_logs WHERE ts >= ? AND ts < ?"
-	args := []any{start, end + bucketSec}
+	query := "SELECT " + bucketExpr + " AS bucket_ts, COUNT(*), COALESCE(SUM(total_tokens),0) FROM usage_logs WHERE ts >= ? AND ts <= ?"
+	args := []any{start, float64(current.UnixNano()) / 1e9}
 	if model != "" {
 		query += " AND model = ?"
 		args = append(args, model)

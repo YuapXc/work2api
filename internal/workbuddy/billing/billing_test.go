@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -109,6 +110,24 @@ type checkinCredential struct{ endpoint string }
 
 func (c checkinCredential) Endpoint() string                       { return c.endpoint }
 func (c checkinCredential) GetHeaders() (map[string]string, error) { return map[string]string{}, nil }
+
+func TestCheckinFailureReason(t *testing.T) {
+	for _, raw := range []string{`{"error":{"message":"busy Bearer sample-hidden"}}`, `{"message":"busy eyJ123456.123456.abcdef"}`, `<html><script>hidden</script><p> busy  </p></html>`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503); w.Write([]byte(raw)) }))
+		for _, fn := range []func(context.Context, Credential) (CheckinResult, error){DailyCheckin, CheckinStatus} {
+			_, err := fn(t.Context(), checkinCredential{srv.URL})
+			var q *QueryError
+			if !errors.As(err, &q) || q.Kind != "checkin_pending" || !strings.Contains(err.Error(), "busy") || strings.Contains(err.Error(), "hidden") || strings.Contains(err.Error(), "eyJ") {
+				t.Fatal(err)
+			}
+		}
+		srv.Close()
+	}
+	s := queryReason("sample-auth-value "+strings.Repeat("测", 250), map[string]string{"Authorization": "Bearer sample-auth-value"})
+	if strings.Contains(s, "sample-auth") || len([]rune(s)) != 201 {
+		t.Fatal("unexpected masking or length")
+	}
+}
 
 func TestDailyCheckinBoundaries(t *testing.T) {
 	for _, tc := range []struct {

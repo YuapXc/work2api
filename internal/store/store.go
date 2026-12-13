@@ -61,6 +61,7 @@ var DefaultSettings = map[string]string{
 	"workbuddy_merge_reasoning":  "1",
 	"workbuddy_offline_models":   "",
 	"trae_settled_usage":         "0",
+	"trae_long_rate_cooldown":    "0",
 	"trae_max_mode":              "1",
 	"trae_auto_quota":            "0",
 	"trae_auto_checkin":          "0",

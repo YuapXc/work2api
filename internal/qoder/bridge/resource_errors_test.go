@@ -23,6 +23,15 @@ func queueErrorFixture() (string, string, string) {
 	return ticket, business, fmt.Sprintf(`{"code":403,"message":%q}`, business)
 }
 
+func TestLoopStopsQoderWithoutRetry(t *testing.T) {
+	var failure error
+	dispatch := deltaDispatcher(func(Delta) { t.Fatal("loop delivered") }, &failure)
+	inner := fmt.Sprintf(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":%q}}]}}]}`, strings.Repeat(" ", 32768))
+	if dispatch(fmt.Sprintf(`data: {"body":%q}`, inner)) || failure == nil || isRetryableStreamError(failure) || ErrorStatus(failure) != 502 || wireError(failure, "server_error")["code"] != "reply_loop" {
+		t.Fatal(failure)
+	}
+}
+
 func TestResourceErrorsAcrossCompleteFrames(t *testing.T) {
 	ticket, business, outer := queueErrorFixture()
 	for _, tc := range []struct {

@@ -12,6 +12,7 @@ import (
 	"time"
 	"work2api/internal/streamwatch"
 
+	"work2api/internal/core/protocol"
 	"work2api/internal/core/protocol/chatstream"
 	"work2api/internal/core/provider"
 	"work2api/internal/workbuddy/adapters"
@@ -393,7 +394,11 @@ func ErrToHTTP(err error) (int, map[string]any) {
 	if ae, ok := err.(*apiError); ok {
 		return ae.Status, ae.Body
 	}
-	if ue, ok := err.(*upstream.UpstreamError); ok {
+	var ue *upstream.UpstreamError
+	if errors.As(err, &ue) {
+		if ue.ToolArgumentsLoop {
+			return 502, map[string]any{"error": protocol.ToolLoopDetail()}
+		}
 		return ue.StatusCode, SafeErr(ue.Raw, ue.StatusCode)
 	}
 	return 502, errBody(502, "upstream error: "+err.Error(), "upstream_error").Body

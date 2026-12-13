@@ -129,6 +129,8 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 			var apiErr *provider.APIError
 			if errors.As(err, &apiErr) {
 				writeAPIErr(writer, apiErr)
+			} else if errors.Is(err, protocol.ErrToolArgumentsLoop) {
+				protocol.WriteError(writer, protocol.Protocol(proto), 502, err.Error(), "reply_loop", "")
 			} else {
 				writeAPIErr(writer, errBody(502, "供应商未完成请求，请检查渠道配置后重试", "upstream_error"))
 			}

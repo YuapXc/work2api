@@ -882,7 +882,7 @@ func billedCredits(usage map[string]any) *float64 {
 	if usage["billable"] == false {
 		return new(float64)
 	}
-	for _, key := range []string{"credit", "credits", "original_credits"} {
+	for _, key := range []string{"credit", "credits"} {
 		if value, ok := usage[key].(float64); ok && value >= 0 && !math.IsNaN(value) && !math.IsInf(value, 0) {
 			return &value
 		}

@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptrace"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -108,16 +109,16 @@ func postJSON(ctx context.Context, mgr Credential, url string, body map[string]a
 	return data, err
 }
 
-func postJSONStatus(ctx context.Context, mgr Credential, url string, body map[string]any) (map[string]any, int, error) {
+func postJSONStatus(ctx context.Context, mgr Credential, url string, body map[string]any, detail ...*string) (map[string]any, int, error) {
 	headers, err := billingHeaders(ctx, mgr)
 	if err != nil {
 		noteQuery(ctx, "credential", err)
 		return nil, 0, err
 	}
-	return postWithBillingHeaders(ctx, headers, url, body)
+	return postWithBillingHeaders(ctx, headers, url, body, detail...)
 }
 
-func postWithBillingHeaders(ctx context.Context, headers map[string]string, url string, body map[string]any) (map[string]any, int, error) {
+func postWithBillingHeaders(ctx context.Context, headers map[string]string, url string, body map[string]any, detail ...*string) (map[string]any, int, error) {
 	payload, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
@@ -141,7 +142,29 @@ func postWithBillingHeaders(ctx context.Context, headers map[string]string, url 
 		noteQuery(ctx, "upstream", nil)
 	}
 	var data map[string]any
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&data); err != nil {
+	var decodeErr error
+	if len(detail) > 0 {
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		decodeErr = readErr
+		if decodeErr == nil {
+			decodeErr = json.Unmarshal(raw, &data)
+		}
+		message := str(data["msg"])
+		if message == "" {
+			message = str(data["message"])
+		}
+		if message == "" {
+			nested, _ := data["error"].(map[string]any)
+			message = str(nested["message"])
+		}
+		if message == "" && decodeErr != nil {
+			message = string(raw[:min(len(raw), 16384)])
+		}
+		*detail[0] = queryReason(message, headers)
+	} else {
+		decodeErr = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&data)
+	}
+	if decodeErr != nil {
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			noteQuery(ctx, "invalid_response", nil)
 		}
@@ -689,12 +712,20 @@ func FetchCredits(ctx context.Context, mgr Credential) (*Credit, error) {
 
 type queryKey struct{}
 type QueryError struct {
-	Kind  string
-	cause error
+	Kind   string
+	Reason string
+	cause  error
 }
 
 func (e *QueryError) Unwrap() error { return e.cause }
 func (e *QueryError) Error() string {
+	message := e.message()
+	if e.Reason != "" {
+		message += "：" + e.Reason
+	}
+	return message
+}
+func (e *QueryError) message() string {
 	switch e.Kind {
 	case "login_expired":
 		return "登录授权已失效，请重新授权"
@@ -720,6 +751,33 @@ func (e *QueryError) Error() string {
 		return "未能获取完整额度数据，请稍后重试"
 	}
 }
+
+var queryHTML = regexp.MustCompile(`(?is)<(script|style)[^>]*>.*?</(?:script|style)>|<[^>]*>`)
+var queryJWT = regexp.MustCompile(`\beyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]*`)
+var queryBearer = regexp.MustCompile(`(?i)\bbearer\s+[^\s"',;<>]+`)
+
+func queryReason(message string, headers map[string]string) string {
+	for name, value := range headers {
+		if !strings.EqualFold(name, "Authorization") {
+			continue
+		}
+		token := strings.TrimSpace(strings.TrimPrefix(value, "Bearer "))
+		if len(token) >= 8 {
+			message = strings.ReplaceAll(message, token, "…")
+		}
+	}
+	message = queryJWT.ReplaceAllString(message, "…")
+	message = queryBearer.ReplaceAllString(message, "Bearer …")
+	if strings.HasPrefix(strings.TrimSpace(message), "<") {
+		message = queryHTML.ReplaceAllString(message, " ")
+	}
+	message = strings.Join(strings.Fields(message), " ")
+	runes := []rune(message)
+	if len(runes) > 200 {
+		message = string(runes[:200]) + "…"
+	}
+	return message
+}
 func noteQuery(ctx context.Context, kind string, cause error) {
 	if q, ok := ctx.Value(queryKey{}).(*QueryError); ok {
 		rank := map[string]int{"unavailable": 0, "invalid_response": 1, "incomplete": 1, "upstream": 2, "network": 3, "forbidden": 4, "unauthorized": 5, "credential": 6, "login_expired": 7}
@@ -731,7 +789,8 @@ func noteQuery(ctx context.Context, kind string, cause error) {
 
 // DailyCheckin performs the daily check-in.
 func CheckinStatus(ctx context.Context, mgr Credential) (CheckinResult, error) {
-	data, status, err := postJSONStatus(ctx, mgr, mgr.Endpoint()+"/v2/billing/meter/checkin-activity-status", map[string]any{})
+	var reason string
+	data, status, err := postJSONStatus(ctx, mgr, mgr.Endpoint()+"/v2/billing/meter/checkin-activity-status", map[string]any{}, &reason)
 	if err != nil {
 		return CheckinResult{}, err
 	}
@@ -740,7 +799,7 @@ func CheckinStatus(ctx context.Context, mgr Credential) (CheckinResult, error) {
 	active, activeKnown := activity["active"].(bool)
 	checked, checkedKnown := activity["today_checked_in"].(bool)
 	if status < 200 || status >= 300 || code == nil || *code != 0 || !ok || !activeKnown || active && !checkedKnown {
-		return CheckinResult{}, &QueryError{Kind: "checkin_pending"}
+		return CheckinResult{}, &QueryError{Kind: "checkin_pending", Reason: reason}
 	}
 	if checked {
 		return CheckinResult{Already: true, Outcome: "done", Message: "上游确认今日已签到"}, nil
@@ -761,7 +820,8 @@ func DailyCheckin(ctx context.Context, mgr Credential) (CheckinResult, error) {
 	url := mgr.Endpoint() + "/v2/billing/meter/daily-checkin"
 	var connected atomic.Bool
 	claimCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
-	data, status, err := postJSONStatus(claimCtx, mgr, url, map[string]any{})
+	var reason string
+	data, status, err := postJSONStatus(claimCtx, mgr, url, map[string]any{}, &reason)
 	if err != nil {
 		var query *QueryError
 		if errors.As(err, &query) && query.Kind == "network" {
@@ -788,21 +848,18 @@ func DailyCheckin(ctx context.Context, mgr Credential) (CheckinResult, error) {
 		if err == nil && (probeStatus == http.StatusUnauthorized || code != nil && *code == 12153) {
 			return CheckinResult{}, &QueryError{Kind: "login_expired"}
 		}
-		return CheckinResult{}, &QueryError{Kind: "unauthorized"}
+		return CheckinResult{}, &QueryError{Kind: "unauthorized", Reason: reason}
 	}
 	lower := strings.ToLower(str(data["msg"]) + " " + str(data["message"]))
 	processing := status == http.StatusTooManyRequests && (strings.Contains(lower, "请求处理中") || strings.Contains(lower, "request is being processed") || strings.Contains(lower, "request processing"))
 	if processing || status >= 500 {
-		return CheckinResult{}, &QueryError{Kind: "checkin_pending"}
+		return CheckinResult{}, &QueryError{Kind: "checkin_pending", Reason: reason}
 	}
 	if status == http.StatusTooManyRequests {
-		return CheckinResult{}, &QueryError{Kind: "upstream"}
+		return CheckinResult{}, &QueryError{Kind: "upstream", Reason: reason}
 	}
 	codeRaw, hasCode := data["code"]
-	msg := str(data["msg"])
-	if msg == "" {
-		msg = str(data["message"])
-	}
+	msg := reason
 	if !hasCode {
 		if status >= 200 && status < 300 {
 			return CheckinResult{}, &QueryError{Kind: "checkin_pending"}

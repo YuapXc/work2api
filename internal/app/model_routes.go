@@ -884,15 +884,18 @@ func (s *Server) dispatchModelRoute(w http.ResponseWriter, r *http.Request, prot
 }
 
 func (w *routeWriter) canTryNext(model string) bool {
-	if w.status == 429 || w.status >= 500 {
-		return true
-	}
 	var body struct {
 		Error struct {
 			Type   string          `json:"type"`
 			Code   json.RawMessage `json:"code"`
 			Reason string          `json:"reason"`
 		} `json:"error"`
+	}
+	if w.status == 429 || w.status >= 500 {
+		if json.Unmarshal(w.errorBody.Bytes(), &body) == nil && (body.Error.Type == "reply_loop" || string(body.Error.Code) == `"reply_loop"`) {
+			return false
+		}
+		return true
 	}
 	channel, _, _ := strings.Cut(physicalModel(model), "/")
 	if (w.status != 400 || channel != "workbuddy") && (channel != "trae" || w.status != 403 && w.status != 400) {

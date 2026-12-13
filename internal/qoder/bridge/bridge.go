@@ -526,6 +526,7 @@ func (b *Bridge) CallQoder(ctx context.Context, agent string, messages []interfa
 // 永不触发、请求挂起；错误由 CallQoder 在流结束后统一返回。
 func deltaDispatcher(onDelta func(Delta), upstreamErr *error) func(string) bool {
 	var toolIndexes protocol.ToolCallIndexes
+	var argumentsGuard protocol.ToolArgumentGuard
 	var textTools protocol.TextToolParser
 	emitParts := func(text string, final bool) bool {
 		parts, err := textTools.Feed(text, final)
@@ -561,6 +562,10 @@ func deltaDispatcher(onDelta func(Delta), upstreamErr *error) func(string) bool 
 			delta.Content, delta.FinishReason = "", ""
 			if !delta.isEmpty() {
 				toolIndexes.NormalizeTools(0, delta.ToolCalls)
+				if argumentsGuard.Calls(0, delta.ToolCalls) {
+					*upstreamErr = protocol.ErrToolArgumentsLoop
+					return false
+				}
 				onDelta(delta)
 			}
 			if !emitParts(content, finish != "") {

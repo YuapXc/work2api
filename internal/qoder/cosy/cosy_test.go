@@ -2,8 +2,32 @@ package cosy
 
 import (
 	"bytes"
+	"encoding/base64"
 	"testing"
 )
+
+func TestEncodeMatchesPreviousWireBytes(t *testing.T) {
+	for n := 0; n < 4100; n++ {
+		plain := make([]byte, n)
+		for i := range plain {
+			plain[i] = byte(i*31 + n)
+		}
+		std := base64.StdEncoding.EncodeToString(plain)
+		a := len(std) / 3
+		old := []byte(std[len(std)-a:] + std[a:len(std)-a] + std[:a])
+		for i, b := range old {
+			if b == '=' {
+				old[i] = customPad
+			} else {
+				old[i] = customAlphabet[bytes.IndexByte([]byte(stdAlphabet), b)]
+			}
+		}
+		got, err := Encode(plain)
+		if err != nil || got != string(old) {
+			t.Fatalf("length %d differs", n)
+		}
+	}
+}
 
 // TestEncodeDecodeRoundTrip proves the permuted-base64 codec is reversible for
 // a range of payload lengths (the rearrangement uses n/3, so exercise several).

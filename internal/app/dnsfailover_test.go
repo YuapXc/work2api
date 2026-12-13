@@ -1331,6 +1331,34 @@ func (f *preambleFailureUpstream) StreamUpstream(_ context.Context, _ map[string
 	}
 	return yield("data: [DONE]")
 }
+func TestWorkBuddyCutRetryBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		content, diagnostic, loop bool
+		calls                     int
+	}{
+		{"preamble", false, false, false, 2}, {"started", true, false, false, 1}, {"diagnostic", false, true, false, 1}, {"loop", false, false, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, acc := newDNSFailoverOrch(t, &failingUpstream{})
+			client := &preambleFailureUpstream{content: tc.content, fault: &upstream.UpstreamError{StatusCode: 502, ToolCallCut: !tc.loop, ToolArgumentsLoop: tc.loop}}
+			o.wb.UpstreamClient = client
+			ctx := provider.WithInvocation(t.Context(), provider.Invocation{Provider: "workbuddy", Diagnostic: tc.diagnostic})
+			var lines []string
+			_, err := o.openUpstream(ctx, acc, map[string]any{"model": "test-model"}, "test-model", "", func(line string) error { lines = append(lines, line); return nil }, nil)
+			if (err == nil) != (tc.calls == 2) || client.calls != tc.calls || acc.CooldownUntil > nowSec() || tc.calls == 2 && len(lines) != 3 {
+				t.Fatal(err, client.calls, lines, acc.CooldownUntil)
+			}
+			if tc.loop {
+				status, detail := errToHTTP(err)
+				if status != 502 || detail["error"].(map[string]any)["code"] != "reply_loop" {
+					t.Fatal(status, detail)
+				}
+			}
+		})
+	}
+}
+
 func TestWorkBuddyPreambleFailover(t *testing.T) {
 	for _, content := range []bool{false, true} {
 		t.Run(fmt.Sprint(content), func(t *testing.T) {

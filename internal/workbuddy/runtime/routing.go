@@ -332,6 +332,7 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 	compatLevel := 0
 	requestCompatLevel := 0
 	imageRecoveryStage := 0
+	cutRetried := false
 	var candidates [3]struct {
 		body           map[string]any
 		matched, ready bool
@@ -530,6 +531,18 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 		}
 		if aerr, ok := err.(*apiError); ok && (aerr.Status == 429 || aerr.Status == 401 || aerr.Status == 403) {
 			return acc, err
+		}
+		if upstreamErr && ue.ToolArgumentsLoop {
+			return acc, err
+		}
+		if upstreamErr && ue.ToolCallCut {
+			if started || cutRetried || attempt+1 >= maxFailoverAttempts || !recoveryAvailable(ctx) || provider.CurrentInvocation(ctx).Diagnostic {
+				return acc, err
+			}
+			cutRetried = true
+			compatUID, compatLevel = acc.UID, level
+			delete(tried, acc.UID)
+			continue
 		}
 		if started {
 			if upstreamErr {

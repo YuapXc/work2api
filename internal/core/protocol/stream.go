@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"work2api/internal/jsonutil"
 	"work2api/internal/streamwatch"
 )
 
@@ -18,6 +19,132 @@ var errStreamUpstreamFailure = errors.New("upstream stream failure delivered")
 var errStreamNormalTermination = errors.New("upstream stream terminated normally")
 
 var errSSEUnexpectedEOF = errors.New("unexpected end of SSE stream")
+
+var ErrToolArgumentsLoop = errors.New("上游工具参数连续空白过长，已结束本次回复，请检查后重新发起请求")
+
+// ToolArgumentGuard counts each call independently and keeps no argument text.
+type ToolArgumentGuard struct{ calls map[string]*argumentBlankRun }
+type argumentBlankRun struct {
+	n, digits, hex int
+	escaped        bool
+}
+
+func (g *ToolArgumentGuard) Add(key, text string, jsonText bool) bool {
+	if text == "" {
+		return false
+	}
+	if g.calls == nil {
+		g.calls = map[string]*argumentBlankRun{}
+	}
+	r := g.calls[key]
+	if r == nil {
+		r = &argumentBlankRun{}
+		g.calls[key] = r
+	}
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		switch {
+		case r.digits > 0:
+			v := -1
+			switch {
+			case c >= '0' && c <= '9':
+				v = int(c - '0')
+			case c >= 'a' && c <= 'f':
+				v = int(c-'a') + 10
+			case c >= 'A' && c <= 'F':
+				v = int(c-'A') + 10
+			}
+			if v < 0 {
+				r.digits, r.n = 0, 0
+				continue
+			}
+			r.hex = r.hex<<4 | v
+			r.digits++
+			if r.digits <= 4 {
+				continue
+			}
+			r.digits = 0
+			if r.hex == ' ' || r.hex == '\t' || r.hex == '\n' || r.hex == '\r' {
+				r.n++
+			} else {
+				r.n = 0
+			}
+		case r.escaped:
+			r.escaped = false
+			switch c {
+			case 'n', 't', 'r':
+				r.n++
+			case 'u':
+				r.digits, r.hex = 1, 0
+				continue
+			default:
+				r.n = 0
+			}
+		case jsonText && c == '\\':
+			r.escaped = true
+			continue
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			r.n++
+		default:
+			r.n = 0
+		}
+		if r.n >= 32768 {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *ToolArgumentGuard) frame(from Protocol, name string, value map[string]any) bool {
+	switch from {
+	case Chat:
+		return g.Chat(value)
+	case Anthropic:
+		delta := jsonutil.MapAt(value, "delta")
+		if jsonutil.StringAt(delta, "type") == "input_json_delta" {
+			return g.Add(fmt.Sprint(value["index"]), jsonutil.StringAt(delta, "partial_json"), true)
+		}
+	case Responses:
+		typ := jsonutil.FirstString(jsonutil.StringAt(value, "type"), name)
+		if typ == "response.custom_tool_call_input.delta" || typ == "response.function_call_arguments.delta" {
+			return g.Add(responseToolKey(value, nil), jsonutil.StringAt(value, "delta"), typ == "response.function_call_arguments.delta")
+		}
+	}
+	return false
+}
+
+func (g *ToolArgumentGuard) Chat(chunk map[string]any) bool {
+	choices, _ := chunk["choices"].([]any)
+	for _, raw := range choices {
+		choice, _ := raw.(map[string]any)
+		delta, _ := choice["delta"].(map[string]any)
+		calls, _ := delta["tool_calls"].([]any)
+		if g.Calls(choice["index"], calls) {
+			return true
+		}
+		fn, _ := delta["function_call"].(map[string]any)
+		args, _ := fn["arguments"].(string)
+		if args != "" && g.Add(fmt.Sprint(choice["index"], "/legacy"), args, true) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *ToolArgumentGuard) Calls(choice any, calls []any) bool {
+	if choice == nil {
+		choice = 0
+	}
+	for _, raw := range calls {
+		call, _ := raw.(map[string]any)
+		fn, _ := call["function"].(map[string]any)
+		args, _ := fn["arguments"].(string)
+		if args != "" && g.Add(fmt.Sprint(choice, "/", call["index"]), args, true) {
+			return true
+		}
+	}
+	return false
+}
 
 type downstreamStreamError struct{ error }
 
@@ -32,23 +159,24 @@ const (
 )
 
 type bridgeStreamEvent struct {
-	NativeThinking map[string]any
-	SealSource     Protocol
-	Kind           string
-	ResponseID     string
-	Model          string
-	Text           string
-	Signature      string
-	ToolKey        string
-	ToolID         string
-	ToolName       string
-	Stop           string
-	Error          string
-	ErrorType      string
-	ErrorCode      any
-	ErrorStatus    int
-	Encrypted      string
-	Usage          *Usage
+	ReasoningContext string
+	NativeThinking   map[string]any
+	SealSource       Protocol
+	Kind             string
+	ResponseID       string
+	Model            string
+	Text             string
+	Signature        string
+	ToolKey          string
+	ToolID           string
+	ToolName         string
+	Stop             string
+	Error            string
+	ErrorType        string
+	ErrorCode        any
+	ErrorStatus      int
+	Encrypted        string
+	Usage            *Usage
 }
 
 func transcodeStream(w http.ResponseWriter, reader io.Reader, from, to Protocol, model string) error {
@@ -212,52 +340,40 @@ func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 	defer release()
 	writer := &sseFlushWriter{writer: w, flush: http.NewResponseController(w).Flush}
 	var copyErr error
-	if protocol == Chat {
-		var encoded []byte
-		var rewriteErr error
-		if rewrite != nil {
-			observer.parser.rewrite = func(value map[string]any) error {
-				var changed bool
-				changed, rewriteErr = rewrite(value)
-				if changed && rewriteErr == nil {
-					encoded, rewriteErr = json.Marshal(value)
-				}
-				return nil
+	var encoded []byte
+	var rewriteErr error
+	if protocol == Chat && rewrite != nil {
+		observer.parser.rewrite = func(value map[string]any) error {
+			var changed bool
+			changed, rewriteErr = rewrite(value)
+			if changed && rewriteErr == nil {
+				encoded, rewriteErr = json.Marshal(value)
 			}
+			return nil
 		}
-		observer.onFrame = func(frame []byte) error {
-			if rewriteErr != nil {
-				return downstreamStreamError{rewriteErr}
-			}
-			if observer.empty {
-				emitter := newBridgeStreamEmitter(w, w, protocol, model)
-				return emitter.Emit(bridgeStreamEvent{Kind: "error", Error: "upstream returned an empty Chat stream without finish_reason", ErrorType: "empty_response"})
-			}
-			if encoded != nil {
-				frame = replaceSSEData(frame, encoded)
-				encoded = nil
-			}
-			_, err := writer.Write(frame)
-			return err
+	}
+	observer.onFrame = func(frame []byte) error {
+		if rewriteErr != nil {
+			return downstreamStreamError{rewriteErr}
 		}
+		if observer.empty && protocol == Chat {
+			emitter := newBridgeStreamEmitter(w, w, protocol, model)
+			return emitter.Emit(bridgeStreamEvent{Kind: "error", Error: "upstream returned an empty Chat stream without finish_reason", ErrorType: "empty_response"})
+		}
+		if encoded != nil {
+			frame = replaceSSEData(frame, encoded)
+			encoded = nil
+		}
+		if observer.loop {
+			return nil
+		}
+		_, err := writer.Write(frame)
+		return err
 	}
 	for {
 		n, readErr := reader.Read(buffer)
 		if n > 0 {
-			accepted, observeErr := observer.Write(buffer[:n])
-			written := accepted
-			var err error
-			if observer.onFrame == nil {
-				written, err = writer.Write(buffer[:accepted])
-			}
-			if err != nil {
-				copyErr = err
-				break
-			}
-			if written != accepted {
-				copyErr = io.ErrShortWrite
-				break
-			}
+			_, observeErr := observer.Write(buffer[:n])
 			if observeErr != nil {
 				copyErr = observeErr
 				break
@@ -278,6 +394,13 @@ func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 		}
 	}
 	usage := observer.Finish()
+	if observer.loop && copyErr == nil {
+		err := newBridgeStreamEmitter(w, w, protocol, model).emitError(toolLoopEvent())
+		if err != nil {
+			return usage, observer.Reported(), err
+		}
+		return usage, observer.Reported(), ErrToolArgumentsLoop
+	}
 	if observer.ErrorTermination() {
 		if copyErr != nil {
 			return usage, observer.Reported(), copyErr
@@ -326,6 +449,7 @@ func replaceSSEData(frame, payload []byte) []byte {
 type streamUsageObserver struct {
 	onFrame  func([]byte) error
 	empty    bool
+	loop     bool
 	parser   *bridgeStreamParser
 	buffer   []byte
 	scan     int
@@ -450,8 +574,10 @@ func (observer *streamUsageObserver) consume(frame []byte) {
 				observer.normal = true
 			case "finish":
 				observer.usage.FinishReason = event.Stop
+				observer.usage.ReasoningContext = event.ReasoningContext
 			case "error":
 				observer.error = true
+				observer.loop = event.ErrorType == "reply_loop"
 				observer.empty = event.ErrorType == "empty_response"
 				if observer.parser.generationCtx != nil {
 					streamwatch.StreamError(observer.parser.generationCtx, event.ErrorStatus)

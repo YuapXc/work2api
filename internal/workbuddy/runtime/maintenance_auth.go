@@ -86,6 +86,9 @@ func (r *Runtime) checkinAccount(ctx context.Context, acc *pool.Account) (billin
 		if pending == day {
 			status, err := billing.CheckinStatus(ctx, mgr)
 			if err != nil || !valid() {
+				if err != nil && valid() {
+					return billing.CheckinResult{Outcome: "pending"}, err
+				}
 				return billing.CheckinResult{Outcome: "pending"}, &billing.QueryError{Kind: "checkin_pending"}
 			}
 			if status.Outcome != "available" {

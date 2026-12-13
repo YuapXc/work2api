@@ -25,6 +25,78 @@ import (
 	"work2api/internal/workbuddy/upstream"
 )
 
+func TestWorkBuddyToolResidue(t *testing.T) {
+	const tags = "</｜｜DSML｜｜ invoke>\r\n</||DSML|| calls>"
+	for _, tc := range []struct {
+		name, text, want, finish string
+		cut, call, noTools       bool
+	}{
+		{name: "only", text: tags, cut: true},
+		{name: "multitag", text: "  </|DSML| a> </｜DSML｜ b> \n", cut: true},
+		{name: "quote", text: "use </｜DSML｜ calls> as text\n", want: "use </｜DSML｜ calls> as text\n"},
+		{name: "answer", text: " \n" + tags + "\n答复\n" + tags, want: " \n答复\n"},
+		{name: "incomplete", text: "</|DSML| inv", want: "</|DSML| inv"},
+		{name: "ordinary", text: tags, want: tags, noTools: true},
+		{name: "filtered", text: tags, finish: "content_filter"},
+		{name: "actual", text: tags, finish: "tool_calls", call: true},
+	} {
+		if tc.finish == "" {
+			tc.finish = "stop"
+		}
+		for _, mode := range []string{"json", "sse", "coalesced"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					message := map[string]any{"role": "assistant"}
+					if tc.call {
+						message["tool_calls"] = []any{map[string]any{"index": 0, "id": "a", "type": "function", "function": map[string]any{"name": "echo", "arguments": `{"ok":1}`}}}
+					}
+					if mode == "json" {
+						w.Header().Set("Content-Type", "application/json")
+						message["content"] = tc.text
+						json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": message, "finish_reason": tc.finish}}})
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					for _, r := range tc.text {
+						raw, _ := json.Marshal(string(r))
+						fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%s}}]}\n\n", raw)
+					}
+					raw, _ := json.Marshal(message)
+					fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":%s,\"finish_reason\":%q}]}\n\ndata: [DONE]\n\n", raw, tc.finish)
+				}))
+				defer srv.Close()
+				body := map[string]any{"model": "test"}
+				if !tc.noTools {
+					body["tools"] = []any{map[string]any{"type": "function", "function": map[string]any{"name": "echo"}}}
+				}
+				ctx := t.Context()
+				if mode == "coalesced" {
+					ctx = upstream.WithReasoningCoalescing(ctx)
+				}
+				reply, err := upstream.CollectStream("test", func(yield upstream.LineFunc) error {
+					return upstream.NewClient(srv.Client()).StreamUpstream(ctx, nil, body, srv.URL, yield)
+				})
+				if tc.cut {
+					var fault *upstream.UpstreamError
+					if !errors.As(err, &fault) || !fault.ToolCallCut || fault.StatusCode != 502 {
+						t.Fatalf("expected cut, got %v / %v", err, reply)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				choice := reply["choices"].([]any)[0].(map[string]any)
+				msg := choice["message"].(map[string]any)
+				got, _ := msg["content"].(string)
+				if got != tc.want || choice["finish_reason"] != tc.finish || (msg["tool_calls"] != nil) != tc.call {
+					t.Fatalf("unexpected reply: %v", reply)
+				}
+			})
+		}
+	}
+}
+
 func TestBusinessFaultTransportNormalization(t *testing.T) {
 	for _, tc := range []struct {
 		raw  string

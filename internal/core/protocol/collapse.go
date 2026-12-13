@@ -88,6 +88,9 @@ func collapseStream(ctx context.Context, reader io.Reader, protocol, target Prot
 				terminated = true
 				return errStreamNormalTermination
 			case "error":
+				if event.ErrorType == "reply_loop" {
+					return ErrToolArgumentsLoop
+				}
 				streamErr = fmt.Errorf("%s", firstNonEmpty(event.Error, "upstream stream failed"))
 				return errStreamUpstreamFailure
 			default:
@@ -235,6 +238,7 @@ func (acc *collapseAccumulator) apply(event bridgeStreamEvent) {
 	case "finish":
 		acc.response.Stop = event.Stop
 		acc.response.Usage.FinishReason = event.Stop
+		acc.response.Usage.ReasoningContext = event.ReasoningContext
 	}
 }
 

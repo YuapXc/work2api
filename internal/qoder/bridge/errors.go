@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"work2api/internal/core/protocol"
 )
 
 // 错误类型（透传给客户端的 error.type 字段）
@@ -285,6 +287,9 @@ func sessionBlocked(status int, detail string) bool {
 }
 
 func wireError(err error, defaultType string) map[string]interface{} {
+	if errors.Is(err, protocol.ErrToolArgumentsLoop) {
+		return protocol.ToolLoopDetail()
+	}
 	message, kind := FriendlyError(err)
 	if kind == "" || kind == "qoder_error" {
 		kind = defaultType
@@ -461,6 +466,9 @@ func FriendlyError(err error) (string, string) {
 //   - 其余结构化错误 → 透传上游合法 4xx/5xx
 //   - 无结构化状态 → 500
 func ErrorStatus(err error) int {
+	if errors.Is(err, protocol.ErrToolArgumentsLoop) {
+		return http.StatusBadGateway
+	}
 	var ue *UpstreamError
 	if errors.As(err, &ue) {
 		switch ue.ErrType {

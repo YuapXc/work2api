@@ -30,8 +30,50 @@ func externalProtocol(p provider.Protocol) protocol.Protocol {
 	}
 }
 
-// Serve handles one inference request end-to-end, writing the client response
-// to req.Writer and returning a usage report for the caller to log.
+func (rt *Runtime) reasoningClaim(req provider.ServeRequest, route Route, model, account string) func(protocol.Usage) {
+	if req.Protocol != provider.ProtocolResponses || !(strings.Contains(strings.ToLower(req.Headers.Get("User-Agent")), "codex") || strings.Contains(strings.ToLower(req.Headers.Get("Originator")), "codex")) {
+		return nil
+	}
+	thread := jsonutil.FirstString(provider.BoundedSessionID(req.Headers.Get("Thread-Id")), provider.BoundedSessionID(req.Headers.Get("X-Client-Request-Id")), provider.HeaderSessionID(req.Headers))
+	if thread == "" || account == "" {
+		return nil
+	}
+	key := provider.ScopedSessionID(req.Caller, req.Headers, "opencode/"+string(route.Tier)+"/"+account, model, thread)
+	rt.reasoningMu.Lock()
+	_, all := rt.reasoningAll[key]
+	rt.reasoningMu.Unlock()
+	if all && route.Protocol == protocol.Responses {
+		req.Writer.Header().Set("X-Reasoning-Included", "true")
+	}
+	return func(usage protocol.Usage) {
+		if route.Protocol != protocol.Responses {
+			usage.ReasoningContext = "current_turn"
+		}
+		if usage.ReasoningContext == "" || usage.FinishReason == "error" || usage.FinishReason == "" {
+			return
+		}
+		rt.reasoningMu.Lock()
+		defer rt.reasoningMu.Unlock()
+		if usage.ReasoningContext != "all_turns" {
+			delete(rt.reasoningAll, key)
+			return
+		}
+		if rt.reasoningAll == nil {
+			rt.reasoningAll = make(map[string]time.Time)
+		}
+		if _, exists := rt.reasoningAll[key]; !exists && len(rt.reasoningAll) >= 512 {
+			oldest := ""
+			for id, seen := range rt.reasoningAll {
+				if oldest == "" || seen.Before(rt.reasoningAll[oldest]) {
+					oldest = id
+				}
+			}
+			delete(rt.reasoningAll, oldest)
+		}
+		rt.reasoningAll[key] = time.Now()
+	}
+}
+
 func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result provider.UsageReport, serveErr error) {
 	if !rt.Ready() {
 		return provider.UsageReport{}, errors.New("opencode 未配置")
@@ -100,6 +142,13 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 	payload, toolNames := aliasClientTools(payload, external, route.Anonymous, compatibilityTools)
 	payload = describeClientTools(payload, external, toolNames, compatibilityTools)
 	var aliasWriter *toolAliasWriter
+	var heard func(protocol.Usage)
+	var usage protocol.Usage
+	defer func() {
+		if heard != nil && serveErr == nil && result.Status == "ok" && ctx.Err() == nil {
+			heard(usage)
+		}
+	}()
 	if len(toolNames) > 0 || compatibilityTools {
 		blocked := map[string]bool{}
 		for _, original := range toolNames {
@@ -160,6 +209,7 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 		msg := copyErrorResponse(w, external, resp, ids.Request)
 		return provider.UsageReport{Status: "error", Error: msg}, nil
 	}
+	heard = rt.reasoningClaim(req, upstreamRoute, model, accountUID)
 
 	if stream {
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -169,7 +219,6 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 		// 看门狗：空闲 180s / 总时长 30min，防上游建流后挂住（三通道同款）。
 		watch := streamwatch.NewWatch(resp.Body, ctx, 0, 0)
 		defer watch.Close()
-		var usage protocol.Usage
 		var known bool
 		if external == protocol.Chat && upstreamRoute.Protocol == protocol.Chat && aliasWriter != nil {
 			w.Header().Del("Content-Length")
@@ -197,7 +246,6 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 	}
 
 	var responseBody []byte
-	var usage protocol.Usage
 	var known bool
 	responseProtocol := upstreamRoute.Protocol
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
@@ -218,6 +266,12 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 		}
 		if err != nil {
 			rt.logger.Warn("stream collapse failed", "component", "opencode.conversion", "request_id", ids.Request, "model", model, "error", err)
+			if errors.Is(err, protocol.ErrToolArgumentsLoop) {
+				protocol.WriteError(w, external, http.StatusBadGateway, err.Error(), "reply_loop", ids.Request)
+				report := usageReport(usage, known)
+				report.Status, report.Error = "error", err.Error()
+				return report, nil
+			}
 			protocol.WriteError(w, external, http.StatusBadGateway, "unsupported upstream response", "upstream_error", ids.Request)
 			report := usageReport(usage, known)
 			report.Status, report.Error = "error", "collapse failed"

@@ -379,6 +379,85 @@ func TestResponsesThinkingBudgetReachesNativeMessages(t *testing.T) {
 	}
 }
 
+type disconnectedCodexWriter struct{ *httptest.ResponseRecorder }
+
+func (disconnectedCodexWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestCodexReasoningHeaderTracksDeliveredTurns(t *testing.T) {
+	transports, err := newTransportPool([]string{"direct"}, PerformanceConfig{}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transports.items[0].checking.Store(true)
+	var body, contentType string
+	transports.items[0].client = &http.Client{Transport: fallbackTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+	zen, _ := newNodePool([]string{"fixture-key"}, transports, time.Second)
+	cfg := Config{Retry: RetryConfig{MaxAttempts: 1, TimeoutSeconds: 3}}
+	cfg.Upstream.Zen = "https://zen.invalid"
+	catalog := NewCatalog(TierZen, map[string]string{"fixture": "responses"})
+	catalog.zen["fixture"] = true
+	rt := &Runtime{cfg: cfg, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), transports: transports, zenNodes: zen, goNodes: &nodePool{}, anonymous: newAnonymousPool(false, transports, time.Second), catalog: catalog, goSubscription: &subscriptionState{}, ready: true}
+	for _, tc := range []struct {
+		thread, key, reply string
+		stream, want       bool
+	}{
+		{"a", "one", "all_turns", false, false},
+		{"b", "one", "", false, false},
+		{"a", "two", "", false, false},
+		{"a", "one", "", true, true},
+		{"a", "one", "current_turn", true, true},
+		{"a", "one", "all_turns", true, false},
+		{"a", "one", "default", false, true},
+		{"a", "one", "collapse", false, false},
+		{"a", "one", "translate", false, false},
+		{"a", "one", "", false, false},
+		{"failed", "one", "disconnect", true, false},
+		{"failed", "one", "", false, false},
+		{"", "one", "all_turns", false, false},
+		{"", "one", "", false, false},
+	} {
+		contentType = "application/json"
+		catalog.protocols["fixture"] = protocol.Responses
+		response := map[string]any{"id": "resp_test", "status": "completed", "object": "response", "output": []any{map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "ok"}}}}, "usage": map[string]int{"input_tokens": 3, "output_tokens": 1}}
+		if tc.reply != "" {
+			response["reasoning"] = map[string]any{"context": tc.reply}
+		}
+		if tc.reply == "default" {
+			response["reasoning"] = map[string]any{}
+		}
+		if tc.reply == "collapse" || tc.reply == "disconnect" {
+			response["reasoning"] = map[string]any{"context": "all_turns"}
+		}
+		data, _ := json.Marshal(response)
+		body = string(data)
+		if tc.stream || tc.reply == "collapse" {
+			contentType = "text/event-stream"
+			body = "data: {\"type\":\"response.completed\",\"response\":" + body + "}\n\n"
+		}
+		if tc.reply == "translate" {
+			catalog.protocols["fixture"] = protocol.Chat
+			body = `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`
+		}
+		w := httptest.NewRecorder()
+		var writer http.ResponseWriter = w
+		if tc.reply == "disconnect" {
+			writer = disconnectedCodexWriter{w}
+		}
+		report, err := rt.Serve(t.Context(), provider.ServeRequest{Protocol: provider.ProtocolResponses, Headers: http.Header{"Thread-Id": {tc.thread}, "User-Agent": {"codex_cli_rs/1"}, "Authorization": {"Bearer " + tc.key}}, Writer: writer, Payload: map[string]any{"model": "opencode/fixture", "input": "hello", "stream": tc.stream}})
+		if tc.reply == "disconnect" {
+			if report.Status == "ok" {
+				t.Fatal("failed write reported as success")
+			}
+			continue
+		}
+		if err != nil || report.Status != "ok" || w.Code != 200 || (w.Result().Header.Get("X-Reasoning-Included") == "true") != tc.want {
+			t.Fatalf("%+v: err=%v report=%+v headers=%v body=%s", tc, err, report, w.Result().Header, w.Body)
+		}
+	}
+}
+
 func TestNonStreamingOpenCodeDetectsMislabelledJSON(t *testing.T) {
 	const reply = `{"id":"chat_fixture","object":"chat.completion","model":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}`
 	const stream = "data: " + `{"id":"chat_fixture","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}` + "\n\ndata: [DONE]\n\n"

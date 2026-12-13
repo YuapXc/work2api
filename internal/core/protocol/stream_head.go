@@ -89,7 +89,7 @@ func ReadStreamHead(reader *bufio.Reader, from Protocol) ([]byte, error) {
 				}
 				return nil, &StreamHeadError{Status: status, Body: body}
 			}
-			if ev.Kind == "done" || (ev.Kind == "text" || ev.Kind == "reasoning") && ev.Text != "" || ev.Kind == "tool_start" && (ev.ToolName != "" || ev.ToolID != "") || ev.Kind == "tool_delta" && ev.Text != "" {
+			if ev.Kind == "done" || visibleStreamContent(ev) || ev.Kind == "tool_start" && (ev.ToolName != "" || ev.ToolID != "") || ev.Kind == "tool_delta" && ev.Text != "" {
 				ready = true
 			}
 		}
@@ -101,6 +101,11 @@ func ReadStreamHead(reader *bufio.Reader, from Protocol) ([]byte, error) {
 	}
 }
 
+func visibleStreamContent(ev bridgeStreamEvent) bool {
+	return ev.Kind == "text" && strings.TrimSpace(ev.Text) != "" ||
+		ev.Kind == "reasoning" && (ev.Text != "" || ev.Encrypted != "" || ev.NativeThinking != nil)
+}
+
 // EmptyReplyProbe delays only a bounded SSE prelude until output is known.
 type EmptyReplyProbe struct {
 	parser             *bridgeStreamParser
@@ -108,6 +113,7 @@ type EmptyReplyProbe struct {
 	data               string
 	event              string
 	stop               string
+	blank              bool
 	Done, Empty, Ready bool
 }
 
@@ -162,8 +168,10 @@ func (p *EmptyReplyProbe) Observe(data []byte) {
 		for _, ev := range events {
 			switch ev.Kind {
 			case "text", "reasoning":
-				if ev.Text != "" || ev.Encrypted != "" || ev.NativeThinking != nil {
+				if visibleStreamContent(ev) {
 					p.Ready = true
+				} else if ev.Kind == "text" && ev.Text != "" {
+					p.blank = true
 				}
 			case "error":
 				if ev.ErrorType == "empty_response" {
@@ -180,7 +188,7 @@ func (p *EmptyReplyProbe) Observe(data []byte) {
 				}
 			case "done":
 				p.Done = true
-				p.Empty = !p.Ready && p.stop == "stop"
+				p.Empty = !p.Ready && !p.blank && p.stop == "stop"
 				p.Ready = p.Ready || !p.Empty
 			}
 		}

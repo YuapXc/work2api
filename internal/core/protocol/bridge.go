@@ -89,9 +89,10 @@ type bridgeRequest struct {
 }
 
 type Usage struct {
-	InputKnown   bool
-	OutputKnown  bool
-	FinishReason string // observed canonical termination, independent of token availability
+	ReasoningContext string `json:"-"`
+	InputKnown       bool
+	OutputKnown      bool
+	FinishReason     string // observed canonical termination, independent of token availability
 	// Input is the total prompt input, including cache reads and writes. This
 	// matches OpenAI's prompt_tokens semantics and lets each output encoder
 	// split the provider-specific cache fields exactly once.

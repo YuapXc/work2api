@@ -15,7 +15,7 @@ import (
 )
 
 const Version = "1.0.10"
-const AppVersion = "1.1.102-hotfix.6"
+const AppVersion = "1.1.107-hotfix.5"
 
 const ServerPubKeyPEM = `-----BEGIN PUBLIC KEY-----
 MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDA8iMH5c02LilrsERw9t6Pv5Nc
@@ -85,9 +85,9 @@ func SignRequest(payloadB64, cosyKey, cosyDate, body, pathWithoutAlgo string) st
 	return Md5Hex(s)
 }
 
-func BuildPayloadB64(info string) (string, error) {
+func BuildPayloadB64(info, version string) (string, error) {
 	m := map[string]string{
-		"cosyVersion": Version,
+		"cosyVersion": version,
 		"ideVersion":  "",
 		"info":        info,
 		"requestId":   NewUUID(),

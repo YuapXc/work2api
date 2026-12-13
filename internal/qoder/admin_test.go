@@ -59,7 +59,7 @@ func TestUsageCreditsFollowBillableAndUpstreamOrder(t *testing.T) {
 		usage map[string]any
 		want  float64
 	}{
-		{map[string]any{"original_credits": 2.25}, 2.25},
+		{map[string]any{"credits": 0.0, "original_credits": 2.25}, 0},
 		{map[string]any{"credits": 1.5, "original_credits": 2.25}, 1.5},
 		{map[string]any{"credit": 0.0, "credits": 1.5}, 0},
 		{map[string]any{"billable": false, "original_credits": 2.25}, 0},
@@ -68,7 +68,7 @@ func TestUsageCreditsFollowBillableAndUpstreamOrder(t *testing.T) {
 			t.Fatal(tc, got)
 		}
 	}
-	if got := billedCredits(map[string]any{"billable": true}); got != nil {
+	if got := billedCredits(map[string]any{"original_credits": 2.25, "billable": true}); got != nil {
 		t.Fatal("unknown credits became zero")
 	}
 }

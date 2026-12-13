@@ -2253,10 +2253,14 @@ func TestUnifiedRouteFallbackAndNoReplayAfterOutput(t *testing.T) {
 	}{
 		{"retry-before-response", 503, false, 1, 200}, {"request-rejection", 400, false, 0, 400}, {"partial-output", 0, true, 0, 200}, {"empty-success", 0, false, 1, 200}, {"trae-plan-rejection", 403, false, 1, 200},
 		{"trae-model-rejection", 400, false, 1, 200},
+		{"tool-argument-loop", 502, false, 0, 502},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, _ := newDNSFailoverOrch(t, &failingUpstream{})
 			first := &routeProtocolProbe{registryProbe: registryProbe{name: "first", prefix: "first/"}, status: tc.status, partial: tc.partial, empty: tc.name == "empty-success"}
+			if tc.name == "tool-argument-loop" {
+				first.failure = map[string]any{"type": "reply_loop", "code": "reply_loop"}
+			}
 			if tc.name == "trae-plan-rejection" || tc.name == "trae-model-rejection" {
 				first.registryProbe = registryProbe{name: "trae", prefix: "trae/"}
 				code := 1005

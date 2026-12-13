@@ -104,6 +104,68 @@ func rejectionError(kind upstream.ErrKind, status int, code int64) error {
 	return e
 }
 
+type rateAsk struct {
+	at   time.Time
+	idle time.Duration
+}
+
+func (r *Runtime) rateAsked(id string, identity *auth.Auth) rateAsk {
+	if identity.Variant != "cn" && identity.Variant != "solo" {
+		return rateAsk{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	if a := r.accounts[id]; a != nil {
+		ask := rateAsk{at: now}
+		if !a.AskedAt.IsZero() {
+			ask.idle = now.Sub(a.AskedAt)
+		}
+		a.AskedAt = now
+		return ask
+	}
+	return rateAsk{}
+}
+
+func (r *Runtime) rateRejection(id string, code int64, ask rateAsk, rejection error, delay time.Duration) (error, time.Duration) {
+	if code != 4011 || ask.at.IsZero() {
+		return rejection, delay
+	}
+	r.mu.Lock()
+	a := r.accounts[id]
+	long := false
+	if a != nil {
+		if a.RateSince.IsZero() {
+			a.RateSince, a.RateIdle = ask.at, ask.idle
+		}
+		long = time.Since(a.RateSince) >= 30*time.Minute || a.RateIdle >= 30*time.Minute
+	}
+	r.mu.Unlock()
+	if !long {
+		return rejection, delay
+	}
+	e := provider.NewAPIError(429, "Trae 国内账号持续返回 code=4011，已不是短暂限流；可先使用官方客户端或其他有权账号。重新登录未必能恢复", "rate_limit_exceeded")
+	e.Body["error"].(map[string]any)["code"] = int64(4011)
+	if r.db != nil {
+		settings, err := r.db.GetSettings()
+		if err == nil && settings["trae_long_rate_cooldown"] == "1" {
+			delay = max(delay, 30*time.Minute)
+		}
+	}
+	return e, delay
+}
+
+func (r *Runtime) rateAnswered(id string, identity *auth.Auth) {
+	if identity.Variant != "cn" && identity.Variant != "solo" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if a := r.accounts[id]; a != nil {
+		a.RateSince, a.RateIdle = time.Time{}, 0
+	}
+}
+
 func (r *Runtime) forceRefresh(ctx context.Context, id string, identity *auth.Auth) error {
 	if accountID(identity.UID) != id {
 		return errors.New("Trae 账号授权已变更")

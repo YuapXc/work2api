@@ -34,7 +34,11 @@ func NewBearerClient(sess *cosy.SessionContext) *BearerClient {
 }
 
 func (c *BearerClient) buildHeaders(pathSig, body, accept string, extra map[string]string) (map[string]string, error) {
-	payloadB64, err := cosy.BuildPayloadB64(c.sess.Info)
+	version := cosy.Version
+	if c.fingerprint != nil {
+		version = cosy.AppVersion
+	}
+	payloadB64, err := cosy.BuildPayloadB64(c.sess.Info, version)
 	if err != nil {
 		return nil, err
 	}
@@ -53,7 +57,7 @@ func (c *BearerClient) buildHeaders(pathSig, body, accept string, extra map[stri
 		"cache-control":         "no-cache",
 		"accept":                accept,
 		"authorization":         bearer,
-		"cosy-version":          cosy.Version,
+		"cosy-version":          version,
 		"cosy-machineid":        c.sess.MachineId,
 		"cosy-machinetoken":     c.sess.MachineToken,
 		"login-version":         "v2",
@@ -67,7 +71,7 @@ func (c *BearerClient) buildHeaders(pathSig, body, accept string, extra map[stri
 	}
 	if fp := c.fingerprint; fp != nil {
 		h["cosy-machineid"], h["cosy-machinetoken"], h["cosy-machinetype"] = fp.MachineID, fp.MachineToken, fp.MachineType
-		h["cosy-clienttype"], h["cosy-version"], h["user-agent"] = "10", cosy.AppVersion, "undici"
+		h["cosy-clienttype"], h["user-agent"] = "10", "undici"
 		if code := fp.HeaderMachineCode(); code != "" {
 			h["cosy-machinecode"] = code
 		}

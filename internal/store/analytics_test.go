@@ -89,6 +89,9 @@ func TestAnalyticsMemoryFallbackAndFreshToday(t *testing.T) {
 	if d.analyticsDB != nil {
 		t.Fatal("memory DB must use its original connection")
 	}
+	if _, err := d.db.Exec(`INSERT INTO usage_logs(ts,model,total_tokens) VALUES(unixepoch()+60,'future',777)`); err != nil {
+		t.Fatal(err)
+	}
 	before, err := d.UsageSummary()
 	if err != nil {
 		t.Fatal(err)
@@ -103,8 +106,8 @@ func TestAnalyticsMemoryFallbackAndFreshToday(t *testing.T) {
 	if today["today_requests"] != int64(1) || today["today_tokens"] != int64(5) {
 		t.Fatalf("fresh overview: %v", today)
 	}
-	if before["total_requests"] != int64(0) {
-		t.Fatal("snapshot mutated")
+	if before["total_requests"] != int64(1) || before["today_requests"] != int64(0) {
+		t.Fatalf("future row belongs only in all-time totals: %v", before)
 	}
 	if _, err := d.UsageFilters(); err != nil {
 		t.Fatal(err)

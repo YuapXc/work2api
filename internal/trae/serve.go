@@ -325,6 +325,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			settlement = r.beginSettlement(ref.LocalID + "\x00" + identity.Variant + "\x00" + wireSession)
 			defer settlement.close()
 		}
+		asked := r.rateAsked(ref.LocalID, identity)
 		stream, status, errorBody, headers, sendErr, beforeSend := r.sendPreparedChat(ctx, identity, prepared, consoleRoute, identityInfo.Desktop)
 		streamwatch.AttemptHeaders(ctx, status, headers)
 		streamwatch.AttemptResult(ctx, status)
@@ -382,6 +383,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 						lastRetryDelay = time.Minute
 					}
 				}
+				lastRejection, lastRetryDelay = r.rateRejection(ref.LocalID, upstream.BusinessCode(errorBody), asked, lastRejection, lastRetryDelay)
 				r.coolRejection(ref.LocalID, model, identity, kind, lastRetryDelay)
 				if retryable(kind) && attempt < 2 {
 					continue
@@ -438,6 +440,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				if kind == upstream.ErrSoftRate {
 					lastRetryDelay = time.Minute
 				}
+				lastRejection, lastRetryDelay = r.rateRejection(ref.LocalID, rejection.Code, asked, lastRejection, lastRetryDelay)
 				r.coolRejection(ref.LocalID, model, identity, kind, lastRetryDelay)
 				if retryable(kind) && attempt < 2 {
 					continue
@@ -452,6 +455,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			log.Printf("trae rejection stage=first_event model=%q reason=%s error_type=%T", model, firstEventFailure(err), err)
 			return report, err
 		}
+		r.rateAnswered(ref.LocalID, identity)
 		// Cancellation closes both sides and the HTTP body; no detached reader
 		// survives the downstream consumer or service shutdown.
 		pipeReader, pipeWriter := io.Pipe()

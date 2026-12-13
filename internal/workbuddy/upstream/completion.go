@@ -199,10 +199,11 @@ type streamedTool struct {
 // completionState validates before terminal events reach protocol adapters.
 // Normal argument fragments remain untouched; only the complete JSON is checked.
 type completionState struct {
-	toolIndexes   protocol.ToolCallIndexes
-	seen, content bool
-	finish        string
-	tools         map[int]*streamedTool
+	argumentsGuard protocol.ToolArgumentGuard
+	toolIndexes    protocol.ToolCallIndexes
+	seen, content  bool
+	finish         string
+	tools          map[int]*streamedTool
 }
 
 func (s *completionState) observe(chunk map[string]any) error {
@@ -262,6 +263,11 @@ func (s *completionState) observe(chunk map[string]any) error {
 		return nil
 	}
 	s.seen = true
+	if s.argumentsGuard.Chat(chunk) {
+		e := invalidStream(protocol.ErrToolArgumentsLoop.Error())
+		e.ToolArgumentsLoop = true
+		return e
+	}
 	for _, key := range []string{"content", "reasoning_content", "refusal"} {
 		if v := delta[key]; v != nil {
 			text, ok := v.(string)
@@ -377,14 +383,14 @@ func HasOutput(chunk map[string]any) bool {
 		case "content_block_start":
 			block, _ := event["content_block"].(map[string]any)
 			for _, key := range []string{"text", "thinking", "signature", "data", "name"} {
-				if value, _ := block[key].(string); value != "" {
+				if value, _ := block[key].(string); value != "" && (key != "text" || strings.TrimSpace(value) != "") {
 					return true
 				}
 			}
 		case "content_block_delta":
 			delta, _ := event["delta"].(map[string]any)
 			for _, key := range []string{"text", "thinking", "signature", "partial_json"} {
-				if value, _ := delta[key].(string); value != "" {
+				if value, _ := delta[key].(string); value != "" && (key != "text" || strings.TrimSpace(value) != "") {
 					return true
 				}
 			}
@@ -395,6 +401,9 @@ func HasOutput(chunk map[string]any) bool {
 		choice, _ := v.(map[string]any)
 		delta, _ := choice["delta"].(map[string]any)
 		for key, value := range delta {
+			if text, ok := value.(string); ok && key == "content" && strings.TrimSpace(text) == "" {
+				continue
+			}
 			if key == "role" || empty(value) {
 				continue
 			}

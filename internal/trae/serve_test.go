@@ -2361,6 +2361,51 @@ func TestNestedSeatClaimsAndLateAffinity(t *testing.T) {
 		t.Fatal("legitimate failover lost")
 	}
 }
+func TestDomesticRateRefusalWindow(t *testing.T) {
+	for _, variant := range []string{"cn", "solo"} {
+		for _, mode := range []string{"first", "idle", "elapsed", "disabled", "reset"} {
+			t.Run(variant+"/"+mode, func(t *testing.T) {
+				r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+					if variant == "cn" {
+						w.WriteHeader(429)
+						io.WriteString(w, `{"code":4011}`)
+					} else {
+						io.WriteString(w, "event: error\ndata: {\"code\":4011}\n\n")
+					}
+				})
+				if mode != "disabled" {
+					if err := r.db.SaveSettings(map[string]string{"trae_long_rate_cooldown": "1"}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				id := accountID("one")
+				identity := &auth.Auth{UID: "one", Variant: variant, AccessToken: "fixture"}
+				a := &accountState{Auth: identity, Enabled: true, Identities: map[string]*auth.Auth{variant: identity}, Catalogs: map[string][]upstream.ModelInfo{variant: {{ID: "m", Name: "model"}}}}
+				r.accounts[id] = a
+				if mode == "idle" {
+					a.AskedAt = time.Now().Add(-31 * time.Minute)
+				}
+				if mode == "elapsed" || mode == "disabled" || mode == "reset" {
+					a.RateSince = time.Now().Add(-31 * time.Minute)
+				}
+				if mode == "reset" {
+					r.rateAnswered(id, identity)
+				}
+				w := httptest.NewRecorder()
+				_, err := r.Serve(t.Context(), provider.ServeRequest{Writer: w, Protocol: provider.ProtocolChat, Payload: map[string]any{"model": "trae/m", "messages": []any{map[string]any{"role": "user", "content": "test"}}}})
+				var api *provider.APIError
+				want := "60"
+				if mode == "idle" || mode == "elapsed" {
+					want = "1800"
+				}
+				if !errors.As(err, &api) || api.Status != 429 || w.Header().Get("Retry-After") != want || a.CooldownKind != upstream.ErrSoftRate {
+					t.Fatalf("err=%v headers=%v kind=%v", err, w.Header(), a.CooldownKind)
+				}
+			})
+		}
+	}
+}
+
 func TestSettledBillingIsOptionalAndTracksOwnTurns(t *testing.T) {
 	var billing, chat atomic.Int32
 	var session string

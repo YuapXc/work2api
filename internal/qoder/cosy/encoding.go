@@ -12,33 +12,25 @@ const (
 )
 
 var c2s [128]int
-var s2c [128]int
+var wireEncoding = base64.NewEncoding(customAlphabet).WithPadding(customPad)
 
 func init() {
 	for i := range c2s {
 		c2s[i] = -1
-		s2c[i] = -1
 	}
 	for i := 0; i < 64; i++ {
 		c2s[customAlphabet[i]] = int(stdAlphabet[i])
-		s2c[stdAlphabet[i]] = int(customAlphabet[i])
 	}
 	c2s[customPad] = '='
-	s2c['='] = customPad
 }
 
 func Encode(plaintext []byte) (string, error) {
-	std := base64.StdEncoding.EncodeToString(plaintext)
-	n := len(std)
-	a := n / 3
-	rearranged := std[n-a:] + std[a:n-a] + std[:a]
+	n := wireEncoding.EncodedLen(len(plaintext))
 	out := make([]byte, n)
-	for i := 0; i < n; i++ {
-		c := int(rearranged[i])
-		if c >= 128 || s2c[c] < 0 {
-			return "", fmt.Errorf("char out of alphabet: %d", c)
-		}
-		out[i] = byte(s2c[c])
+	wireEncoding.Encode(out, plaintext)
+	a := n / 3
+	for i := 0; i < a; i++ {
+		out[i], out[n-a+i] = out[n-a+i], out[i]
 	}
 	return string(out), nil
 }

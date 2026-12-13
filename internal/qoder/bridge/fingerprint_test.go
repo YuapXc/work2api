@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,7 +26,7 @@ func TestOptionalDesktopFingerprintPreservesLegacy(t *testing.T) {
 	}
 	c.fingerprint = &account.CheckinFingerprint{MachineID: "real-id", MachineToken: "real-token", MachineType: "windows", MachineCode: "fixture-device"}
 	h, e = c.buildHeaders("/models", "", "application/json", nil)
-	if e != nil || h["cosy-clienttype"] != "10" || h["cosy-machineid"] != "real-id" || h["cosy-version"] != "1.1.102-hotfix.6" || h["cosy-machinecode"] != "fixture-device" {
+	if e != nil || h["cosy-clienttype"] != "10" || h["cosy-machineid"] != "real-id" || h["cosy-version"] != "1.1.107-hotfix.5" || h["cosy-machinecode"] != "fixture-device" {
 		t.Fatal("desktop identity not forwarded")
 	}
 	c.fingerprint.MachineCode = "unsafe\r\n"
@@ -46,6 +47,12 @@ func TestAppHeaderAndBodyVersionStayTogether(t *testing.T) {
 			var body map[string]any
 			json.Unmarshal(plain, &body)
 			business, _ := body["business"].(map[string]any)
+			encoded, _, _ := strings.Cut(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer COSY."), ".")
+			data, err := base64.StdEncoding.DecodeString(encoded)
+			var envelope struct{ CosyVersion string }
+			if err != nil || json.Unmarshal(data, &envelope) != nil || envelope.CosyVersion != r.Header.Get("cosy-version") {
+				t.Error("envelope and header versions differ")
+			}
 			if desktop {
 				if r.Header.Get("cosy-version") != cosy.AppVersion || business["version"] != cosy.AppVersion || body["chat_task"] != "FREE_INPUT" || body["version"] != "3" || body["aliyun_user_type"] != "" {
 					t.Error("mixed app protocol versions")

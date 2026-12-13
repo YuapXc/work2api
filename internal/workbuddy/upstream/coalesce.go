@@ -55,7 +55,7 @@ func pureReasoning(chunk map[string]any) (string, string) {
 	}
 	return field, text
 }
-func coalescedSSE(resp *http.Response, yield LineFunc, names map[string]string) error {
+func coalescedSSE(resp *http.Response, yield LineFunc, body *PreparedStreamBody) error {
 	parent := resp.Request.Context()
 	ctx, cancel := context.WithCancel(WithParsedFrames(parent))
 	copyResp := *resp
@@ -73,7 +73,7 @@ func coalescedSSE(resp *http.Response, yield LineFunc, names map[string]string) 
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-		}, names)
+		}, body)
 	}()
 	defer func() { cancel(); resp.Body.Close(); <-stopped }()
 	var held map[string]any

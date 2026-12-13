@@ -59,7 +59,7 @@ func ProbeCNEndpoints(token string) {
 	for _, url := range urls {
 		fmt.Printf("=== Trying: %s ===\n", url)
 
-		payloadB64, _ := cosy.BuildPayloadB64(sess.Info)
+		payloadB64, _ := cosy.BuildPayloadB64(sess.Info, cosy.Version)
 		date := fmt.Sprintf("%d", cosy.UnixSec())
 
 		// Extract path for signature

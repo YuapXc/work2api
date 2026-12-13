@@ -15,6 +15,7 @@ import (
 )
 
 type bridgeStreamParser struct {
+	argumentsGuard           ToolArgumentGuard
 	chatIndexes              ToolCallIndexes
 	chatOutput, chatFinish   bool
 	captureResponsesEvent    func(string, map[string]any)
@@ -91,6 +92,9 @@ func (parser *bridgeStreamParser) Parse(eventName, data string) ([]bridgeStreamE
 		if events[i].SealSource == "" {
 			events[i].SealSource = parser.protocol
 		}
+	}
+	if !parser.peekResponseTools && parser.argumentsGuard.frame(parser.protocol, eventName, value) {
+		return []bridgeStreamEvent{toolLoopEvent()}, nil
 	}
 	return events, err
 }
@@ -522,7 +526,7 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 			usage := parser.readUsage(usageMap, false)
 			events = append(events, bridgeStreamEvent{Kind: "usage", Usage: &usage})
 		}
-		return append(events, bridgeStreamEvent{Kind: "finish", Stop: stop}, bridgeStreamEvent{Kind: "done"})
+		return append(events, bridgeStreamEvent{Kind: "finish", Stop: stop, ReasoningContext: reasoningContext(response)}, bridgeStreamEvent{Kind: "done"})
 	}
 	return nil
 }
