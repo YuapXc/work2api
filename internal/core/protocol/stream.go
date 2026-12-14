@@ -323,14 +323,18 @@ func forwardSSEWithUsage(w http.ResponseWriter, reader io.Reader, protocol Proto
 }
 
 func ForwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader, protocol Protocol, model string) (Usage, bool, error) {
-	return forwardStream(ctx, w, reader, protocol, model, nil)
+	return forwardStream(ctx, w, reader, protocol, model, nil, false)
+}
+
+func ForwardStreamWithSafeErrors(ctx context.Context, w http.ResponseWriter, reader io.Reader, protocol Protocol, model string) (Usage, bool, error) {
+	return forwardStream(ctx, w, reader, protocol, model, nil, true)
 }
 
 func ForwardChatStreamWithRewrite(ctx context.Context, w http.ResponseWriter, reader io.Reader, model string, rewrite func(map[string]any) (bool, error)) (Usage, bool, error) {
-	return forwardStream(ctx, w, reader, Chat, model, rewrite)
+	return forwardStream(ctx, w, reader, Chat, model, rewrite, false)
 }
 
-func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader, protocol Protocol, model string, rewrite func(map[string]any) (bool, error)) (Usage, bool, error) {
+func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader, protocol Protocol, model string, rewrite func(map[string]any) (bool, error), safeErrors bool) (Usage, bool, error) {
 	if _, ok := w.(http.Flusher); !ok {
 		return Usage{}, false, fmt.Errorf("response writer does not support streaming")
 	}
@@ -369,6 +373,23 @@ func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 		}
 		_, err := writer.Write(frame)
 		return err
+	}
+	if safeErrors {
+		forward := observer.onFrame
+		observer.onFrame = func(frame []byte) error {
+			if observer.parseErr != nil {
+				return observer.parseErr
+			}
+			if observer.error || bytes.HasPrefix(bytes.TrimSpace(frame), []byte("{")) {
+				emitter := newBridgeStreamEmitter(w, w, protocol, model)
+				return emitter.Emit(bridgeStreamEvent{Kind: "error", Error: "upstream stream failed", ErrorType: "upstream_error"})
+			}
+			if forward != nil {
+				return forward(frame)
+			}
+			_, err := writer.Write(frame)
+			return err
+		}
 	}
 	for {
 		n, readErr := reader.Read(buffer)
@@ -425,6 +446,9 @@ func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 		cause = errSSEUnexpectedEOF
 	}
 	emitter := newBridgeStreamEmitter(w, w, protocol, model)
+	if safeErrors {
+		return usage, observer.Reported(), emitter.Emit(bridgeStreamEvent{Kind: "error", Error: "upstream stream interrupted", ErrorType: "upstream_error"})
+	}
 	if err := emitUnexpectedStreamError(emitter, cause); err != nil {
 		return usage, observer.Reported(), err
 	}

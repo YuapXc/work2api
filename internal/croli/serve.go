@@ -122,15 +122,15 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report
 		w.WriteHeader(http.StatusOK)
 		watch := streamwatch.NewWatch(response.Body, ctx, 0, 0)
 		defer watch.Close()
-		usage, known, streamErr := protocol.ForwardStream(ctx, w, watch.Reader(response.Body), external, model)
+		usage, known, streamErr := protocol.ForwardStreamWithSafeErrors(ctx, w, watch.Reader(response.Body), external, model)
 		report = mergeUsage(report, usage, known, external)
 		if protocol.ClientCanceled(ctx, streamErr) {
 			report.Status, report.Error = "incomplete", "client canceled"
 			return report, nil
 		}
 		if streamErr != nil {
-			report.Status, report.Error = "error", streamErr.Error()
-			return report, streamErr
+			report.Status, report.Error = "error", "Croli 上游流异常结束"
+			return report, errors.New(report.Error)
 		}
 		return report, nil
 	}
@@ -144,7 +144,14 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report
 	} else {
 		responseBody, err = streamwatch.ReadBody(ctx, response.Body, 0)
 		if err == nil {
-			usage, known = protocol.ResponseUsage(external, responseBody)
+			var reply map[string]any
+			if err = json.Unmarshal(responseBody, &reply); err == nil {
+				if reply == nil || hasReplyError(reply["error"]) || reply["type"] == "error" || reply["status"] == "failed" || reply["success"] == false {
+					report.Status, report.Error = "error", "Croli 上游返回失败"
+					return report, apiErrorFor(decodeCloudError(http.StatusBadGateway, responseBody))
+				}
+				usage, known = protocol.ResponseUsageFromMap(external, reply)
+			}
 		}
 	}
 	if err != nil {
@@ -158,6 +165,14 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report
 		return report, nil
 	}
 	return report, nil
+}
+
+func hasReplyError(value any) bool {
+	switch value {
+	case nil, false, "", float64(0):
+		return false
+	}
+	return true
 }
 
 // mergeUsage 把协议层统计写入 UsageReport，并保留早已填好的账号信息。
@@ -227,5 +242,8 @@ func apiErrorFor(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return provider.NewAPIError(http.StatusGatewayTimeout, "Croli 上游请求超时", "upstream_timeout")
 	}
-	return provider.NewAPIError(http.StatusBadGateway, "Croli 渠道请求失败："+err.Error(), "upstream_error")
+	if errors.Is(err, errUntrustedPool) {
+		return provider.NewAPIError(http.StatusBadGateway, errUntrustedPool.Error(), "untrusted_upstream")
+	}
+	return provider.NewAPIError(http.StatusBadGateway, "Croli 渠道请求失败，请检查渠道账号与网络", "upstream_error")
 }

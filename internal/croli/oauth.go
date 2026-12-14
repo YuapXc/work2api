@@ -71,7 +71,7 @@ func (rt *Runtime) OAuthBegin(opts map[string]any) (map[string]any, error) {
 		status:      "pending",
 		created:     time.Now(),
 	}
-	flow.server = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	flow.server = &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/callback" {
 			http.NotFound(w, r)
 			return

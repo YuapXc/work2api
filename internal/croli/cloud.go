@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"path"
+	"regexp"
 	"strings"
 	"time"
 
@@ -54,6 +57,69 @@ type cloudError struct {
 
 func (e *cloudError) Error() string { return e.Message }
 
+var dnsLabel = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+var basePath = regexp.MustCompile("^(/[a-zA-Z0-9._~-]+)+$")
+var errUntrustedPool = errors.New("Croli 未返回可信推理节点，请管理员核实 CROLI_TRUSTED_BASE_URLS")
+
+func canonicalBase(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSuffix(strings.TrimSpace(raw), "/"))
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Host == "" || strings.HasSuffix(u.Host, ":") ||
+		strings.ContainsAny(raw, "?#%") || !basePath.MatchString(u.Path) || path.Clean(u.Path) != u.Path {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, label := range strings.Split(host, ".") {
+		if !dnsLabel.MatchString(label) {
+			return "", false
+		}
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		host += ":" + port
+	}
+	return "https://" + host + u.Path, true
+}
+
+func parseTrustedBases(value string) (map[string]bool, error) {
+	bases := map[string]bool{}
+	for _, raw := range strings.Split(value, ",") {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		base, ok := canonicalBase(raw)
+		if !ok {
+			return nil, errors.New("CROLI_TRUSTED_BASE_URLS 必须为逗号分隔的 HTTPS 完整基址")
+		}
+		bases[base] = true
+	}
+	return bases, nil
+}
+
+func (rt *Runtime) trustedPool(raw string) (string, bool) {
+	if raw == "" || raw == rt.cloudBaseURL {
+		return rt.cloudBaseURL, true
+	}
+	base, ok := canonicalBase(raw)
+	if !ok {
+		return "", false
+	}
+	u, _ := url.Parse(base)
+	return base, (strings.HasSuffix(u.Host, ".croli.net") && u.Path == "/v1") || rt.trustedBases[base]
+}
+
+func doRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+	resp, err := client.Do(req)
+	if err == nil {
+		return resp, nil
+	}
+	if req.Context().Err() != nil {
+		return nil, req.Context().Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, context.DeadlineExceeded
+	}
+	return nil, errors.New("Croli 网络请求失败，请检查上游连接")
+}
+
 func (e *cloudError) retryable() bool {
 	return e.Status == http.StatusTooManyRequests || e.Status >= 500
 }
@@ -61,21 +127,21 @@ func (e *cloudError) retryable() bool {
 func decodeCloudError(status int, raw []byte) *cloudError {
 	var document struct {
 		Error struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-			Type    string `json:"type"`
+			Code string `json:"code"`
+			Type string `json:"type"`
 		} `json:"error"`
-		Code    string `json:"code"`
-		Message string `json:"message"`
+		Code string `json:"code"`
 	}
 	_ = json.Unmarshal(raw, &document)
 	code := firstText(document.Error.Code, document.Code, document.Error.Type)
-	message := firstText(document.Error.Message, document.Message)
-	if message == "" {
-		message = fmt.Sprintf("Croli 上游返回 HTTP %d", status)
+	switch code {
+	case "access_denied", "model_not_found", "model_denied", "rate_limit_exceeded", "insufficient_quota", "invalid_request_error", "context_length_exceeded", "invalid_api_key":
+	default:
+		code = ""
 	}
-	if len(message) > 400 {
-		message = message[:400] + "…"
+	message := fmt.Sprintf("Croli 上游返回 HTTP %d", status)
+	if status >= 300 && status < 400 {
+		message = "Croli 上游要求跳转，已停止发送，请管理员核实服务地址"
 	}
 	return &cloudError{Status: status, Code: code, Message: message}
 }
@@ -105,7 +171,7 @@ func (rt *Runtime) connection(ctx context.Context, acct *account, force bool) (*
 	request.Header.Set("authorization", "Bearer "+token)
 	request.Header.Set("accept", "application/json")
 	request.Header.Set("user-agent", userAgent)
-	response, err := rt.client.Do(request)
+	response, err := doRequest(rt.client, request)
 	if err != nil {
 		return nil, fmt.Errorf("Croli 免费池查询失败: %w", err)
 	}
@@ -124,13 +190,19 @@ func (rt *Runtime) connection(ctx context.Context, acct *account, force bool) (*
 	if err = json.Unmarshal(raw, &decoded); err != nil {
 		return nil, fmt.Errorf("Croli 免费池返回非 JSON（HTTP %d）", response.StatusCode)
 	}
+	var rejected error
 	for _, resource := range decoded.Resources {
 		if strings.TrimSpace(resource.SK) == "" {
 			continue
 		}
-		base := strings.TrimRight(resource.URL, "/")
-		if base == "" {
-			base = rt.cloudBaseURL
+		base, ok := rt.trustedPool(resource.URL)
+		if !ok {
+			rejected = errUntrustedPool
+			if candidate, valid := canonicalBase(resource.URL); valid {
+				u, _ := url.Parse(candidate)
+				rejected = fmt.Errorf("%w（候选主机 %s）", errUntrustedPool, u.Host)
+			}
+			continue
 		}
 		pool = &relayPool{
 			BaseURL: base,
@@ -144,6 +216,9 @@ func (rt *Runtime) connection(ctx context.Context, acct *account, force bool) (*
 		acct.mu.Unlock()
 		snapshot := *pool
 		return &snapshot, nil
+	}
+	if rejected != nil {
+		return nil, rejected
 	}
 	return nil, errors.New("这个 Croli 账号没有可用的免费池 Key")
 }
@@ -175,7 +250,7 @@ func (rt *Runtime) signedDo(ctx context.Context, acct *account, method, path str
 	raw, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	response.Body.Close()
 	failure := decodeCloudError(response.StatusCode, raw)
-	if response.StatusCode == http.StatusForbidden && failure.Code != "access_denied" {
+	if response.StatusCode == http.StatusForbidden && failure.Code != "" && failure.Code != "access_denied" {
 		return nil, failure
 	}
 	if response.StatusCode == http.StatusUnauthorized {
@@ -199,6 +274,10 @@ func (rt *Runtime) signedDo(ctx context.Context, acct *account, method, path str
 }
 
 func (rt *Runtime) send(ctx context.Context, acct *account, pool *relayPool, method, path string, body []byte, model string) (*http.Response, error) {
+	base, ok := rt.trustedPool(pool.BaseURL)
+	if !ok {
+		return nil, errUntrustedPool
+	}
 	headers, err := rt.device.signedHeaders(pool.APIKey, method, path, body)
 	if err != nil {
 		return nil, err
@@ -207,7 +286,7 @@ func (rt *Runtime) send(ctx context.Context, acct *account, pool *relayPool, met
 	if len(body) > 0 {
 		reader = bytes.NewReader(body)
 	}
-	request, err := http.NewRequestWithContext(ctx, method, wireURL(pool.BaseURL, path), reader)
+	request, err := http.NewRequestWithContext(ctx, method, wireURL(base, path), reader)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +317,7 @@ func (rt *Runtime) send(ctx context.Context, acct *account, pool *relayPool, met
 			return nil, provider.NewAPIError(403, "账号权限已变化，请重新请求", "account_not_allowed")
 		}
 	}
-	return rt.client.Do(request)
+	return doRequest(rt.client, request)
 }
 
 // creditsRequest 调用账号侧的积分接口（Bearer Clerk 令牌，无需设备签名）。
@@ -261,7 +340,7 @@ func (rt *Runtime) creditsRequest(ctx context.Context, acct *account, method, pa
 	if len(body) > 0 {
 		request.Header.Set("content-type", "application/json")
 	}
-	response, err := rt.client.Do(request)
+	response, err := doRequest(rt.client, request)
 	if err != nil {
 		return nil, 0, fmt.Errorf("Croli 积分接口请求失败: %w", err)
 	}

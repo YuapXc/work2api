@@ -97,8 +97,11 @@ func TestDeviceSignatureMatchesCanonicalMessage(t *testing.T) {
 	if !ecdsa.VerifyASN1(&device.key.PublicKey, sum[:], signature) {
 		t.Fatal("signature does not verify")
 	}
-	if device.DeviceID != device.DeviceID || len(device.PublicKey) == 0 {
+	if device.DeviceID != deviceIDFor(device.key) || len(device.PublicKey) == 0 {
 		t.Fatal("device identity incomplete")
+	}
+	if len(headers) != 4 || headers["x-croli-device-id"] != device.DeviceID || headers["x-croli-device-model"] != "" {
+		t.Fatal("unexpected inference signature headers")
 	}
 }
 
@@ -195,6 +198,7 @@ func TestDispatchPinnedAndRechecked(t *testing.T) {
 			}))
 			defer srv.Close()
 			rt.relayURL = srv.URL + "/pool"
+			rt.cloudBaseURL = srv.URL + "/v1"
 			for _, id := range []string{"active", "target"} {
 				a := testAuth(time.Now().Add(time.Hour))
 				a.UID = id
@@ -250,6 +254,7 @@ func TestSwitchDiscardsLateCatalog(t *testing.T) {
 		w.WriteHeader(429)
 	}))
 	defer srv.Close()
+	rt.cloudBaseURL = srv.URL + "/v1"
 	for _, id := range []string{"old", "new"} {
 		a := testAuth(time.Now().Add(time.Hour))
 		a.UID = id
@@ -413,6 +418,14 @@ func TestRegisterDeviceSignsChallenge(t *testing.T) {
 				t.Errorf("register body: %v", err)
 			}
 			canonical := "croli-device-register\nchallenge_1\n" + str(body["machineHash"])
+			host, _ := os.Hostname()
+			if host == "" {
+				host = "work2api"
+			}
+			expected := sha256.Sum256([]byte("work2api|" + host + "|" + rt.device.PublicKey))
+			if body["machineHash"] != hex.EncodeToString(expected[:]) || body["deviceName"] != host+" · work2api" || body["keyStorage"] != "keychain" || body["privateKey"] != nil {
+				t.Error("unexpected device registration fields")
+			}
 			signature, err := base64.RawURLEncoding.DecodeString(str(body["signature"]))
 			if err != nil {
 				t.Errorf("signature: %v", err)
@@ -532,7 +545,7 @@ func TestAccountIsolationOnDelete(t *testing.T) {
 	if rt.Ready() {
 		t.Fatal("runtime should be inert after delete")
 	}
-	if _, err := os.Stat(filepath.Join(rt.dir, "user_test.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(authPath(rt.dir, "user_test")); !os.IsNotExist(err) {
 		t.Fatalf("credential file still present: %v", err)
 	}
 }
@@ -553,6 +566,293 @@ func TestLoadAccountsSkipsCorruptFile(t *testing.T) {
 	}
 	if len(accounts) != 1 || len(order) != 1 {
 		t.Fatalf("accounts = %v order = %v", accounts, order)
+	}
+}
+
+func TestPoolTrustAndRedirects(t *testing.T) {
+	t.Setenv("CROLI_TRUSTED_BASE_URLS", "https://partner.example:8443/gateway/v1/")
+	rt := testRuntime(t)
+	for _, raw := range []string{"", cloudBase, "https://node.CROLI.net:443/v1/", "https://a.b.croli.net/v1", "https://partner.example:8443/gateway/v1"} {
+		if _, ok := rt.trustedPool(raw); !ok {
+			t.Errorf("unexpected rejection %q", raw)
+		}
+	}
+	for _, raw := range []string{"http://ds.croli.net/v1", "https://ds.croli.net:8443/v1", "https://croli.net.example/v1", "https://notcroli.net/v1", "https://partner.example:8443/v1", "https://name@ds.croli.net/v1", "https://ds.croli.net/v1?x", "https://ds.croli.net/v1#x", "https://ds.croli.net/other", "https://ds.croli.net/a/../v1", "https://ds.croli.net/%76%31", "https://example.org/sub.croli.net/v1"} {
+		if _, ok := rt.trustedPool(raw); ok {
+			t.Errorf("unexpected trust %q", raw)
+		}
+	}
+	if _, err := parseTrustedBases("http://partner.example/v1"); err == nil {
+		t.Fatal("invalid config accepted")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/pool":
+			io.WriteString(w, `{"resources":[{"sk":"no","url":"https://unknown.example/v1"},{"sk":"yes","url":"https://node.croli.net/v1"}]}`)
+		case "/only":
+			io.WriteString(w, `{"resources":[{"sk":"no","url":"https://unknown.example/v1"}]}`)
+		case "/v1/chat/completions":
+			http.Redirect(w, r, "/unexpected", 307)
+		default:
+			t.Error("followed redirect")
+		}
+	}))
+	defer srv.Close()
+	a := testAuth(time.Now().Add(time.Hour))
+	a.DeviceRegistered = true
+	ac := &account{auth: a}
+	rt.relayURL = srv.URL + "/pool"
+	pool, err := rt.connection(t.Context(), ac, false)
+	if err != nil || pool.APIKey != "yes" {
+		t.Fatal("trusted pool not selected", err)
+	}
+	rt.relayURL = srv.URL + "/only"
+	if _, err = rt.connection(t.Context(), ac, true); !errors.Is(err, errUntrustedPool) {
+		t.Fatal(err)
+	}
+	rt.cloudBaseURL = srv.URL + "/v1"
+	resp, err := rt.send(t.Context(), ac, &relayPool{BaseURL: rt.cloudBaseURL, APIKey: "test"}, "POST", "/v1/chat/completions", []byte("{}"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 307 {
+		t.Fatal(resp.StatusCode)
+	}
+}
+
+func TestCredentialLayoutAndDeviceContinuity(t *testing.T) {
+	rt := testRuntime(t)
+	old := testAuth(time.Now().Add(time.Hour))
+	legacy := filepath.Join(rt.dir, "user_test.json")
+	if err := writeAuth(legacy, old); err != nil {
+		t.Fatal(err)
+	}
+	devicePath := filepath.Join(rt.dir, deviceFileName)
+	rt.device.Name = "old-host"
+	if err := writeJSONFile(devicePath, rt.device); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := New(filepath.Dir(rt.dir), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.device.Name != rt.device.Name || reloaded.device.DeviceID != rt.device.DeviceID || reloaded.device.MachineHash != rt.device.MachineHash {
+		t.Fatal("device changed")
+	}
+	if _, err = os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatal("legacy credential left behind")
+	}
+	if reloaded.accounts[old.UID] == nil {
+		t.Fatal("legacy credential not loaded")
+	}
+	for _, uid := range []string{"device", "state", "A", "a", "x/y", "x_y", "x\\y"} {
+		old.UID = uid
+		if err := reloaded.addAccount(old); err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Dir(authPath(rt.dir, uid)) != filepath.Join(rt.dir, "accounts") {
+			t.Fatal("wrong directory")
+		}
+	}
+	accounts, _, err := loadAccounts(rt.dir)
+	if err != nil || len(accounts) != 8 {
+		t.Fatal("account collision", err, len(accounts))
+	}
+	if err := os.WriteFile(devicePath, []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = loadOrCreateDevice(rt.dir); err == nil {
+		t.Fatal("replaced invalid key")
+	}
+	if b, err := os.ReadFile(devicePath); err != nil || string(b) != "broken" {
+		t.Fatal("lost old device")
+	}
+}
+
+func TestCheckinRequiresEvidence(t *testing.T) {
+	rt := testRuntime(t)
+	ac := &account{auth: testAuth(time.Now().Add(time.Hour))}
+	for _, tc := range []struct {
+		status     int
+		body, want string
+	}{
+		{200, "invalid", ""}, {200, "{}", ""}, {200, `{"success":false,"creditsAwarded":99}`, ""},
+		{200, `{"data":{"error":"unknown"}}`, ""}, {409, `{"error":"conflict"}`, ""},
+		{409, `{"data":{"alreadyCheckedIn":true}}`, "done"}, {200, `{"success":true,"data":{"creditsAwarded":0}}`, "claimed"},
+		{200, `{"creditsAwarded":10}`, "claimed"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/ops/home" {
+				io.WriteString(w, `{"programs":[{"tasks":[{"key":"daily-checkin","id":"today"}]}]}`)
+				return
+			}
+			w.WriteHeader(tc.status)
+			io.WriteString(w, tc.body)
+		}))
+		rt.creditsBaseURL = srv.URL
+		out, err := rt.adminCheckin(t.Context(), ac)
+		srv.Close()
+		if (err != nil) != (tc.want == "") || out.Outcome != tc.want {
+			t.Errorf("%s: %v %v", tc.body, out, err)
+		}
+	}
+}
+
+func TestAlreadyCheckedInReadback(t *testing.T) {
+	for _, status := range []int{409, 204} {
+		rt := testRuntime(t)
+		ac := &account{auth: testAuth(time.Now().Add(time.Hour))}
+		reads, claims := 0, 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/ops/home" && r.Method == "GET" {
+				reads++
+				state := "active"
+				if reads > 1 {
+					state = "claimed"
+				}
+				io.WriteString(w, `{"programs":[{"tasks":[{"key":"daily-checkin","id":"today","status":"`+state+`"}]}]}`)
+				return
+			}
+			if r.URL.Path != "/ops/checkin" || r.Method != "POST" {
+				t.Error("unexpected operation")
+			}
+			claims++
+			w.WriteHeader(status)
+		}))
+		rt.creditsBaseURL = srv.URL
+		out, err := rt.adminCheckin(t.Context(), ac)
+		srv.Close()
+		if err != nil || out.Outcome != "done" || claims != 1 || reads != 2 {
+			t.Fatal(status, out, err, claims, reads)
+		}
+	}
+}
+
+func TestDeviceRecoveryPreservesRequest(t *testing.T) {
+	for _, denial := range []string{"", `{"error":{"code":"access_denied"}}`} {
+		rt := testRuntime(t)
+		a := testAuth(time.Now().Add(time.Hour))
+		a.DeviceRegistered = true
+		if err := rt.addAccount(a); err != nil {
+			t.Fatal(err)
+		}
+		ac := rt.accounts[a.UID]
+		calls, registered, pools := 0, 0, 0
+		var sent string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/challenge":
+				io.WriteString(w, `{"challenge":"test"}`)
+			case "/register":
+				registered++
+				io.WriteString(w, `{"success":true}`)
+			case "/pool":
+				pools++
+				io.WriteString(w, `{"resources":[{"sk":"renewed"}]}`)
+			case "/v1/responses":
+				key := "old"
+				if calls > 0 {
+					key = "renewed"
+				}
+				calls++
+				raw, _ := io.ReadAll(r.Body)
+				if calls == 1 {
+					sent = string(raw)
+					var request map[string]string
+					if json.Unmarshal(raw, &request) != nil || request["model"] != "sample" || request["input"] != "ok" {
+						t.Error("wrong initial body")
+					}
+				}
+				if string(raw) != sent || r.Header.Get("Authorization") != "Bearer "+key || !verifySignature(t, rt.device, key, r.Method, r.URL.Path, raw, r) || r.Header.Get("x-croli-device-model") != "" {
+					t.Error("request or signature changed")
+				}
+				if calls == 1 {
+					w.WriteHeader(403)
+					io.WriteString(w, denial)
+					return
+				}
+				io.WriteString(w, `{"id":"resp_ok","status":"completed","output":[],"error":false}`)
+			default:
+				t.Error("unexpected request")
+			}
+		}))
+		rt.cloudBaseURL, rt.relayURL, rt.deviceURL = srv.URL+"/v1", srv.URL+"/pool", srv.URL
+		ac.pool = &relayPool{BaseURL: rt.cloudBaseURL, APIKey: "old"}
+		ac.poolAt = time.Now()
+		w := httptest.NewRecorder()
+		_, err := rt.Serve(t.Context(), provider.ServeRequest{Protocol: provider.ProtocolResponses, InputNormalized: true, Writer: w, Payload: map[string]any{"model": "croli/sample", "input": "ok"}})
+		srv.Close()
+		if err != nil || calls != 2 || registered != 1 || pools != 1 || !strings.Contains(w.Body.String(), "resp_ok") {
+			t.Fatal(err, calls, registered, pools)
+		}
+	}
+}
+
+func TestCroliErrorsDoNotEchoDetails(t *testing.T) {
+	rt := testRuntime(t)
+	a := testAuth(time.Now().Add(time.Hour))
+	if err := rt.addAccount(a); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		p           provider.Protocol
+		status      int
+		event, body string
+	}{
+		{provider.ProtocolChat, 429, "", `{"error":{"message":"hidden-marker","code":"hidden-marker"}}`},
+		{provider.ProtocolChat, 200, "", `{"error":{"message":"hidden-marker"}}`},
+		{provider.ProtocolChat, 200, "data: ", `{"error":{"message":"hidden-marker"}}`},
+		{provider.ProtocolAnthropic, 200, "event: error\ndata: ", `{"type":"error","error":{"type":"api_error","message":"hidden-marker"}}`},
+		{provider.ProtocolResponses, 200, "event: response.failed\ndata: ", `{"type":"response.failed","response":{"error":{"message":"hidden-marker"}}}`},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			io.WriteString(w, tc.event+tc.body+"\n\n")
+		}))
+		rt.cloudBaseURL = srv.URL + "/v1"
+		ac := rt.accounts[a.UID]
+		ac.pool = &relayPool{BaseURL: rt.cloudBaseURL, APIKey: "test"}
+		ac.poolAt = time.Now()
+		w := httptest.NewRecorder()
+		rep, err := rt.Serve(t.Context(), provider.ServeRequest{InputNormalized: true, Protocol: tc.p, Writer: w, Payload: map[string]any{"model": "croli/demo", "stream": tc.event != ""}})
+		srv.Close()
+		var api *provider.APIError
+		var body []byte
+		if errors.As(err, &api) {
+			body, _ = json.Marshal(api.Body)
+		}
+		if err == nil || strings.Contains(rep.Error+w.Body.String()+string(body)+err.Error(), "hidden-marker") || (tc.event != "" && !strings.Contains(w.Body.String(), "error")) {
+			t.Errorf("unsafe error %v %v %s", tc.p, err, w.Body.String())
+		}
+	}
+}
+
+func TestStaleBalanceAndAuthorizationErrors(t *testing.T) {
+	rt := testRuntime(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			w.WriteHeader(401)
+			io.WriteString(w, `{"error":"invalid_grant","error_description":"hidden-marker"}`)
+			return
+		}
+		io.WriteString(w, `{"success":false,"balance":0}`)
+	}))
+	defer srv.Close()
+	rt.creditsBaseURL = srv.URL
+	if err := rt.addAccount(testAuth(time.Now().Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	ac := rt.accounts["user_test"]
+	ac.credits = &balanceInfo{Balance: 50}
+	row := rt.AdminData(t.Context()).Accounts[0]
+	if row["quota_stale"] != true || row["credits_remaining"] != float64(50) {
+		t.Fatal("invalid balance replaced previous result")
+	}
+	_, err := exchangeToken(t.Context(), rt.client, srv.URL+"/token", nil)
+	var auth *authError
+	if !errors.As(err, &auth) || !auth.needsLogin() || strings.Contains(err.Error(), "hidden-marker") {
+		t.Fatal("auth error classification")
 	}
 }
 
