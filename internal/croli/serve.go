@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"work2api/internal/core/protocol"
@@ -64,11 +65,14 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report
 	}
 	payload["model"] = model
 
-	acct, err := rt.pickAccount("")
+	acct, err := rt.pickAccount(req.Caller.TestAccount)
 	if err != nil {
 		return report, provider.NewAPIError(http.StatusServiceUnavailable, err.Error(), "provider_unavailable")
 	}
 	report.AccountUID = acct.uid()
+	if scope := req.Caller.AccountScope; scope != nil && !scope[report.AccountUID] {
+		return report, provider.NewAPIError(403, "当前账号不在授权范围内", "account_not_allowed")
+	}
 	pool, err := rt.connection(ctx, acct, false)
 	if err != nil {
 		return report, apiErrorFor(err)
@@ -86,7 +90,13 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report
 	if err != nil {
 		return report, provider.NewAPIError(http.StatusBadRequest, "请求体包含不支持的 JSON 值", "invalid_request_error")
 	}
-	response, err := rt.signedDo(ctx, acct, http.MethodPost, path, body)
+	if external == protocol.Responses {
+		body, err = provider.PrepareDispatchBody(ctx, provider.AccountRef{Provider: runtimeName, LocalID: report.AccountUID}, runtimePrefix+model, body)
+		if err != nil {
+			return report, err
+		}
+	}
+	response, err := rt.signedDo(ctx, acct, http.MethodPost, path, body, runtimePrefix+model)
 	if err != nil {
 		return report, apiErrorFor(err)
 	}
@@ -94,7 +104,13 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report
 	if response.StatusCode/100 != 2 {
 		raw, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 		failure := decodeCloudError(response.StatusCode, raw)
-		return provider.UsageReport{Status: "error", AccountUID: report.AccountUID, Error: failure.Message}, failure
+		mapped := apiErrorFor(failure)
+		if api, ok := mapped.(*provider.APIError); ok {
+			if seconds, e := strconv.Atoi(response.Header.Get("Retry-After")); e == nil && seconds > 0 {
+				api.RetryAfter = seconds
+			}
+		}
+		return provider.UsageReport{Status: "error", AccountUID: report.AccountUID, Error: failure.Message}, mapped
 	}
 	w := req.Writer
 	contentType := strings.ToLower(response.Header.Get("Content-Type"))
@@ -174,6 +190,14 @@ func mergeUsage(report provider.UsageReport, usage protocol.Usage, known bool, e
 
 // apiErrorFor 把云端与鉴权错误映射为网关可直接返回的状态码。
 func apiErrorFor(err error) error {
+	var api *provider.APIError
+	if errors.As(err, &api) {
+		return api
+	}
+	var dispatch *provider.DispatchError
+	if errors.As(err, &dispatch) {
+		return provider.NewAPIError(dispatch.Status, dispatch.Message, dispatch.Type)
+	}
 	var auth *authError
 	if errors.As(err, &auth) {
 		return provider.NewAPIError(http.StatusUnauthorized, auth.Error(), "authentication_error")
@@ -192,6 +216,9 @@ func apiErrorFor(err error) error {
 			message = "Croli 当前没有可用实例：" + message
 		}
 		apiErr := provider.NewAPIError(status, message, "upstream_error")
+		if cloud.Code != "" {
+			apiErr.Body["error"].(map[string]any)["code"] = cloud.Code
+		}
 		if status == http.StatusTooManyRequests {
 			apiErr.RetryAfter = 30
 		}

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -112,6 +113,11 @@ func TestOAuthBeginReturnsLoopbackPKCE(t *testing.T) {
 		t.Fatalf("unexpected authorize URL: %s", loginURL)
 	}
 	loginID, _ := result["login_id"].(string)
+	flow := rt.flows[loginID]
+	defer rt.closeFlowListener(flow)
+	if result["manual_callback"] != true {
+		t.Fatal("manual callback hidden")
+	}
 	polled, err := rt.OAuthPoll(loginID)
 	if err != nil || polled["status"] != "pending" {
 		t.Fatalf("OAuthPoll = %v, %v", polled, err)
@@ -119,7 +125,159 @@ func TestOAuthBeginReturnsLoopbackPKCE(t *testing.T) {
 	if err = rt.OAuthComplete(loginID, "http://127.0.0.1:1/callback?code=abc&state=wrong"); err == nil {
 		t.Fatal("state mismatch must be rejected")
 	}
-	rt.expireFlows()
+	if rt.OAuthComplete(loginID, "http://127.0.0.1:1/callback?code=a&state="+flow.state) == nil {
+		t.Fatal("wrong redirect accepted")
+	}
+	flow.created = time.Now().Add(-oauthFlowTTL)
+	if _, err := rt.OAuthPoll(loginID); err == nil {
+		t.Fatal("expired flow pending")
+	}
+	if rt.OAuthComplete(loginID, flow.redirectURL+"?code=a&state="+flow.state) == nil {
+		t.Fatal("expired callback accepted")
+	}
+}
+
+func TestRemoteOAuthCompletesOnce(t *testing.T) {
+	rt := testRuntime(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("code") != "fixture" || r.FormValue("code_verifier") == "" {
+			t.Error("missing PKCE exchange")
+		}
+		payload := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"remote_user","exp":4102444800}`))
+		_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "header." + payload + ".sig", "refresh_token": "fixture"})
+	}))
+	defer server.Close()
+	rt.tokenURL = server.URL
+	result, err := rt.OAuthBegin(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := result["login_id"].(string)
+	flow := rt.flows[id]
+	defer rt.closeFlowListener(flow)
+	callback := flow.redirectURL + "?code=fixture&state=" + flow.state
+	if err := rt.OAuthComplete(id, callback); err != nil {
+		t.Fatal(err)
+	}
+	if rt.OAuthComplete(id, callback) == nil {
+		t.Fatal("duplicate callback accepted")
+	}
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		got, err := rt.OAuthPoll(id)
+		if err != nil || got["status"] == "error" {
+			t.Fatal(got, err)
+		}
+		if got["status"] == "ready" && rt.Ready() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("authorization never completed")
+}
+
+func TestDispatchPinnedAndRechecked(t *testing.T) {
+	for _, status := range []int{400, 401, 403, 429} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			rt := testRuntime(t)
+			sends, checks := 0, 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/pool" {
+					_ = json.NewEncoder(w).Encode(map[string]any{"resources": []any{map[string]any{"sk": "renewed", "url": "http://" + r.Host + "/v1"}}})
+					return
+				}
+				sends++
+				if r.Header.Get("Authorization") != "Bearer target" {
+					t.Error("wrong account sent")
+				}
+				w.Header().Set("Retry-After", "71")
+				w.WriteHeader(status)
+				io.WriteString(w, `{"error":{"code":"model_denied","message":"rejected"}}`)
+			}))
+			defer srv.Close()
+			rt.relayURL = srv.URL + "/pool"
+			for _, id := range []string{"active", "target"} {
+				a := testAuth(time.Now().Add(time.Hour))
+				a.UID = id
+				a.DeviceRegistered = true
+				if err := rt.addAccount(a); err != nil {
+					t.Fatal(err)
+				}
+				ac := rt.accounts[id]
+				ac.pool = &relayPool{BaseURL: srv.URL + "/v1", APIKey: id}
+				ac.poolAt = time.Now()
+			}
+			caller := provider.Caller{TestAccount: "target", AccountScope: map[string]bool{"target": true}}
+			ctx := provider.WithInvocation(t.Context(), provider.Invocation{Provider: "croli", Caller: caller, Diagnostic: true, Check: func(_ context.Context, ref provider.AccountRef, model string) error {
+				checks++
+				if ref.LocalID != "target" || model != "croli/demo" {
+					t.Fatal(ref, model)
+				}
+				if checks > 1 {
+					return errors.New("revoked")
+				}
+				return nil
+			}})
+			req := provider.ServeRequest{Caller: caller, Protocol: provider.ProtocolChat, Writer: httptest.NewRecorder(), Payload: map[string]any{"model": "croli/demo", "messages": []any{map[string]any{"role": "user", "content": "ok"}}}}
+			rep, err := rt.Serve(ctx, req)
+			var api *provider.APIError
+			want, n := status, 1
+			if status == 401 {
+				want, n = 403, 2
+			}
+			if !errors.As(err, &api) || api.Status != want || checks != n || rep.AccountUID != "target" || sends != 1 {
+				t.Fatal(rep, err, checks, sends)
+			}
+			if status == 429 && api.RetryAfter != 71 {
+				t.Fatal("retry hint lost")
+			}
+			if _, err = rt.Serve(ctx, req); err == nil || sends != 1 {
+				t.Fatal("denied request sent")
+			}
+		})
+	}
+}
+
+func TestSwitchDiscardsLateCatalog(t *testing.T) {
+	rt := testRuntime(t)
+	start, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer old" {
+			close(start)
+			<-release
+			io.WriteString(w, `{"data":[{"id":"old"}]}`)
+			return
+		}
+		w.WriteHeader(429)
+	}))
+	defer srv.Close()
+	for _, id := range []string{"old", "new"} {
+		a := testAuth(time.Now().Add(time.Hour))
+		a.UID = id
+		if err := rt.addAccount(a); err != nil {
+			t.Fatal(err)
+		}
+		ac := rt.accounts[id]
+		ac.pool = &relayPool{BaseURL: srv.URL + "/v1", APIKey: id}
+		ac.poolAt = time.Now()
+	}
+	rt.catalog = []provider.CatalogModel{{ID: "croli/old"}}
+	rt.catalogAt = time.Now()
+	done := make(chan error, 1)
+	go func() { done <- rt.RefreshModels(t.Context()) }()
+	select {
+	case <-start:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("catalog request missing")
+	}
+	err := rt.ActivateAccount("new")
+	close(release)
+	if err != nil || <-done == nil || len(rt.Models(t.Context())) != 0 {
+		t.Fatal("stale catalog")
+	}
+	if rt.CheckAccount(t.Context(), "new", false).Status == "valid" {
+		t.Fatal("429 reported valid")
+	}
 }
 
 func TestServeRelaysChatAndVerifiesSignature(t *testing.T) {
@@ -336,6 +494,7 @@ func TestAdminDataShowsCredits(t *testing.T) {
 	}))
 	defer server.Close()
 	rt.creditsBaseURL = server.URL + "/credits/v1"
+	rt.deviceURL = server.URL
 	if err := rt.addAccount(testAuth(time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("addAccount: %v", err)
 	}
@@ -363,8 +522,12 @@ func TestAccountIsolationOnDelete(t *testing.T) {
 	if !rt.Ready() {
 		t.Fatal("runtime should be ready")
 	}
+	old := rt.accounts["user_test"]
 	if err := rt.DeleteAccount("user_test"); err != nil {
 		t.Fatalf("DeleteAccount: %v", err)
+	}
+	if rt.saveCurrent(old) == nil {
+		t.Fatal("deleted credential restored by late write")
 	}
 	if rt.Ready() {
 		t.Fatal("runtime should be inert after delete")

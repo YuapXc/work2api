@@ -20,7 +20,7 @@ const (
 	oauthScope      = "profile email offline_access"
 	oauthFlowTTL    = 30 * time.Minute
 	oauthCallbackOK = "<!doctype html><meta charset=\"utf-8\"><title>Croli 授权完成</title>" +
-		"<body style=\"font-family:system-ui;padding:48px\"><h2>授权已完成</h2>" +
+		"<body style=\"font-family:system-ui;padding:48px\"><h2>已收到授权回调，请在管理台确认结果</h2>" +
 		"<p>可以关闭此页面，回到 work2api 管理台继续。</p></body>"
 	oauthCallbackBad = "<!doctype html><meta charset=\"utf-8\"><title>Croli 授权失败</title>" +
 		"<body style=\"font-family:system-ui;padding:48px\"><h2>授权没有完成</h2>" +
@@ -36,11 +36,12 @@ type oauthFlow struct {
 	server      *http.Server
 	listener    net.Listener
 
-	mu      sync.Mutex
-	status  string // pending | ready | error
-	message string
-	account map[string]any
-	created time.Time
+	mu         sync.Mutex
+	status     string // pending | ready | error
+	message    string
+	account    map[string]any
+	created    time.Time
+	exchanging bool
 }
 
 var _ provider.OAuthRuntime = (*Runtime)(nil)
@@ -77,10 +78,9 @@ func (rt *Runtime) OAuthBegin(opts map[string]any) (map[string]any, error) {
 		}
 		code := r.URL.Query().Get("code")
 		gotState := r.URL.Query().Get("state")
-		if code == "" || gotState != flow.state {
+		if code == "" || gotState != flow.state || !flow.claim() {
 			w.Header().Set("content-type", "text/html; charset=utf-8")
 			_, _ = w.Write([]byte(oauthCallbackBad))
-			rt.failFlow(flow, errors.New("回调缺少授权码，或 state 不匹配"))
 			return
 		}
 		w.Header().Set("content-type", "text/html; charset=utf-8")
@@ -92,6 +92,7 @@ func (rt *Runtime) OAuthBegin(opts map[string]any) (map[string]any, error) {
 	rt.loginMu.Lock()
 	rt.flows[flow.id] = flow
 	rt.loginMu.Unlock()
+	time.AfterFunc(oauthFlowTTL, rt.expireFlows)
 
 	authorize, err := url.Parse(rt.authorizeURL)
 	if err != nil {
@@ -109,14 +110,16 @@ func (rt *Runtime) OAuthBegin(opts map[string]any) (map[string]any, error) {
 	}
 	authorize.RawQuery = query.Encode()
 	return map[string]any{
-		"login_id":   flow.id,
-		"login_url":  authorize.String(),
-		"expires_in": int(oauthFlowTTL / time.Second),
+		"login_id":        flow.id,
+		"login_url":       authorize.String(),
+		"manual_callback": true,
+		"expires_in":      int(oauthFlowTTL / time.Second),
 	}, nil
 }
 
 // OAuthPoll 返回授权进度。成功后附带账号摘要，供管理台直接展示。
 func (rt *Runtime) OAuthPoll(loginID string) (map[string]any, error) {
+	rt.expireFlows()
 	rt.loginMu.Lock()
 	flow := rt.flows[loginID]
 	rt.loginMu.Unlock()
@@ -138,6 +141,7 @@ func (rt *Runtime) OAuthPoll(loginID string) (map[string]any, error) {
 // OAuthComplete 供远程部署使用：浏览器被重定向到回环地址后无法访问时，
 // 管理员把整条回调地址贴回来，这里完成同一套校验与换取。
 func (rt *Runtime) OAuthComplete(loginID, callback string) error {
+	rt.expireFlows()
 	rt.loginMu.Lock()
 	flow := rt.flows[loginID]
 	rt.loginMu.Unlock()
@@ -150,15 +154,28 @@ func (rt *Runtime) OAuthComplete(loginID, callback string) error {
 	}
 	code := parsed.Query().Get("code")
 	state := parsed.Query().Get("state")
-	if code == "" || state != flow.state {
+	if code == "" || state != flow.state || parsed.User != nil || parsed.Scheme+"://"+parsed.Host+parsed.EscapedPath() != flow.redirectURL {
 		return errors.New("回调地址缺少授权码，或 state 不匹配")
+	}
+	if !flow.claim() {
+		return errors.New("授权回调已处理或已过期")
 	}
 	go func() { _ = rt.completeFlow(flow, code) }()
 	return nil
 }
 
+func (flow *oauthFlow) claim() bool {
+	flow.mu.Lock()
+	defer flow.mu.Unlock()
+	if flow.status != "pending" || flow.exchanging || time.Since(flow.created) >= oauthFlowTTL {
+		return false
+	}
+	flow.exchanging = true
+	return true
+}
+
 func (rt *Runtime) completeFlow(flow *oauthFlow, code string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), min(30*time.Second, time.Until(flow.created.Add(oauthFlowTTL))))
 	defer cancel()
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
@@ -212,13 +229,17 @@ func (rt *Runtime) closeFlowListener(flow *oauthFlow) {
 }
 
 func (rt *Runtime) expireFlows() {
+	var expired []*oauthFlow
 	rt.loginMu.Lock()
-	defer rt.loginMu.Unlock()
 	for id, flow := range rt.flows {
-		if time.Since(flow.created) > oauthFlowTTL {
-			rt.closeFlowListener(flow)
+		if time.Since(flow.created) >= oauthFlowTTL {
+			expired = append(expired, flow)
 			delete(rt.flows, id)
 		}
+	}
+	rt.loginMu.Unlock()
+	for _, flow := range expired {
+		rt.closeFlowListener(flow)
 	}
 }
 

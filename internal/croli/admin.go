@@ -168,11 +168,14 @@ func (rt *Runtime) CheckAccount(ctx context.Context, id string, _ bool) provider
 	if _, err := rt.connection(ctx, acct, false); err != nil {
 		return checkFailure(err, started)
 	}
-	response, err := rt.signedDo(ctx, acct, "GET", "/v1/models", nil)
+	response, err := rt.signedDo(ctx, acct, "GET", "/v1/models", nil, "")
 	if err != nil {
 		return checkFailure(err, started)
 	}
 	defer response.Body.Close()
+	if _, err := readModels(response, id); err != nil {
+		return checkFailure(err, started)
+	}
 	check := provider.Checked("valid", "models", "登录态、设备签名与免费池 Key 均可用")
 	check.LatencyMS = time.Since(started).Milliseconds()
 	return check

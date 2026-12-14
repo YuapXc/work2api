@@ -239,9 +239,8 @@ func (rt *Runtime) registerDevice(ctx context.Context, acct *account) error {
 	}
 	acct.mu.Lock()
 	acct.auth.DeviceRegistered = true
-	auth := acct.auth
 	acct.mu.Unlock()
-	if err = writeAuth(acct.path, auth); err != nil {
+	if err = rt.saveCurrent(acct); err != nil {
 		rt.logger.Warn("Croli 设备标记保存失败", "component", "croli.device", "error", err)
 	}
 	return nil

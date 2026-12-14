@@ -328,6 +328,9 @@ func TestSettingsCacheInvalidation(t *testing.T) {
 	defer db.Close()
 
 	first, _ := db.GetSettings() // populates cache with defaults
+	if first["croli_auto_checkin"] != "0" {
+		t.Fatal("Croli checkin must be opt-in")
+	}
 	if first["cost_aware_routing"] != "1" {
 		t.Fatalf("default cost_aware_routing = %q, want 1", first["cost_aware_routing"])
 	}
@@ -338,10 +341,12 @@ func TestSettingsCacheInvalidation(t *testing.T) {
 		t.Fatalf("cache corrupted by caller mutation: %q", again["cost_aware_routing"])
 	}
 
-	if err := db.SaveSettings(map[string]string{"cost_aware_routing": "0"}); err != nil {
+	if err := db.SaveSettings(map[string]string{"cost_aware_routing": "0", "croli_auto_checkin": "1"}); err != nil {
 		t.Fatalf("save: %v", err)
 	}
-	if after, _ := db.GetSettings(); after["cost_aware_routing"] != "0" {
+	if after, _ := db.GetSettings(); after["croli_auto_checkin"] != "1" {
+		t.Fatal("Croli setting discarded")
+	} else if after["cost_aware_routing"] != "0" {
 		t.Fatalf("stale after save: %q, want 0", after["cost_aware_routing"])
 	}
 }

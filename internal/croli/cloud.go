@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"work2api/internal/core/provider"
 )
 
 const (
@@ -156,12 +158,12 @@ func wireURL(base, path string) string {
 	return base + path
 }
 
-func (rt *Runtime) signedDo(ctx context.Context, acct *account, method, path string, body []byte) (*http.Response, error) {
+func (rt *Runtime) signedDo(ctx context.Context, acct *account, method, path string, body []byte, model string) (*http.Response, error) {
 	pool, err := rt.connection(ctx, acct, false)
 	if err != nil {
 		return nil, err
 	}
-	response, err := rt.send(ctx, acct, pool, method, path, body)
+	response, err := rt.send(ctx, acct, pool, method, path, body, model)
 	if err != nil {
 		return nil, err
 	}
@@ -173,6 +175,9 @@ func (rt *Runtime) signedDo(ctx context.Context, acct *account, method, path str
 	raw, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	response.Body.Close()
 	failure := decodeCloudError(response.StatusCode, raw)
+	if response.StatusCode == http.StatusForbidden && failure.Code != "access_denied" {
+		return nil, failure
+	}
 	if response.StatusCode == http.StatusUnauthorized {
 		pool, err = rt.connection(ctx, acct, true)
 		if err != nil {
@@ -181,9 +186,8 @@ func (rt *Runtime) signedDo(ctx context.Context, acct *account, method, path str
 	} else {
 		acct.mu.Lock()
 		acct.auth.DeviceRegistered = false
-		auth := acct.auth
 		acct.mu.Unlock()
-		_ = writeAuth(acct.path, auth)
+		_ = rt.saveCurrent(acct)
 		if err = rt.registerDevice(ctx, acct); err != nil {
 			return nil, err
 		}
@@ -191,18 +195,10 @@ func (rt *Runtime) signedDo(ctx context.Context, acct *account, method, path str
 			return nil, err
 		}
 	}
-	retried, err := rt.send(ctx, acct, pool, method, path, body)
-	if err != nil {
-		return nil, err
-	}
-	if retried.StatusCode == http.StatusUnauthorized || retried.StatusCode == http.StatusForbidden {
-		retried.Body.Close()
-		return nil, failure
-	}
-	return retried, nil
+	return rt.send(ctx, acct, pool, method, path, body, model)
 }
 
-func (rt *Runtime) send(ctx context.Context, acct *account, pool *relayPool, method, path string, body []byte) (*http.Response, error) {
+func (rt *Runtime) send(ctx context.Context, acct *account, pool *relayPool, method, path string, body []byte, model string) (*http.Response, error) {
 	headers, err := rt.device.signedHeaders(pool.APIKey, method, path, body)
 	if err != nil {
 		return nil, err
@@ -224,6 +220,23 @@ func (rt *Runtime) send(ctx context.Context, acct *account, pool *relayPool, met
 	request.Header.Set("x-croli-signature", headers["x-croli-signature"])
 	if len(body) > 0 {
 		request.Header.Set("content-type", "application/json")
+	}
+	if model != "" {
+		ref := provider.AccountRef{Provider: runtimeName, LocalID: acct.uid()}
+		rt.mu.RLock()
+		current := rt.accounts[ref.LocalID] == acct
+		rt.mu.RUnlock()
+		if !current {
+			return nil, provider.NewAPIError(403, "Croli 账号已变化，请重新请求", "account_not_allowed")
+		}
+		if err := provider.CheckDispatch(ctx, ref, model); err != nil {
+			var api *provider.APIError
+			var dispatch *provider.DispatchError
+			if errors.As(err, &api) || errors.As(err, &dispatch) || ctx.Err() != nil {
+				return nil, err
+			}
+			return nil, provider.NewAPIError(403, "账号权限已变化，请重新请求", "account_not_allowed")
+		}
 	}
 	return rt.client.Do(request)
 }
