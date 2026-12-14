@@ -57,6 +57,9 @@ func loadOrCreateDevice(dir string) (*deviceIdentity, error) {
 				return &device, nil
 			}
 		}
+		return nil, errors.New("Croli 设备文件损坏，请恢复备份，已保留原文件")
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("读取 Croli 设备身份失败: %w", err)
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -207,7 +210,7 @@ func (rt *Runtime) registerDevice(ctx context.Context, acct *account) error {
 	request.Header.Set("content-type", "application/json")
 	request.Header.Set("accept", "application/json")
 	request.Header.Set("user-agent", userAgent)
-	response, err := rt.client.Do(request)
+	response, err := doRequest(rt.client, request)
 	if err != nil {
 		return fmt.Errorf("Croli 设备登记失败: %w", err)
 	}
@@ -235,7 +238,7 @@ func (rt *Runtime) registerDevice(ctx context.Context, acct *account) error {
 		case "device_account_limit":
 			return errors.New("本机已绑定过多 Croli 账号，请在 Croli 设置中清理旧账号")
 		}
-		return errors.New("Croli 设备登记被拒绝：" + reason)
+		return fmt.Errorf("Croli 设备登记被拒绝（HTTP %d）", response.StatusCode)
 	}
 	acct.mu.Lock()
 	acct.auth.DeviceRegistered = true
@@ -255,7 +258,7 @@ func (rt *Runtime) deviceChallenge(ctx context.Context, token string) (string, e
 	request.Header.Set("content-type", "application/json")
 	request.Header.Set("accept", "application/json")
 	request.Header.Set("user-agent", userAgent)
-	response, err := rt.client.Do(request)
+	response, err := doRequest(rt.client, request)
 	if err != nil {
 		return "", fmt.Errorf("Croli 设备挑战请求失败: %w", err)
 	}
@@ -275,11 +278,7 @@ func (rt *Runtime) deviceChallenge(ctx context.Context, token string) (string, e
 		if response.StatusCode == http.StatusUnauthorized {
 			return "", &authError{message: "Croli 登录已失效，请重新授权"}
 		}
-		reason := decoded.Error
-		if reason == "" {
-			reason = fmt.Sprintf("HTTP %d", response.StatusCode)
-		}
-		return "", errors.New("Croli 设备挑战被拒绝：" + reason)
+		return "", fmt.Errorf("Croli 设备挑战被拒绝（HTTP %d）", response.StatusCode)
 	}
 	return decoded.Challenge, nil
 }

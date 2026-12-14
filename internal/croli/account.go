@@ -9,6 +9,7 @@ package croli
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -59,7 +60,7 @@ func (a Auth) expiresAt() time.Time { return time.Unix(a.ExpiresAt, 0) }
 func accountsDir(dataDir string) string { return filepath.Join(dataDir, "croli") }
 
 func authPath(dir, uid string) string {
-	return filepath.Join(dir, strings.ReplaceAll(uid, "/", "_")+".json")
+	return filepath.Join(dir, "accounts", fmt.Sprintf("%x.json", sha256.Sum256([]byte(uid))))
 }
 
 // jwtClaims 只解出本包需要的声明；Croli 令牌是标准的 Clerk at+jwt。
@@ -106,7 +107,7 @@ func exchangeToken(ctx context.Context, client *http.Client, endpoint string, fo
 	request.Header.Set("content-type", "application/x-www-form-urlencoded")
 	request.Header.Set("accept", "application/json")
 	request.Header.Set("user-agent", userAgent)
-	response, err := client.Do(request)
+	response, err := doRequest(client, request)
 	if err != nil {
 		return Auth{}, fmt.Errorf("连接 Croli 令牌端点失败: %w", err)
 	}
@@ -120,12 +121,10 @@ func exchangeToken(ctx context.Context, client *http.Client, endpoint string, fo
 		return Auth{}, fmt.Errorf("令牌端点返回非 JSON（HTTP %d）", response.StatusCode)
 	}
 	if response.StatusCode/100 != 2 || decoded.AccessToken == "" {
-		reason := decoded.Error
-		if decoded.Description != "" {
-			reason += ": " + decoded.Description
-		}
-		if reason == "" {
-			reason = fmt.Sprintf("HTTP %d", response.StatusCode)
+		reason := fmt.Sprintf("HTTP %d", response.StatusCode)
+		switch decoded.Error {
+		case "invalid_grant", "invalid_request", "unauthorized_client", "access_denied", "invalid_client", "temporarily_unavailable":
+			reason = decoded.Error
 		}
 		return Auth{}, &authError{code: decoded.Error, message: "Croli 授权失败（" + reason + "）"}
 	}
@@ -271,27 +270,48 @@ func writeJSONFile(path string, value any) error {
 
 // loadAccounts 读取目录内全部账号文件；损坏的文件只跳过，不影响启动。
 func loadAccounts(dir string) (map[string]*account, []string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return map[string]*account{}, nil, nil
-		}
+	sub := filepath.Join(dir, "accounts")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
 		return nil, nil, err
+	}
+	if info, err := os.Lstat(sub); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, errors.New("Croli 账号目录不可用")
 	}
 	accounts := map[string]*account{}
 	order := []string{}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") || entry.Name() == deviceFileName {
-			continue
+	for _, root := range []string{sub, dir} {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return nil, nil, err
 		}
-		path := filepath.Join(dir, entry.Name())
-		auth, err := readAuth(path)
-		if err != nil || !auth.valid() {
-			continue
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") || strings.EqualFold(entry.Name(), deviceFileName) || strings.EqualFold(entry.Name(), stateFileName) {
+				continue
+			}
+			path := filepath.Join(root, entry.Name())
+			auth, err := readAuth(path)
+			if err != nil || !auth.valid() {
+				continue
+			}
+			target := authPath(dir, auth.UID)
+			if root == dir {
+				if entry.Name() != strings.ReplaceAll(auth.UID, "/", "_")+".json" {
+					continue
+				}
+				if _, err := os.Lstat(target); !os.IsNotExist(err) {
+					return nil, nil, errors.New("Croli 新旧账号文件冲突，请核对备份")
+				}
+				if err := os.Rename(path, target); err != nil {
+					return nil, nil, err
+				}
+				path = target
+			} else if path != target {
+				continue
+			}
+			acct := &account{auth: auth, path: path}
+			accounts[auth.UID] = acct
+			order = append(order, auth.UID)
 		}
-		acct := &account{auth: auth, path: path}
-		accounts[auth.UID] = acct
-		order = append(order, auth.UID)
 	}
 	return accounts, order, nil
 }
@@ -307,6 +327,7 @@ type account struct {
 	credits   *balanceInfo
 	creditsAt time.Time
 	refreshMu sync.Mutex
+	checkinMu sync.Mutex
 }
 
 func (a *account) uid() string {

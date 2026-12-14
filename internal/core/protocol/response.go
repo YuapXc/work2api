@@ -506,6 +506,10 @@ func ResponseUsage(protocol Protocol, body []byte) (Usage, bool) {
 	if json.Unmarshal(body, &payload) != nil {
 		return Usage{}, false
 	}
+	return ResponseUsageFromMap(protocol, payload)
+}
+
+func ResponseUsageFromMap(protocol Protocol, payload map[string]any) (Usage, bool) {
 	usage := jsonutil.MapAt(payload, "usage")
 	var result Usage
 	if protocol == Anthropic {

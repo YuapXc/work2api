@@ -66,13 +66,16 @@ func (rt *Runtime) AdminData(ctx context.Context) provider.AdminData {
 		"account_count": len(rows),
 		"model_count":   len(models),
 	}
-	if active, err := rt.pickAccount(""); err == nil {
-		if balance := rt.cachedCredits(ctx, active); balance != nil {
-			status["credits_remaining"] = balance.Balance
-			status["credits_unit"] = "积分"
-			status["trial_remaining"] = balance.Trial.Remaining
-			status["trial_daily"] = balance.Trial.DailyLimit
+	for _, row := range rows {
+		if row["active"] != true {
+			continue
 		}
+		for _, key := range []string{"quota_stale", "credits_remaining", "credits_unit", "trial_remaining", "trial_daily"} {
+			if v, ok := row[key]; ok {
+				status[key] = v
+			}
+		}
+		break
 	}
 	data.Status = status
 	return data
@@ -101,12 +104,12 @@ func (rt *Runtime) accountRow(ctx context.Context, acct *account) map[string]any
 		"expires_at":   auth.ExpiresAt,
 		"quota_unit":   "积分",
 	}
-	if balance := rt.cachedCredits(ctx, acct); balance != nil {
+	if balance, stale := rt.cachedCredits(ctx, acct); balance != nil {
 		row["credits_remaining"] = balance.Balance
 		row["credits_unit"] = "积分"
 		row["trial_remaining"] = balance.Trial.Remaining
 		row["trial_daily"] = balance.Trial.DailyLimit
-		row["quota_stale"] = false
+		row["quota_stale"] = stale
 	} else {
 		row["quota_stale"] = true
 	}
@@ -114,25 +117,25 @@ func (rt *Runtime) accountRow(ctx context.Context, acct *account) map[string]any
 }
 
 // cachedCredits 读取余额并缓存 60 秒。
-func (rt *Runtime) cachedCredits(ctx context.Context, acct *account) *balanceInfo {
+func (rt *Runtime) cachedCredits(ctx context.Context, acct *account) (*balanceInfo, bool) {
 	acct.mu.Lock()
 	if acct.credits != nil && time.Since(acct.creditsAt) < time.Minute {
 		balance := *acct.credits
 		acct.mu.Unlock()
-		return &balance
+		return &balance, false
 	}
 	acct.mu.Unlock()
 	balance, err := rt.fetchBalance(ctx, acct)
 	if err != nil {
 		acct.mu.Lock()
 		defer acct.mu.Unlock()
-		return acct.credits
+		return acct.credits, true
 	}
 	acct.mu.Lock()
 	acct.credits = &balance
 	acct.creditsAt = time.Now()
 	acct.mu.Unlock()
-	return &balance
+	return &balance, false
 }
 
 // CheckAccountIDs 声明哪些账号支持只读检查。

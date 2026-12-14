@@ -39,6 +39,7 @@ type Runtime struct {
 	tokenURL       string
 	relayURL       string
 	cloudBaseURL   string
+	trustedBases   map[string]bool
 	creditsBaseURL string
 	deviceURL      string
 
@@ -69,6 +70,10 @@ func New(dataDir string, logger *slog.Logger) (*Runtime, error) {
 		logger = slog.Default()
 	}
 	dir := accountsDir(dataDir)
+	trusted, err := parseTrustedBases(os.Getenv("CROLI_TRUSTED_BASE_URLS"))
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("创建 Croli 数据目录失败: %w", err)
 	}
@@ -91,9 +96,11 @@ func New(dataDir string, logger *slog.Logger) (*Runtime, error) {
 		tokenURL:       oauthTokenURL,
 		relayURL:       relaySearchURL,
 		cloudBaseURL:   cloudBase,
+		trustedBases:   trusted,
 		creditsBaseURL: creditsBase,
 		deviceURL:      deviceAPIBase,
 		client: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			Transport: &http.Transport{
 				Proxy:                 http.ProxyFromEnvironment,
 				DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -157,10 +164,6 @@ func (rt *Runtime) RefreshModels(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	pool, err := rt.connection(ctx, acct, false)
-	if err != nil {
-		return err
-	}
 	response, err := rt.signedDo(ctx, acct, http.MethodGet, "/v1/models", nil, "")
 	if err != nil {
 		return err
@@ -178,7 +181,7 @@ func (rt *Runtime) RefreshModels(ctx context.Context) error {
 	}
 	rt.catalog, rt.catalogAt = models, time.Now()
 	rt.mu.Unlock()
-	rt.logger.Info("Croli 模型目录已更新", "component", "croli.catalog", "models", len(models), "pool", pool.BaseURL)
+	rt.logger.Info("Croli 模型目录已更新", "component", "croli.catalog", "models", len(models))
 	return nil
 }
 func readModels(response *http.Response, uid string) ([]provider.CatalogModel, error) {

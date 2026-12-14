@@ -37,8 +37,9 @@ func (rt *Runtime) fetchBalance(ctx context.Context, acct *account) (balanceInfo
 		return balanceInfo{}, fmt.Errorf("Croli 积分接口 HTTP %d", status)
 	}
 	var balance balanceInfo
-	if err = json.Unmarshal(raw, &balance); err != nil {
-		return balanceInfo{}, errors.New("Croli 积分接口返回非 JSON")
+	var fields map[string]any
+	if json.Unmarshal(raw, &fields) != nil || fields["balance"] == nil || businessFailed(fields) || json.Unmarshal(raw, &balance) != nil {
+		return balanceInfo{}, errors.New("Croli 积分接口未返回有效余额")
 	}
 	return balance, nil
 }
@@ -51,21 +52,31 @@ type checkinOutcome struct {
 	Balance float64 `json:"balance,omitempty"`
 }
 
-// adminCheckin 完成一次每日签到。活动状态完全由上游 /ops/home 决定：
-// 已领取、未开放、需要验证码都会如实返回，不做本地推断。
-func (rt *Runtime) adminCheckin(ctx context.Context, acct *account) (checkinOutcome, error) {
+func (rt *Runtime) dailyTask(ctx context.Context, acct *account) (map[string]any, map[string]any, error) {
 	raw, status, err := rt.creditsRequest(ctx, acct, http.MethodGet, "/ops/home", nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if status/100 != 2 {
+		return nil, nil, fmt.Errorf("Croli 任务中心 HTTP %d", status)
+	}
+	var home map[string]any
+	if err = json.Unmarshal(raw, &home); err != nil || home == nil || businessFailed(home) || businessFailed(jsonutil.MapAt(home, "data")) {
+		return nil, nil, errors.New("Croli 任务中心未返回有效活动状态")
+	}
+	task, program := findTask(home, "daily-checkin")
+	return task, program, nil
+}
+
+func (rt *Runtime) adminCheckin(ctx context.Context, acct *account) (checkinOutcome, error) {
+	if !acct.checkinMu.TryLock() {
+		return checkinOutcome{}, errors.New("Croli 签到正在进行，请稍后查询")
+	}
+	defer acct.checkinMu.Unlock()
+	task, program, err := rt.dailyTask(ctx, acct)
 	if err != nil {
 		return checkinOutcome{}, err
 	}
-	if status/100 != 2 {
-		return checkinOutcome{}, fmt.Errorf("Croli 任务中心 HTTP %d", status)
-	}
-	var home map[string]any
-	if err = json.Unmarshal(raw, &home); err != nil {
-		return checkinOutcome{}, errors.New("Croli 任务中心返回非 JSON")
-	}
-	task, program := findTask(home, "daily-checkin")
 	if task == nil {
 		return checkinOutcome{Outcome: "inactive", Message: "Croli 当前没有每日签到活动"}, nil
 	}
@@ -89,25 +100,44 @@ func (rt *Runtime) adminCheckin(ctx context.Context, acct *account) (checkinOutc
 		return checkinOutcome{}, errors.New("签到任务缺少 taskId")
 	}
 	body, _ := json.Marshal(map[string]any{"taskId": taskID})
-	raw, status, err = rt.creditsRequest(ctx, acct, http.MethodPost, "/ops/checkin", body)
+	raw, status, err := rt.creditsRequest(ctx, acct, http.MethodPost, "/ops/checkin", body)
 	if err != nil {
 		return checkinOutcome{}, err
 	}
-	if status == http.StatusConflict {
-		return checkinOutcome{Outcome: "done", Message: "今日已签到"}, nil
-	}
-	if status/100 != 2 {
+	if status/100 != 2 && status != http.StatusConflict {
 		return checkinOutcome{}, fmt.Errorf("Croli 签到接口 HTTP %d", status)
 	}
 	var payload map[string]any
-	_ = json.Unmarshal(raw, &payload)
+	if json.Unmarshal(raw, &payload) != nil {
+		payload = nil
+	}
 	data := jsonutil.MapAt(payload, "data")
 	if len(data) == 0 {
 		data = payload
 	}
+	if data["alreadyCheckedIn"] == true || payload["alreadyCheckedIn"] == true {
+		return checkinOutcome{Outcome: "done", Message: "今日已签到", Streak: streakOf(data)}, nil
+	}
+	confirm := func() (checkinOutcome, error) {
+		current, _, readErr := rt.dailyTask(ctx, acct)
+		if readErr == nil && strings.TrimSpace(jsonutil.StringAt(current, "id")) == taskID && taskDone(current) {
+			return checkinOutcome{Outcome: "done", Message: "今日已签到", Streak: streakOf(current)}, nil
+		}
+		return checkinOutcome{}, errors.New("Croli 签到结果未确认，请查询任务中心")
+	}
+	if status == http.StatusConflict {
+		return confirm()
+	}
+	if businessFailed(payload) || businessFailed(data) {
+		return checkinOutcome{}, errors.New("Croli 未确认签到成功，请查询任务中心")
+	}
+	credits := numberAt(data, "creditsAwarded", "credits_awarded")
+	if payload["success"] != true && data["success"] != true && credits <= 0 && !taskDone(data) {
+		return confirm()
+	}
 	outcome := checkinOutcome{
 		Outcome: "claimed",
-		Credits: numberAt(data, "creditsAwarded", "credits_awarded"),
+		Credits: credits,
 		Streak:  streakOf(map[string]any{"streak": data["streak"]}),
 	}
 	outcome.Message = "签到成功"
@@ -117,10 +147,23 @@ func (rt *Runtime) adminCheckin(ctx context.Context, acct *account) (checkinOutc
 	if outcome.Streak > 0 {
 		outcome.Message += fmt.Sprintf("；连续签到 %d 天", outcome.Streak)
 	}
-	if data["alreadyCheckedIn"] == true {
-		outcome.Outcome, outcome.Message = "done", "今日已签到"
-	}
 	return outcome, nil
+}
+
+func businessFailed(m map[string]any) bool {
+	if m["success"] == false || m["ok"] == false || hasReplyError(m["error"]) {
+		return true
+	}
+	switch m["code"] {
+	case nil, "", "0", "200", float64(0), float64(200), "OK", "SUCCESS":
+	default:
+		return true
+	}
+	switch strings.ToLower(jsonutil.StringAt(m, "status")) {
+	case "failed", "error", "denied", "rejected":
+		return true
+	}
+	return false
 }
 
 // AdminCheckin 对所有账号执行签到，返回管理台可直接展示的结果。
@@ -154,8 +197,12 @@ func (rt *Runtime) AdminCheckin(ctx context.Context) (map[string]any, error) {
 			"streak":     outcome.Streak,
 		})
 	}
-	if !ok && len(results) == 1 {
-		return map[string]any{"results": results}, errors.New(results[0]["message"].(string))
+	if !ok {
+		msg := "部分 Croli 账号签到失败或结果未确认"
+		if len(results) == 1 {
+			msg = results[0]["message"].(string)
+		}
+		return map[string]any{"results": results}, errors.New(msg)
 	}
 	return map[string]any{"results": results, "message": "Croli 签到已完成"}, nil
 }
