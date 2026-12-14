@@ -1,57 +1,64 @@
 # 配置说明
 
-[返回项目首页](../README.md)
+[返回首页](../README.md) · [部署说明](deployment.md) · [配置模板](../.env.example)
 
-本地通常无需 `.env`。公网 HTTPS 使用随机 `ADMIN_TOKEN`，其他项按需设置。模板见 [`.env.example`](../.env.example)。优先级为命令行 > 环境变量 > 工作目录中的 `.env`；修改启动配置后需重启。
+本地使用通常无需配置。首次配置时，在启动程序的工作目录执行以下命令之一。已有 `.env` 时请直接编辑，不要覆盖。
 
-## 常用项
+- Windows PowerShell：`Copy-Item .env.example .env`
+- Linux / macOS：`cp .env.example .env`
 
-| 环境变量 | 默认 | 用途 |
+去掉需要修改的配置行开头的 `#`，填写新值后重启程序。命令行参数优先，其次是系统环境变量，最后是 `.env`。如果修改后没有生效，先检查启动目录和同名环境变量。
+
+签到、额度刷新、模型目录刷新和保活时间请直接在管理台「设置」中调整。修改旧版 `CHECKIN_HOURS`、`MODEL_REFRESH_HOUR` 或 `KEEPALIVE_HOUR` 不会更改当前任务时间。
+
+## 常用配置
+
+| 变量 | 默认值 | 说明 |
 |---|---|---|
-| `HOST` | `127.0.0.1` | 监听地址；直接接受外部连接时改为 `0.0.0.0` |
-| `PORT` | `8787` | 监听端口 |
-| `ADMIN_TOKEN` | 空 | 管理与恢复令牌；模型调用另用 API Key |
-| `DATA_DIR` | `data` | 数据目录 |
-| `DB_PATH` | `<DATA_DIR>/work2api.db` | 数据库位置 |
-| `LOG_LEVEL` | `INFO` | 日志级别 |
-| `LOG_TO_FILE` | `1` | 是否写日志文件 |
+| `HOST` | `127.0.0.1` | 直接运行时仅本机可访问。设为 `0.0.0.0` 会监听所有网卡，请限制访问来源 |
+| `PORT` | `8787` | 未指定且端口被占用时，依次尝试 8788 至 8790。显式指定后不自动换端口 |
+| `ADMIN_TOKEN` | 空 | 对外部署请设置随机长令牌并启用 HTTPS，不能用作模型调用密钥 |
+| `DATA_DIR` | `data` | 数据目录，迁移时请完整保留 |
+| `DB_PATH` | `<DATA_DIR>/work2api.db` | 数据库路径 |
+| `LOG_LEVEL` | `INFO` | 可选 `DEBUG`、`INFO`、`WARN`、`ERROR` |
+| `LOG_TO_FILE` | `1` | 设为 `0` 只向终端输出运行日志，管理台调用记录仍会保留 |
 
-设置非空 `ADMIN_TOKEN` 后，默认允许外部 Host，并为公网域名启用 Secure Cookie；不会自动改变监听地址。真实回环 HTTP 访问保留本地登录兼容。`ALLOW_EXTERNAL_HOST`、`ADMIN_COOKIE_SECURE` 只用于覆盖自动策略，旧显式配置仍优先。反代与容器差异见 [部署说明](deployment.md)。
+设置管理令牌不会改变监听地址。默认情况下，设置非空 `ADMIN_TOKEN` 后允许外部 Host，并为公网域名启用安全 Cookie。除非需要覆盖自动策略，请保持 `ALLOW_EXTERNAL_HOST` 和 `ADMIN_COOKIE_SECURE` 两行注释。容器本地登录见 [Docker 部署](deployment.md#docker)。
 
-额度刷新、签到、模型目录、门户注册、备份和更新策略优先在管理台「设置」中调整。
+## 请求与响应
 
-## 请求与响应保护
-
-模型调用不设网关本地的执行并发、排队、每日次数 / Tokens 或账号请求间隔。Key 权限、模型真实能力与上游额度、限流仍生效。
-
-| 环境变量 | 默认 | 作用 |
+| 变量 | 默认值 | 何时需要调整 |
 |---|---|---|
-| `MAX_REQUEST_BYTES` | `268435456` | 单次请求体 256 MiB |
-| `REQUEST_BODY_READ_TIMEOUT_SECONDS` | `120` | 接收请求体的期限，不限制模型思考或响应时长 |
-| `MAX_RESPONSE_BYTES` | `134217728` | 非流式响应 128 MiB；流式不限制累计大小，单行 / 单事件保护为 40 MiB |
-| `MAX_JSON_ITEMS` / `MAX_JSON_DEPTH` | `1000000` / `512` | JSON 结构保护；各自设为 0 可关闭 |
-| `REQUEST_BODY_BUDGET` | `0` | 总请求体缓冲预算，0 表示不附加预算 |
+| `MAX_REQUEST_BYTES` | 256 MiB | 上传图片或长对话收到 413 时，先检查代理和网关两处限制 |
+| `REQUEST_BODY_READ_TIMEOUT_SECONDS` | 120 秒 | 上传慢导致超时时可调大。它不限制模型生成时间 |
+| `MAX_RESPONSE_BYTES` | 128 MiB | 非流式回复或合成音频过大时可调大。流式回复不按累计大小截断 |
+| `REQUEST_BODY_BUDGET` | `0` | 设为正数可限制同时缓冲的请求体总量。设为 0 仍保留单次请求上限 |
+| `MAX_JSON_ITEMS` / `MAX_JSON_DEPTH` | 100 万 / 512 层 | 控制 JSON 结构数量和嵌套深度。分别设为 0 可关闭对应保护 |
 
-管理、登录和授权接口仍有独立保护。日志存储限制只影响历史记录，不截断实际模型回答。
+名称以 `_BYTES` 结尾的选项及 `REQUEST_BODY_BUDGET` 都填写字节数，例如 256 MiB 填 `268435456`。调整这些值不会扩大模型的上下文窗口。模板中的管理、查询和读取并发设置也不会限制模型生成并发。
 
 ## 日志保留
 
-| 环境变量 | 默认 | 作用 |
-|---|---|---|
-| `USAGE_RETENTION_DAYS` | `90` | 调用记录保留天数 |
-| `USAGE_MAX_ROWS` | `100000` | 调用记录行数上限 |
-| `USAGE_CONTENT_MAX_BYTES` | `32768` | 每段输入 / 输出 / 思考保存前缀，单位字节 |
-| `USAGE_CONTENT_RETENTION_DAYS` | `7` | 日志正文保留天数 |
-| `USAGE_CONTENT_BUDGET_BYTES` | `536870912` | 全部日志正文预算 512 MiB |
-| `USAGE_CHECK_INTERVAL_MIN` | `30` | 清理检查周期，单位分钟 |
+调用记录默认保留 90 天，最多 10 万条。日志可能包含输入、输出及思考内容，请限制管理台和备份的访问权限。
 
-正文超期或超预算时，分批清理最旧正文，保留对应记录的 Tokens、消费、状态和性能。正文预算不是数据库文件硬上限，清理后正文搜索不再命中。上述天数及存储上限可设为 0 关闭对应规则；清理不会删除已有完整备份中的历史内容。
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `USAGE_RETENTION_DAYS` | `90` | 记录保留天数 |
+| `USAGE_MAX_ROWS` | `100000` | 最大记录数 |
+| `USAGE_CONTENT_MAX_BYTES` | `32768` | 每段正文最多保留的字节数 |
+| `USAGE_CONTENT_RETENTION_DAYS` | `7` | 正文保留天数 |
+| `USAGE_CONTENT_BUDGET_BYTES` | `536870912` | 正文总预算，默认 512 MiB |
+
+表中各项设为 0 会取消相应限制，**不会关闭日志记录**。默认每 30 分钟检查一次（`USAGE_CHECK_INTERVAL_MIN`）。正文过期或超出预算后会优先清理旧内容，相关记录仍可查看用量和状态，已清理的正文无法再搜索。已有备份中的副本不受影响。
 
 ## Responses 历史续接
 
-| 环境变量 | 默认 | 作用 |
-|---|---|---|
-| `RESPONSE_HISTORY_BYTES` | `268435456` | 全进程续接历史缓存预算 256 MiB，按需使用，不预分配 |
-| `RESPONSE_HISTORY_TTL_SECONDS` | `21600` | 响应 ID 有效期 6 小时 |
+历史缓存在内存中，默认上限 256 MiB（`RESPONSE_HISTORY_BYTES`），有效期 6 小时（`RESPONSE_HISTORY_TTL_SECONDS=21600`）。任一项设为 0 可关闭网关续接缓存。重启后客户端需要重新发送完整历史。
 
-任一项设为 0 可关闭网关历史缓存。历史按 API Key 和用户隔离，轮次共享已有内容；过期或超预算淘汰旧 ID。预算不等于进程总内存上限，恢复请求仍需解析完整上下文。响应捕获使用最多 64 MiB 的临时文件，完成后删除；捕获失败或超出预算不会阻断模型响应，但该响应可能无法按 ID 续接。
+缓存按需使用内存，预算只用于续接历史。服务器内存较小时可以降低预算，但旧对话可能更早失效。关闭缓存不会清除调用日志。
+
+## Croli 可信节点
+
+默认接受 Croli 免费池返回的 `croli.net` 子域名，要求 HTTPS、443 端口和 `/v1` 路径。其他节点需管理员核实后，在 `CROLI_TRUSTED_BASE_URLS` 中填写完整 HTTPS 基址，多个地址用英文逗号分隔。
+
+节点会收到池密钥和请求正文。只添加可信地址，不要填写用户名、查询参数或片段。该设置不启用自动跟随跳转。
