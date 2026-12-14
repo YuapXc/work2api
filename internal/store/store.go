@@ -66,6 +66,7 @@ var DefaultSettings = map[string]string{
 	"trae_auto_checkin":          "0",
 	"checkin_hours":              "9,21",
 	"qoder_auto_checkin":         "0",
+	"croli_auto_checkin":         "0",
 	"qoder_auto_quota":           "0",
 	"qoder_auto_renew":           "0",
 	"backup_enabled":             "0",

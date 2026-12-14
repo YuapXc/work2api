@@ -197,7 +197,7 @@ func (rt *Runtime) refresh(ctx context.Context, acct *account) error {
 	acct.auth = fresh
 	acct.invalid = false
 	acct.mu.Unlock()
-	if err = writeAuth(acct.path, fresh); err != nil {
+	if err = rt.saveCurrent(acct); err != nil {
 		rt.logger.Warn("Croli 刷新令牌保存失败", "component", "croli.auth", "error", err)
 	}
 	rt.logger.Info("Croli 登录已续期", "component", "croli.auth", "uid", fresh.UID)

@@ -28,6 +28,9 @@ func parseCatalog(raw []byte, uid string) ([]provider.CatalogModel, error) {
 	if err := json.Unmarshal(raw, &document); err != nil {
 		return nil, errors.New("Croli 模型目录不是预期结构")
 	}
+	if document.Data == nil {
+		return nil, errors.New("Croli 模型目录缺少 data 数组")
+	}
 	models := make([]provider.CatalogModel, 0, len(document.Data))
 	for _, entry := range document.Data {
 		id := strings.TrimSpace(entry.ID)

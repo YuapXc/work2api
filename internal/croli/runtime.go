@@ -50,7 +50,6 @@ type Runtime struct {
 	loginMu sync.Mutex
 	flows   map[string]*oauthFlow
 
-	catalogMu sync.Mutex
 	catalog   []provider.CatalogModel
 	catalogAt time.Time
 
@@ -139,20 +138,16 @@ func (rt *Runtime) Ready() bool {
 
 // Models 返回最近一次成功发现的目录快照；首次调用会触发一次发现。
 func (rt *Runtime) Models(ctx context.Context) []provider.CatalogModel {
-	rt.catalogMu.Lock()
+	rt.mu.RLock()
 	fresh := time.Since(rt.catalogAt) < catalogTTL && rt.catalog != nil
 	snapshot := rt.catalog
-	rt.catalogMu.Unlock()
+	rt.mu.RUnlock()
 	if fresh {
 		return snapshot
 	}
-	if err := rt.RefreshModels(ctx); err != nil {
-		rt.catalogMu.Lock()
-		defer rt.catalogMu.Unlock()
-		return rt.catalog
-	}
-	rt.catalogMu.Lock()
-	defer rt.catalogMu.Unlock()
+	_ = rt.RefreshModels(ctx)
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
 	return rt.catalog
 }
 
@@ -166,28 +161,35 @@ func (rt *Runtime) RefreshModels(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	response, err := rt.signedDo(ctx, acct, http.MethodGet, "/v1/models", nil)
+	response, err := rt.signedDo(ctx, acct, http.MethodGet, "/v1/models", nil, "")
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	uid := acct.uid()
+	models, err := readModels(response, uid)
 	if err != nil {
 		return err
 	}
-	if response.StatusCode/100 != 2 {
-		return decodeCloudError(response.StatusCode, raw)
+	rt.mu.Lock()
+	if rt.active != uid || rt.accounts[uid] != acct {
+		rt.mu.Unlock()
+		return errors.New("Croli 账号已切换，请重新刷新目录")
 	}
-	models, err := parseCatalog(raw, acct.uid())
-	if err != nil {
-		return err
-	}
-	rt.catalogMu.Lock()
-	rt.catalog = models
-	rt.catalogAt = time.Now()
-	rt.catalogMu.Unlock()
+	rt.catalog, rt.catalogAt = models, time.Now()
+	rt.mu.Unlock()
 	rt.logger.Info("Croli 模型目录已更新", "component", "croli.catalog", "models", len(models), "pool", pool.BaseURL)
 	return nil
+}
+func readModels(response *http.Response, uid string) ([]provider.CatalogModel, error) {
+	raw, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode/100 != 2 {
+		return nil, decodeCloudError(response.StatusCode, raw)
+	}
+	return parseCatalog(raw, uid)
 }
 
 // pickAccount 选择本次请求使用的账号：显式 uid 优先，其次当前激活账号，
@@ -216,30 +218,35 @@ func (rt *Runtime) pickAccount(uid string) (*account, error) {
 
 func (rt *Runtime) addAccount(auth Auth) error {
 	path := authPath(rt.dir, auth.UID)
+	rt.mu.Lock()
 	if err := writeAuth(path, auth); err != nil {
+		rt.mu.Unlock()
 		return err
 	}
-	rt.mu.Lock()
-	acct, exists := rt.accounts[auth.UID]
-	if !exists {
-		acct = &account{path: path}
-		rt.accounts[auth.UID] = acct
+	if rt.accounts[auth.UID] == nil {
 		rt.order = append(rt.order, auth.UID)
 	}
+	rt.accounts[auth.UID] = &account{path: path, auth: auth}
 	if rt.active == "" {
 		rt.active = auth.UID
 	}
+	if rt.active == auth.UID {
+		rt.catalog = nil
+	}
 	rt.mu.Unlock()
-	acct.mu.Lock()
-	acct.auth = auth
-	acct.invalid = false
-	acct.pool = nil
-	acct.mu.Unlock()
 	rt.persistState()
-	rt.catalogMu.Lock()
-	rt.catalogAt = time.Time{}
-	rt.catalogMu.Unlock()
 	return nil
+}
+
+func (rt *Runtime) saveCurrent(acct *account) error {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	acct.mu.Lock()
+	defer acct.mu.Unlock()
+	if rt.accounts[acct.auth.UID] != acct {
+		return errors.New("Croli 账号已删除或重新授权")
+	}
+	return writeAuth(acct.path, acct.auth)
 }
 
 func (rt *Runtime) persistState() {
@@ -288,6 +295,7 @@ func (rt *Runtime) ActivateAccount(id string) error {
 		return errors.New("Croli 账号不存在")
 	}
 	rt.active = id
+	rt.catalog = nil
 	rt.mu.Unlock()
 	rt.persistState()
 	return nil
@@ -303,9 +311,8 @@ func (rt *Runtime) RenameAccount(id, name string) error {
 	}
 	acct.mu.Lock()
 	acct.auth.Name = strings.TrimSpace(name)
-	auth := acct.auth
 	acct.mu.Unlock()
-	return writeAuth(acct.path, auth)
+	return rt.saveCurrent(acct)
 }
 
 // DeleteAccount 删除本地凭据。Croli 侧的设备绑定不会自动解除，需要时
@@ -317,6 +324,10 @@ func (rt *Runtime) DeleteAccount(id string) error {
 		rt.mu.Unlock()
 		return errors.New("Croli 账号不存在")
 	}
+	if err := os.Remove(acct.path); err != nil && !os.IsNotExist(err) {
+		rt.mu.Unlock()
+		return err
+	}
 	delete(rt.accounts, id)
 	order := rt.order[:0]
 	for _, item := range rt.order {
@@ -326,17 +337,14 @@ func (rt *Runtime) DeleteAccount(id string) error {
 	}
 	rt.order = order
 	if rt.active == id {
+		rt.catalog = nil
 		rt.active = ""
 		if len(order) > 0 {
 			rt.active = order[0]
 		}
 	}
 	rt.mu.Unlock()
-	_ = os.Remove(acct.path)
 	rt.persistState()
-	rt.catalogMu.Lock()
-	rt.catalogAt = time.Time{}
-	rt.catalogMu.Unlock()
 	return nil
 }
 
