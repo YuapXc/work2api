@@ -296,6 +296,9 @@ func responsesContentWithImages(content any) (any, error) {
 				t, _ := block["text"].(string)
 				parts = append(parts, map[string]any{"type": "text", "text": t})
 				textOnly.WriteString(t)
+			case "file", "input_file", "document", "audio", "input_audio":
+				parts = append(parts, block)
+				hasImage = true
 			case "input_image", "image_url", "output_image":
 				url := imageDataURL(block)
 				if url == "" {

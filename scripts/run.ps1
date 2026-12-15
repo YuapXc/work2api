@@ -5,6 +5,7 @@
 #   pwsh -File scripts/run.ps1 -NoRun     # 只构建不运行
 #   pwsh -File scripts/run.ps1 -NoBrowser # 启动但不自动打开管理面板
 #   pwsh -File scripts/run.ps1 -Restart   # 确认后排空请求并重启/更新
+# 未配置 PORT 时由服务端监听 8787；被占用会自动尝试 8788–8790。
 #
 # 说明：用固定路径的 work2api.exe，而不是 `go run`（后者编译到临时目录再执行，
 # 更容易被火绒等 AV 的启发式拦截）。首次仍可能被报 Trojan/Intercept.a（误报）——
@@ -103,17 +104,21 @@ if ($existing) {
 }
 
 $localPort = 8787
-$portText = $env:PORT
-if (-not $portText -and (Test-Path -LiteralPath (Join-Path $root '.env'))) {
+$portText = [Environment]::GetEnvironmentVariable('PORT')
+if ($null -eq $portText -and (Test-Path -LiteralPath (Join-Path $root '.env'))) {
   foreach ($line in Get-Content -LiteralPath (Join-Path $root '.env')) {
-    if ($line -match '^\s*PORT\s*=\s*(.*?)\s*$') { $portText = $Matches[1].Trim().Trim('"').Trim("'") }
+    if ($line -match '^\s*PORT\s*=\s*(.*?)\s*$') {
+      $portText = $Matches[1].Trim().Trim([char[]]@('"', "'"))
+      break
+    }
   }
 }
-if ($portText) {
+$portConfigured = -not [string]::IsNullOrEmpty($portText)
+if ($portConfigured) {
   if (-not [int]::TryParse($portText, [ref]$localPort) -or $localPort -lt 1 -or $localPort -gt 65535) { throw 'PORT 必须为 1–65535 的整数' }
 }
-if (-not $NoRun -and -not $updating -and (Get-NetTCPConnection -State Listen -LocalPort $localPort -ErrorAction SilentlyContinue)) {
-  throw "端口 $localPort 被其他服务占用，请配置 PORT 后再启动。"
+if ($portConfigured -and -not $NoRun -and -not $updating -and (Get-NetTCPConnection -State Listen -LocalPort $localPort -ErrorAction SilentlyContinue)) {
+  throw "指定的端口 $localPort 已被占用，请修改 PORT 或释放该端口后再启动。"
 }
 
 # 保证 go 在 PATH（未加入系统 PATH 时用默认安装路径）
@@ -166,7 +171,8 @@ if ($Sign) {
 
 if (-not $NoRun) {
   Write-Host "启动 (Ctrl+C 正常退出) ..." -ForegroundColor Cyan
-  $runArgs = @('-port', "$localPort", '-strict-port')
+  $runArgs = @()
+  if ($portConfigured) { $runArgs += @('-port', "$localPort", '-strict-port') }
   if (-not $NoBrowser) { $runArgs += '-open-browser' }
   & $exePath @runArgs
   if ($LASTEXITCODE -ne 0) { throw '服务启动失败；未自动回滚数据库，请查看报错。' }

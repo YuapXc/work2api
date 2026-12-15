@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -2344,5 +2345,104 @@ func TestResponsesObjectArgumentsPreserveContract(t *testing.T) {
 		if !bytes.Equal(before, after) {
 			t.Fatal("input changed")
 		}
+	}
+}
+
+func TestResponsePlaceholderAndInlineTools(t *testing.T) {
+	seen := map[string]bool{}
+	for range 2 {
+		raw, err := ConvertResponse(Chat, Responses, []byte(`{"id":"chatcmpl","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"OK"}}]}`))
+		var reply struct{ ID string }
+		if err != nil || json.Unmarshal(raw, &reply) != nil || seen[reply.ID] || reply.ID == "resp_chatcmpl" || reply.ID == "" {
+			t.Fatal(string(raw), err)
+		}
+		seen[reply.ID] = true
+		w := httptest.NewRecorder()
+		input := "data: " + `{"id":"chatcmpl","model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"
+		if _, _, err := TranscodeStream(t.Context(), w, strings.NewReader(input), Chat, Responses, "m"); err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		var first string
+		for _, line := range strings.Split(w.Body.String(), "\n") {
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			var frame struct{ Response struct{ ID string } }
+			if json.Unmarshal([]byte(line[6:]), &frame) == nil && frame.Response.ID != "" {
+				id := frame.Response.ID
+				if first == "" {
+					first = id
+				}
+				if id != first || seen[id] || id == "resp_chatcmpl" {
+					t.Fatal(id)
+				}
+				count++
+			}
+		}
+		if count < 2 {
+			t.Fatal(w.Body.String())
+		}
+		seen[first] = true
+	}
+	var doc map[string]any
+	json.Unmarshal([]byte(`{"model":"m","tools":[{"name":"read","description":"top","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"ToolSearch","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"tool_definition","definition":{"name":"Fetch2","input_schema":{"type":"object"}}}]}]},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"read","description":"ignore","input_schema":{"type":"object"}}}},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"lookup","input_schema":{"type":"object","required":["query"]}}}},{"type":"text","text":"use lookup"}]}]}`), &doc)
+	for _, target := range []Protocol{Chat, Responses, Anthropic} {
+		out, err := ConvertRequest(Anthropic, target, doc)
+		raw, _ := json.Marshal(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if target == Anthropic {
+			if !bytes.Contains(raw, []byte("tool_addition")) {
+				t.Fatal("native changed")
+			}
+			continue
+		}
+		if len(out["tools"].([]any)) != 3 || !bytes.Contains(raw, []byte("Fetch2")) || bytes.Contains(raw, []byte("ignore")) || !bytes.Contains(raw, []byte("query")) || bytes.Contains(raw, []byte("tool_definition")) {
+			t.Fatal(string(raw))
+		}
+	}
+	if len(doc["tools"].([]any)) != 1 {
+		t.Fatal("input mutated")
+	}
+}
+
+func TestChatFragmentsMatchWire(t *testing.T) {
+	var a, b bytes.Buffer
+	w := httptest.NewRecorder()
+	e := newBridgeStreamEmitter(&a, w, Chat, "m")
+	e.id = "example"
+	old := newBridgeStreamEmitter(&b, w, Chat, "m")
+	old.id = e.id
+	old.created = e.created
+	for _, v := range []string{"你好\n<>&\"\\", "\u2028\u2029", strings.Repeat("x", 70000), " "} {
+		if err := e.emitText(v); err != nil {
+			t.Fatal(err)
+		}
+		old.chatChunk(map[string]any{"content": v}, nil)
+		e.emitFragment(chatFragment{Reasoning: v}, nil, "")
+		old.chatChunk(map[string]any{"reasoning_content": v}, nil)
+		e.emitToolDelta(&bridgeStreamTool{Index: 2}, v)
+		old.chatChunk(map[string]any{"tool_calls": []any{map[string]any{"index": 2, "function": map[string]any{"arguments": v}}}}, nil)
+	}
+	if !bytes.Equal(a.Bytes(), b.Bytes()) {
+		t.Fatal("translated SSE changed")
+	}
+}
+func BenchmarkChatFragment(b *testing.B) {
+	for _, name := range []string{"map", "reused"} {
+		b.Run(name, func(b *testing.B) {
+			e := newBridgeStreamEmitter(io.Discard, httptest.NewRecorder(), Chat, "model-abc")
+			e.id = "chatcmpl_example"
+			b.ReportAllocs()
+			for b.Loop() {
+				if name == "map" {
+					e.chatChunk(map[string]any{"content": "hello 世界"}, nil)
+				} else {
+					e.emitText("hello 世界")
+				}
+			}
+		})
 	}
 }

@@ -816,6 +816,14 @@ func MeterRejectsAuthorization(ctx context.Context, endpoint string, headers map
 	return err == nil && (status == http.StatusUnauthorized || code != nil && *code == 12153)
 }
 
+func CheckinIfAvailable(ctx context.Context, mgr Credential) (CheckinResult, error) {
+	status, err := CheckinStatus(ctx, mgr)
+	if err != nil || status.Outcome != "available" {
+		return status, err
+	}
+	return DailyCheckin(ctx, mgr)
+}
+
 func DailyCheckin(ctx context.Context, mgr Credential) (CheckinResult, error) {
 	url := mgr.Endpoint() + "/v2/billing/meter/daily-checkin"
 	var connected atomic.Bool
@@ -834,7 +842,7 @@ func DailyCheckin(ctx context.Context, mgr Credential) (CheckinResult, error) {
 		return CheckinResult{}, err
 	}
 	// 必须存在明确的 code 字段才判成功——否则非 JSON / 网关 404 / WAF 拦截等
-	// 会被 num(nil)==0 误判为「签到成功」（国际站无签到活动即属此类）。
+	// 会被 num(nil)==0 误判为「签到成功」。
 	if status == http.StatusUnauthorized {
 		probe, probeStatus, err := postJSONStatus(ctx, mgr, mgr.Endpoint()+"/billing/meter/get-user-resource-summary", map[string]any{})
 		code := knownCredit(probe["code"])

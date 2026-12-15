@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -856,12 +857,12 @@ func (s *Server) dispatchModelRoute(w http.ResponseWriter, r *http.Request, prot
 			diagnostic.PhysicalModel = member
 		}
 		proxy := &routeWriter{dst: w, header: make(http.Header), logical: route.Model, stream: boolVal(payload["stream"]), limit: positiveOr(int(s.o.cfg.MaxResponseBytes), config.DefaultMaxResponseBytes)}
-		proxy.fallback = i < len(members)-1
+		proxy.fallback = i < len(members)-1 && slices.Contains(freshMembers, members[i+1])
 		proxy.protocol = protocol.Protocol(proto)
 		if proxy.fallback && proxy.stream {
 			proxy.probe = protocol.NewEmptyReplyProbe(proxy.protocol)
 		}
-		result := &routeAttemptResult{}
+		result := &routeAttemptResult{fallback: proxy.fallback}
 		req = req.WithContext(context.WithValue(req.Context(), routeAttemptResultKey{}, result))
 		s.dispatchRuntimeTo(proxy, req, proto, body, &attempt)
 		finish()
@@ -883,12 +884,15 @@ func (s *Server) dispatchModelRoute(w http.ResponseWriter, r *http.Request, prot
 	return true
 }
 
+var imageCountRefusal = regexp.MustCompile(`(?i)\b(?:too many (?:new |total )?(?:images?|pictures?|photos?)|(?:at most|up to|no more than|more than|(?:max|maximum)(?: of)?|exceeds?)\s+\d+\s+(?:[a-z]+\s+){0,3}(?:images?|pictures?|photos?)|(?:image|picture|photo) (?:count|number) (?:limit|exceeds?)|(?:number|count) of images? (?:exceeds?|limit)|maximum (?:number of )?images? (?:per|is|allowed))\b`)
+
 func (w *routeWriter) canTryNext(model string) bool {
 	var body struct {
 		Error struct {
-			Type   string          `json:"type"`
-			Code   json.RawMessage `json:"code"`
-			Reason string          `json:"reason"`
+			Message string          `json:"message"`
+			Type    string          `json:"type"`
+			Code    json.RawMessage `json:"code"`
+			Reason  string          `json:"reason"`
 		} `json:"error"`
 	}
 	if w.status == 429 || w.status >= 500 {
@@ -897,11 +901,17 @@ func (w *routeWriter) canTryNext(model string) bool {
 		}
 		return true
 	}
-	channel, _, _ := strings.Cut(physicalModel(model), "/")
-	if (w.status != 400 || channel != "workbuddy") && (channel != "trae" || w.status != 403 && w.status != 400) {
+	if json.Unmarshal(w.errorBody.Bytes(), &body) != nil {
 		return false
 	}
-	if json.Unmarshal(w.errorBody.Bytes(), &body) != nil {
+	if w.status == 400 || w.status == 413 || w.status == 422 {
+		msg := strings.ToLower(body.Error.Message)
+		if !strings.Contains(msg, "context") && !strings.Contains(msg, "token") && imageCountRefusal.MatchString(msg) {
+			return true
+		}
+	}
+	channel, _, _ := strings.Cut(physicalModel(model), "/")
+	if (w.status != 400 || channel != "workbuddy") && (channel != "trae" || w.status != 403 && w.status != 400) {
 		return false
 	}
 	code := strings.Trim(string(body.Error.Code), `"`)
@@ -911,4 +921,4 @@ func (w *routeWriter) canTryNext(model string) bool {
 }
 
 type routeAttemptResultKey struct{}
-type routeAttemptResult struct{ ok bool }
+type routeAttemptResult struct{ ok, fallback bool }

@@ -14,7 +14,7 @@ func testAuth() siterouting.Auth {
 // Chat 保留三个共享请求标识，并额外发送独立的 UUID 会话头；不发送 X-Session-ID。
 func TestDesktopVersionsAndModelPrivacyHeaders(t *testing.T) {
 	for profile, ua := range map[string]string{
-		"cn-work":   "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+		"cn-work":   "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0",
 		"intl-work": "WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0",
 		"cn-cli":    "CLI/2.168.2 CodeBuddy/2.168.2",
 	} {

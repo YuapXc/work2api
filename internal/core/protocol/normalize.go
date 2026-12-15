@@ -272,3 +272,122 @@ func normalizeChatTools(body map[string]any) map[string]any {
 func sameMap(a, b map[string]any) bool {
 	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
 }
+
+// ExpandInlineTools is only used when translating Messages to another protocol.
+func ExpandInlineTools(body map[string]any) map[string]any {
+	messages, _ := body["messages"].([]any)
+	tools, _ := body["tools"].([]any)
+	var names, searches map[string]bool
+	var out []any
+	for i, raw := range messages {
+		msg, _ := raw.(map[string]any)
+		parts, _ := msg["content"].([]any)
+		if msg["role"] == "assistant" {
+			for _, b := range parts {
+				p, _ := b.(map[string]any)
+				if p["type"] == "tool_use" && p["name"] == "ToolSearch" {
+					if searches == nil {
+						searches = map[string]bool{}
+					}
+					if id, _ := p["id"].(string); id != "" {
+						searches[id] = true
+					}
+				}
+			}
+			continue
+		}
+		if msg["role"] != "user" && msg["role"] != "system" && msg["role"] != "developer" {
+			continue
+		}
+		var updated []any
+		for j, v := range parts {
+			part, _ := v.(map[string]any)
+			add := part["type"] == "tool_addition"
+			var blocks []any
+			if add {
+				blocks = []any{part["tool"]}
+			} else if part["type"] == "tool_result" && part["is_error"] != true {
+				id, _ := part["tool_use_id"].(string)
+				if !searches[id] {
+					continue
+				}
+				blocks, _ = part["content"].([]any)
+			} else {
+				continue
+			}
+			var fixed []any
+			for k, b := range blocks {
+				block, _ := b.(map[string]any)
+				if block["type"] != "tool_definition" {
+					continue
+				}
+				def, _ := block["definition"].(map[string]any)
+				name, _ := def["name"].(string)
+				if _, ok := def["input_schema"].(map[string]any); !ok || strings.TrimSpace(name) == "" {
+					continue
+				}
+				if names == nil {
+					names = make(map[string]bool)
+					tools = append([]any(nil), tools...)
+					for _, t := range tools {
+						tool, _ := t.(map[string]any)
+						n, _ := tool["name"].(string)
+						names[n] = true
+					}
+				}
+				if !names[name] {
+					tools = append(tools, def)
+					names[name] = true
+				}
+				if fixed == nil {
+					fixed = append([]any(nil), blocks...)
+				}
+				fixed[k] = map[string]any{"type": "text", "text": name}
+			}
+			if fixed == nil {
+				continue
+			}
+			if updated == nil {
+				updated = append([]any(nil), parts...)
+			}
+			if add {
+				updated[j] = nil
+			} else {
+				p := maps.Clone(part)
+				p["content"] = fixed
+				updated[j] = p
+			}
+		}
+		if updated != nil {
+			if out == nil {
+				out = append([]any(nil), messages...)
+			}
+			kept := updated[:0]
+			for _, part := range updated {
+				if part != nil {
+					kept = append(kept, part)
+				}
+			}
+			if len(kept) == 0 {
+				out[i] = nil
+				continue
+			}
+			m := maps.Clone(msg)
+			m["content"] = kept
+			out[i] = m
+		}
+	}
+	if out == nil {
+		return body
+	}
+	result := maps.Clone(body)
+	kept := out[:0]
+	for _, v := range out {
+		if v != nil {
+			kept = append(kept, v)
+		}
+	}
+	result["messages"] = kept
+	result["tools"] = tools
+	return result
+}

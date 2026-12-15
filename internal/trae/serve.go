@@ -308,7 +308,6 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				}
 			}
 		}
-		streamwatch.StartAttempt(ctx)
 		prepared, limits := upstream.PrepareBodyResolvedWithLimits(encoded, identity.Variant, identityModel, identityInfo)
 		report.EffectiveLimits = limits
 		report.UpstreamRoute = "consumer"
@@ -325,6 +324,8 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			settlement = r.beginSettlement(ref.LocalID + "\x00" + identity.Variant + "\x00" + wireSession)
 			defer settlement.close()
 		}
+	retryStream:
+		streamwatch.StartAttempt(ctx)
 		asked := r.rateAsked(ref.LocalID, identity)
 		stream, status, errorBody, headers, sendErr, beforeSend := r.sendPreparedChat(ctx, identity, prepared, consoleRoute, identityInfo.Desktop)
 		streamwatch.AttemptHeaders(ctx, status, headers)
@@ -338,6 +339,13 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				continue
 			}
 			return report, lastTransportFailure
+		}
+		if stream == nil && (status == 502 || status == 503 || status == 504) && upstream.BusinessCode(errorBody) == 0 && headers.Get("Retry-After") == "" && attempt < 2 && !provider.CurrentInvocation(ctx).Diagnostic {
+			if err := r.beforeStreamRetry(ctx, ref, identity, model, attempt); err != nil {
+				return report, err
+			}
+			attempt++
+			goto retryStream
 		}
 		if stream == nil {
 			if upstream.BusinessCode(errorBody) == 4245 && identity.UsesEnterpriseConsole() && attempt < 2 && ctx.Err() == nil && r.fallbackEnterprise(ctx, ref.LocalID, identity) {
@@ -391,7 +399,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				return returnRejection()
 			}
 		}
-		watch := streamwatch.NewWatch(stream, ctx, 0, 0)
+		watch := streamwatch.NewWatch(stream, ctx, 300*time.Second, 0)
 		defer watch.Close()
 		events := newEvents(watch.Reader(stream))
 		events.observeFinish = func(reason string) {
@@ -404,10 +412,15 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 		}
 		var first *upstream.SOLOEvent
 		var initialUsage map[string]any
+		heard := false
 		for {
 			first, err = events.next()
 			if err != nil {
 				break
+			}
+			if !heard {
+				heard = true
+				watch.SetIdle(120 * time.Second)
 			}
 			if first.Event == "error" {
 				err = eventError(first)
@@ -450,6 +463,16 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			if ctx.Err() != nil {
 				return report, ctx.Err()
 			}
+			var breach *streamwatch.BreachError
+			idle := errors.As(watch.Err(), &breach) && breach.Kind == "idle"
+			if !heard && attempt < 2 && !provider.CurrentInvocation(ctx).Diagnostic && (idle || errors.Is(err, io.ErrUnexpectedEOF) || transientConnectError(err)) {
+				watch.Close()
+				if err := r.beforeStreamRetry(ctx, ref, identity, model, attempt); err != nil {
+					return report, err
+				}
+				attempt++
+				goto retryStream
+			}
 			// Class alone is enough to correlate a parser/transport failure; raw
 			// upstream errors may include request content or credential material.
 			log.Printf("trae rejection stage=first_event model=%q reason=%s error_type=%T", model, firstEventFailure(err), err)
@@ -462,7 +485,16 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 		if settlement != nil && !consoleRoute {
 			clientStream, _ := req.Payload["stream"].(bool)
 			events.settle = func(usage map[string]any) {
-				report.Credits = settlement.settle(ctx, identity, wireSession, usage, clientStream)
+				if clientStream {
+					done := make(chan struct{})
+					timer := time.AfterFunc(2*time.Second, func() { defer close(done); io.WriteString(pipeWriter, ": keepalive\n\n") })
+					defer func() {
+						if !timer.Stop() {
+							<-done
+						}
+					}()
+				}
+				report.Credits = settlement.settle(ctx, identity, wireSession, usage)
 			}
 		}
 		readerDone := make(chan struct{})

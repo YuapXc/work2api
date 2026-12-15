@@ -214,7 +214,18 @@ func TranscodeStreamWithRewrite(ctx context.Context, w http.ResponseWriter, read
 	}
 	emitter := newBridgeStreamEmitter(w, w, to, model)
 	termination := streamOpen
-	readErr := readSSE(reader, func(eventName, data string) error {
+	readErr := readSSEWithHeartbeat(reader, func() error {
+		if !emitter.started || emitter.done {
+			return nil
+		}
+		if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+			return downstreamStreamError{err}
+		}
+		if err := emitter.flush(); err != nil {
+			return downstreamStreamError{err}
+		}
+		return nil
+	}, func(eventName, data string) error {
 		events, err := parser.Parse(eventName, data)
 		if err != nil {
 			termination = streamErrorTermination
@@ -509,20 +520,23 @@ func (observer *streamUsageObserver) Write(data []byte) (int, error) {
 
 func (observer *streamUsageObserver) writeFragment(data []byte) (int, error) {
 	previous := len(observer.buffer)
-	observer.buffer = append(observer.buffer, data...)
+	buf := data
+	if previous > 0 {
+		buf = append(observer.buffer, data...)
+	}
 	consumed := 0
 	accepted := len(data)
 	for {
-		index, width := nextSSEBoundary(observer.buffer[consumed+observer.scan:])
+		index, width := nextSSEBoundary(buf[consumed+observer.scan:])
 		if index < 0 {
-			if len(observer.buffer)-consumed > streamwatch.DefaultMaxEventBytes {
+			if len(buf)-consumed > streamwatch.DefaultMaxEventBytes {
 				observer.parseErr = streamwatch.ErrSSEEventTooLarge
 				observer.buffer = nil
 				return max(0, consumed-previous), observer.parseErr
 			}
 			// Only the last three bytes can form a delimiter with the next
 			// fragment; don't rescan a long unfinished frame from its start.
-			observer.scan = max(0, len(observer.buffer)-consumed-3)
+			observer.scan = max(0, len(buf)-consumed-3)
 			break
 		}
 		// consume is synchronous and does not retain frame bytes; the string
@@ -533,7 +547,7 @@ func (observer *streamUsageObserver) writeFragment(data []byte) (int, error) {
 			observer.buffer = nil
 			return max(0, consumed-previous), observer.parseErr
 		}
-		frame := observer.buffer[consumed:end]
+		frame := buf[consumed:end]
 		observer.consume(frame)
 		if observer.onFrame != nil {
 			if err := observer.onFrame(frame); err != nil {
@@ -545,13 +559,17 @@ func (observer *streamUsageObserver) writeFragment(data []byte) (int, error) {
 		observer.scan = 0
 		if observer.normal || observer.error {
 			accepted = max(0, end-previous)
-			observer.buffer = observer.buffer[:end]
+			buf = buf[:end]
 			break
 		}
 	}
-	if consumed > 0 {
-		n := copy(observer.buffer, observer.buffer[consumed:])
-		observer.buffer = observer.buffer[:n]
+	if previous == 0 {
+		observer.buffer = append(observer.buffer[:0], buf[consumed:]...)
+	} else {
+		if consumed > 0 {
+			buf = buf[:copy(buf, buf[consumed:])]
+		}
+		observer.buffer = buf
 	}
 	// Retain normal-size working storage, but release a completed oversized
 	// frame without changing how much data the protocol can receive.
@@ -584,7 +602,7 @@ func (observer *streamUsageObserver) ErrorTermination() bool { return observer.e
 func (observer *streamUsageObserver) ParseError() error { return observer.parseErr }
 
 func (observer *streamUsageObserver) consume(frame []byte) {
-	err := readSSE(strings.NewReader(string(frame)), func(eventName, data string) error {
+	handle := func(eventName, data string) error {
 		events, err := observer.parser.Parse(eventName, data)
 		if err != nil {
 			if observer.parseErr == nil {
@@ -613,7 +631,13 @@ func (observer *streamUsageObserver) consume(frame []byte) {
 			}
 		}
 		return nil
-	})
+	}
+	var err error
+	if len(frame) < streamwatch.DefaultMaxLineBytes && bytes.HasPrefix(frame, []byte("data:")) && bytes.HasSuffix(frame, []byte("\n\n")) && !bytes.ContainsAny(frame[:len(frame)-2], "\r\n") {
+		err = handle("", strings.TrimSpace(string(frame[5:len(frame)-2])))
+	} else {
+		err = readSSE(bytes.NewReader(frame), handle)
+	}
 	if err != nil && observer.parseErr == nil {
 		observer.parseErr = err
 	}
@@ -635,6 +659,9 @@ func nextSSEBoundary(data []byte) (int, int) {
 }
 
 func readSSE(reader io.Reader, handler func(eventName, data string) error) error {
+	return readSSEWithHeartbeat(reader, nil, handler)
+}
+func readSSEWithHeartbeat(reader io.Reader, beat func() error, handler func(eventName, data string) error) error {
 	scanner := bufio.NewScanner(reader)
 	buffer, release := streamwatch.BorrowLineBuffer()
 	defer release()
@@ -664,6 +691,11 @@ func readSSE(reader io.Reader, handler func(eventName, data string) error) error
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
+			if beat != nil && line == ": keepalive" && len(dataLines) == 0 {
+				if err := beat(); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if strings.HasPrefix(line, "event:") {

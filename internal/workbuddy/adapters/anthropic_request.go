@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"work2api/internal/core/protocol"
 )
 
 func randID(prefix string) string {
@@ -25,6 +26,7 @@ func randID(prefix string) string {
 // AnthropicRequestToChat converts an Anthropic Messages request body into an
 // OpenAI Chat Completions request body.
 func AnthropicRequestToChat(body map[string]any) (map[string]any, error) {
+	body = protocol.ExpandInlineTools(body)
 	var messages []any
 	tools, catalog, err := anthropicClientTools(body)
 	if err != nil {
@@ -216,6 +218,12 @@ func contentWithImages(blocks any, catalog map[string]map[string]any) (any, erro
 				text, _ := block["text"].(string)
 				parts = append(parts, map[string]any{"type": "text", "text": text})
 				textOnly.WriteString(text)
+			case "file", "input_file", "document", "audio", "input_audio":
+				if block["type"] == "document" && block["source"] == nil {
+					return nil, fmt.Errorf("document 缺少 source")
+				}
+				parts = append(parts, block)
+				hasImage = true
 			case "image":
 				source, ok := block["source"].(map[string]any)
 				if !ok {

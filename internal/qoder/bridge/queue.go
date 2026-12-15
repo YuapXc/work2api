@@ -18,6 +18,10 @@ import (
 )
 
 type queueCheckKey struct{}
+type queueBudgetKey struct{}
+
+var errQueueBudget = errors.New("route queue budget exhausted")
+
 type queueHeartbeatKey struct{}
 
 func WithQueueDispatchCheck(ctx context.Context, check func(context.Context) error) context.Context {
@@ -113,7 +117,7 @@ func (d *queueDiagnostics) finish(o *queueObservation, ready bool, err error) {
 	switch {
 	case errors.Is(err, context.Canceled):
 		value.ExitReason = "canceled"
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, errQueueBudget):
 		value.ExitReason = "timeout"
 	case errors.Is(err, errQueueStalled):
 		value.ExitReason = "stalled"
@@ -292,7 +296,16 @@ func (b *Bridge) finishQueue(endpoint, model, requestSet string, began time.Time
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
 }
 
-func (b *Bridge) waitQueued(ctx context.Context, endpoint string, body map[string]interface{}, extra map[string]string, first queueState) (ready bool, err error) {
+func (b *Bridge) waitWithBudget(ctx context.Context, deadline time.Time, endpoint string, body map[string]interface{}, extra map[string]string, first queueState) (ready bool, err error) {
+	start := time.Now()
+	remaining, _ := ctx.Value(queueBudgetKey{}).(*time.Duration)
+	limited := remaining != nil && start.Add(*remaining).Before(deadline)
+	if limited {
+		deadline = start.Add(*remaining)
+	}
+	if remaining != nil {
+		defer func() { *remaining -= time.Since(start) }()
+	}
 	if provider.CurrentInvocation(ctx).Diagnostic {
 		return false, nil
 	}
@@ -302,9 +315,19 @@ func (b *Bridge) waitQueued(ctx context.Context, endpoint string, body map[strin
 		observation.observe(first)
 		defer func() { diagnostics.finish(observation, ready, err) }()
 	}
-	err = provider.Wait(ctx, func(ctx context.Context) error {
-		ctx, cancel := context.WithCancel(ctx)
+	expired := false
+	err = provider.Wait(ctx, func(parent context.Context) error {
+		ctx, cancel := context.WithDeadline(parent, deadline)
 		defer cancel()
+		if remaining != nil {
+			var pollErr error
+			ready, pollErr = b.pollQueue(ctx, endpoint, body, extra, first, observation)
+			if limited && parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && (pollErr == nil || errors.Is(pollErr, context.DeadlineExceeded)) {
+				expired = true
+				return nil
+			}
+			return pollErr
+		}
 		type result struct {
 			ready bool
 			err   error
@@ -334,6 +357,9 @@ func (b *Bridge) waitQueued(ctx context.Context, endpoint string, body map[strin
 			}
 		}
 	})
+	if err == nil && expired {
+		return false, errQueueBudget
+	}
 	return ready, err
 }
 
@@ -475,6 +501,10 @@ func queueWaitError(previous, cause error, requestExpired bool) error {
 	}
 	copy.cause = cause
 	switch {
+	case errors.Is(cause, errQueueBudget):
+		copy.Status = 429
+		copy.ErrType = "upstream_queued"
+		copy.Message += "（统一模型排队等待已达上限）"
 	case errors.Is(cause, errQueueStalled):
 		copy.Status = 503
 		copy.ErrType = ErrTypeQueueStalled

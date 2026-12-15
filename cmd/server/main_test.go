@@ -279,6 +279,33 @@ func TestListenBindsFreePort(t *testing.T) {
 	}
 }
 
+func TestListenDefaultPortFallsBackWhenOccupied(t *testing.T) {
+	blocker, err := net.Listen("tcp", "127.0.0.1:8787")
+	if err == nil {
+		defer blocker.Close()
+	} else if !isAddrInUse(err) {
+		t.Fatalf("occupy default port: %v", err)
+	}
+	if ln, _, err := listen("127.0.0.1", 8787, false); err == nil {
+		ln.Close()
+		t.Fatal("explicit default port should fail while occupied")
+	} else if !isAddrInUse(err) {
+		t.Fatalf("explicit default port should report address in use: %v", err)
+	}
+	ln, addr, err := listen("127.0.0.1", 8787, true)
+	if err != nil {
+		t.Fatalf("default port should fall back when 8787 is occupied: %v", err)
+	}
+	defer ln.Close()
+	if addr == "127.0.0.1:8787" {
+		t.Fatalf("listener did not avoid occupied default port: %s", addr)
+	}
+	if addr != "127.0.0.1:8788" && addr != "127.0.0.1:8789" && addr != "127.0.0.1:8790" {
+		t.Fatalf("fallback selected port outside 8788-8790: %s", addr)
+	}
+	t.Logf("8787 was occupied; automatic fallback bound %s", addr)
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

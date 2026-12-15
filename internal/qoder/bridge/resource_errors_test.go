@@ -866,3 +866,32 @@ func TestQueueUnavailableReadinessAndLeaseRelease(t *testing.T) {
 		t.Fatal("resent before service available", sends.Load(), queries.Load())
 	}
 }
+
+func TestGroupQueueBudgetStopsBeforeHeartbeat(t *testing.T) {
+	ticket, _, _ := queueErrorFixture()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, ticket) }))
+	defer srv.Close()
+	sess, err := cosy.NewSession(cosy.AuthIdentity{Uid: "fixture", UserType: "personal_standard"}, "fixture", "fixture", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Bridge{sess: sess, client: NewBearerClient(sess)}
+	remaining := 80 * time.Millisecond
+	resumed := false
+	ctx := provider.WithInvocation(t.Context(), provider.Invocation{RouteFallback: true, Wait: func(ctx context.Context, wait func(context.Context) error) error {
+		err := wait(ctx)
+		resumed = err == nil && ctx.Err() == nil
+		return err
+	}})
+	ctx = context.WithValue(ctx, queueBudgetKey{}, &remaining)
+	ctx = withQueueHeartbeat(ctx, func() { t.Error("committed pending route") })
+	state, _ := readQueueState([]byte(ticket))
+	ok, err := b.waitWithBudget(ctx, time.Now().Add(time.Second), srv.URL, map[string]any{"request_set_id": "test", "model_key": "qfmodel"}, nil, state)
+	failure := queueWaitError(&UpstreamError{ErrType: "upstream_queued", Detail: ticket}, err, false)
+	if !resumed || ErrorStatus(failure) != 429 || IsTransientTransport(failure) || wireError(failure, "")["type"] != "upstream_queued" {
+		t.Fatal("queue budget prevented route fallback", resumed, failure)
+	}
+	if ok || !errors.Is(err, errQueueBudget) || remaining > 0 {
+		t.Fatal(ok, err, remaining)
+	}
+}

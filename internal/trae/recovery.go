@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -287,4 +288,30 @@ func (r *Runtime) coolRejection(id, model string, identity *auth.Auth, kind upst
 		until = now.Add(6 * time.Hour)
 	}
 	values[strings.ToLower(model)] = until
+}
+
+func (r *Runtime) beforeStreamRetry(ctx context.Context, ref provider.AccountRef, identity *auth.Auth, model string, attempt int) error {
+	delay := [2]int{400, 1200}[attempt] + rand.IntN(200)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Duration(delay) * time.Millisecond):
+	}
+	r.mu.Lock()
+	a := r.accounts[ref.LocalID]
+	allowed := a != nil && a.Enabled && a.Identities[identity.Variant] == identity && r.modelIdentityAvailableLocked(a, identity, model)
+	if allowed {
+		allowed = false
+		for _, entry := range a.Catalogs[identity.Variant] {
+			if entry.MatchesID(model) {
+				allowed = true
+				break
+			}
+		}
+	}
+	r.mu.Unlock()
+	if !allowed {
+		return provider.NewAPIError(403, "账号已变更，请重新发起请求", "account_unavailable")
+	}
+	return provider.CheckDispatch(ctx, ref, "trae/"+model)
 }

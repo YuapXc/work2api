@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,7 +26,71 @@ type bridgeStreamTool struct {
 	EmittedArguments int
 }
 
+type chatToolFragment struct {
+	Function struct {
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+	Index int `json:"index"`
+}
+type chatFragment struct {
+	Content   string             `json:"content,omitempty"`
+	Reasoning string             `json:"reasoning_content,omitempty"`
+	Tools     []chatToolFragment `json:"tool_calls,omitempty"`
+}
+type chatFrame struct {
+	Choices [1]struct {
+		Delta  chatFragment `json:"delta"`
+		Finish *string      `json:"finish_reason"`
+		Index  int          `json:"index"`
+	} `json:"choices"`
+	Created int64  `json:"created"`
+	ID      string `json:"id"`
+	Model   string `json:"model"`
+	Object  string `json:"object"`
+}
+type chatFrameWriter struct {
+	buf     bytes.Buffer
+	encoder *json.Encoder
+	frame   chatFrame
+	tool    [1]chatToolFragment
+}
+
+func (e *bridgeStreamEmitter) emitFragment(delta chatFragment, tool *bridgeStreamTool, arg string) error {
+	if e.fragment == nil {
+		f := &chatFrameWriter{frame: chatFrame{Created: e.created, ID: asPrefix(e.id, "chatcmpl"), Model: e.model, Object: "chat.completion.chunk"}}
+		f.encoder = json.NewEncoder(&f.buf)
+		e.fragment = f
+	}
+	f := e.fragment
+	if tool != nil {
+		f.tool[0].Index = tool.Index
+		f.tool[0].Function.Arguments = arg
+		delta.Tools = f.tool[:]
+	}
+	f.frame.Choices[0].Delta = delta
+	f.buf.Reset()
+	f.buf.WriteString("data: ")
+	err := f.encoder.Encode(&f.frame)
+	f.frame.Choices[0].Delta = chatFragment{}
+	f.tool[0].Function.Arguments = ""
+	if err != nil {
+		return err
+	}
+	f.buf.WriteByte('\n')
+	if _, err = e.w.Write(f.buf.Bytes()); err != nil {
+		return downstreamStreamError{err}
+	}
+	if f.buf.Cap() > 64<<10 {
+		e.fragment = nil
+	}
+	if err = e.flush(); err != nil {
+		return downstreamStreamError{err}
+	}
+	return nil
+}
+
 type bridgeStreamEmitter struct {
+	fragment           *chatFrameWriter
 	reasoningNative    map[string]any
 	reasoningSource    Protocol
 	reasoningSignature strings.Builder
@@ -286,7 +351,7 @@ func (emitter *bridgeStreamEmitter) start() error {
 		return nil
 	}
 	emitter.started = true
-	if emitter.id == "" {
+	if emitter.id == "" || emitter.target == Responses && strings.TrimPrefix(emitter.id, "resp_") == "chatcmpl" {
 		emitter.id = identity.RandomID("resp", 12)
 	}
 	switch emitter.target {
@@ -335,7 +400,7 @@ func (emitter *bridgeStreamEmitter) emitText(delta string) error {
 	}
 	switch emitter.target {
 	case Chat:
-		return emitter.chatChunk(map[string]any{"content": delta}, nil)
+		return emitter.emitFragment(chatFragment{Content: delta}, nil, "")
 	case Anthropic:
 		if !emitter.textOpen {
 			emitter.textOpen = true
@@ -380,7 +445,7 @@ func (emitter *bridgeStreamEmitter) emitReasoning(delta string) error {
 	}
 	switch emitter.target {
 	case Chat:
-		return emitter.chatChunk(map[string]any{"reasoning_content": delta}, nil)
+		return emitter.emitFragment(chatFragment{Reasoning: delta}, nil, "")
 	case Anthropic:
 		return emitter.sse("content_block_delta", map[string]any{
 			"type":  "content_block_delta",
@@ -528,10 +593,7 @@ func (emitter *bridgeStreamEmitter) emitToolDelta(tool *bridgeStreamTool, delta 
 	}
 	switch emitter.target {
 	case Chat:
-		return emitter.chatChunk(map[string]any{"tool_calls": []any{map[string]any{
-			"index":    tool.Index,
-			"function": map[string]any{"arguments": delta},
-		}}}, nil)
+		return emitter.emitFragment(chatFragment{}, tool, delta)
 	case Responses:
 		return emitter.sse("response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "delta": delta, "item_id": tool.ItemID, "output_index": tool.Index, "sequence_number": emitter.nextSequence()})
 	case Anthropic:

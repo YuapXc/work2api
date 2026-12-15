@@ -30,9 +30,10 @@ type Caller struct {
 // immediately before dispatch, including after credentials or queue waits.
 // It does not grant permission merely because an earlier check succeeded.
 type Invocation struct {
-	Dispatched  func(AccountRef, string)
-	PrepareBody func(AccountRef, string, []byte) ([]byte, error)
-	Diagnostic  bool
+	RouteFallback bool
+	Dispatched    func(AccountRef, string)
+	PrepareBody   func(AccountRef, string, []byte) ([]byte, error)
+	Diagnostic    bool
 
 	LogCapture    *LogCapturePolicy
 	Provider      string

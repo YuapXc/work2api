@@ -73,6 +73,9 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 	defer cancel()
 	call := provider.CurrentInvocation(ctx)
 	call.Provider = rt.Name()
+	if route, ok := ctx.Value(routeAttemptResultKey{}).(*routeAttemptResult); ok {
+		call.RouteFallback = route.fallback
+	}
 	if history, _ := r.Context().Value(responseHistoryContextKey{}).(*responseHistoryReplay); history != nil {
 		call.Dispatched = history.dispatched
 		call.PrepareBody = history.prepareBody

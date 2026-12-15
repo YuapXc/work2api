@@ -308,6 +308,12 @@ func (o *Runtime) RenameAccount(uid, name string) error {
 }
 
 func BillingCheckin(ctx context.Context, mgr *credentials.Manager) (billing.CheckinResult, error) {
+	switch mgr.Profile() {
+	case "intl-cli":
+		return billing.CheckinResult{Outcome: "inactive", Message: "国际 CodeBuddy 暂不支持签到"}, nil
+	case "intl-work":
+		return billing.CheckinIfAvailable(ctx, mgr)
+	}
 	return billing.DailyCheckin(ctx, mgr)
 }
 

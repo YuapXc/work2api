@@ -170,7 +170,7 @@ func serverResponsesItem(item map[string]any) bool {
 }
 
 func encodeBridgeResponse(protocol Protocol, response bridgeResponse) map[string]any {
-	if response.ID == "" {
+	if response.ID == "" || protocol == Responses && strings.TrimPrefix(response.ID, "resp_") == "chatcmpl" {
 		response.ID = identity.RandomID("resp", 12)
 	}
 	if isToolStop(response.Stop) {

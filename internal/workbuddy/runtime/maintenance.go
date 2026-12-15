@@ -13,7 +13,6 @@ import (
 	"work2api/internal/workbuddy/billing"
 	"work2api/internal/workbuddy/credentials"
 	"work2api/internal/workbuddy/pool"
-	"work2api/internal/workbuddy/siterouting"
 )
 
 const (
@@ -226,7 +225,7 @@ func (s *maintenanceState) doCheckin() []string {
 	var failed []string
 	for _, acc := range s.r.Pool.Accounts() {
 		mgr := s.r.Manager(acc.UID)
-		if mgr == nil {
+		if mgr == nil || acc.Profile == "intl-cli" {
 			continue
 		}
 		identity, _ := mgr.MaintenanceIdentity()
@@ -238,10 +237,6 @@ func (s *maintenanceState) doCheckin() []string {
 			job = checkinJob{date: t, identity: identity}
 		}
 		if job.complete || job.attempts >= checkinMaxRetry || time.Now().Before(job.retryAt) {
-			continue
-		}
-		// 国际站 WorkBuddy 无签到活动，跳过（避免每日两次注定失败的请求与日志噪音）
-		if acc.Provider == "workbuddy" && siterouting.ProfileSite(acc.Profile) == "international" {
 			continue
 		}
 		state := s.r.billingGuard().State(acc.UID, identity)

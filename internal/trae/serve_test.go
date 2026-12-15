@@ -846,7 +846,7 @@ func TestHTTPAndStreamRejectionsRemainRequestLevel(t *testing.T) {
 }
 
 func TestServeRejectionBoundaries(t *testing.T) {
-	for _, scenario := range []string{"http-rate", "sse-input", "after-output", "retry-success", "revoked", "dial-failover", "ambiguous-send"} {
+	for _, scenario := range []string{"http-rate", "sse-input", "after-output", "retry-success", "revoked", "dial-failover", "ambiguous-send", "silent-first", "usage-first", "edge-first"} {
 		t.Run(scenario, func(t *testing.T) {
 			var calls atomic.Int32
 			r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
@@ -861,6 +861,21 @@ func TestServeRejectionBoundaries(t *testing.T) {
 						return
 					}
 					conn.Close()
+				case "silent-first", "usage-first", "edge-first":
+					if n == 1 {
+						if scenario == "edge-first" {
+							w.WriteHeader(502)
+							return
+						}
+						w.Header().Set("Content-Type", "text/event-stream")
+						if scenario == "usage-first" {
+							io.WriteString(w, "event: token_usage\ndata: {\"prompt_tokens\":12}\n\n")
+						} else {
+							io.WriteString(w, ": waiting\n\n")
+						}
+						return
+					}
+					io.WriteString(w, "event: output\ndata: {\"response\":\"OK\"}\n\nevent: done\ndata: {}\n\n")
 				case "http-rate":
 					w.Header().Set("Retry-After", "120")
 					w.WriteHeader(429)
@@ -906,6 +921,14 @@ func TestServeRejectionBoundaries(t *testing.T) {
 			writer := httptest.NewRecorder()
 			report, err := r.Serve(ctx, provider.ServeRequest{Writer: writer, Protocol: provider.ProtocolChat, Payload: map[string]any{"model": "trae/m", "stream": true, "messages": []any{map[string]any{"role": "user", "content": "hi"}}}})
 			switch scenario {
+			case "silent-first", "edge-first":
+				if err != nil || calls.Load() != 2 || report.Status != "ok" {
+					t.Fatal(scenario, calls.Load(), err)
+				}
+			case "usage-first":
+				if err == nil || calls.Load() != 1 {
+					t.Fatal("replayed after first event", calls.Load(), err)
+				}
 			case "dial-failover":
 				if err != nil || dials.Load() != 2 || calls.Load() != 1 || report.Status != "ok" {
 					t.Fatalf("confirmed pre-send failure did not fall back safely: %v %+v", err, report)
@@ -2406,6 +2429,46 @@ func TestDomesticRateRefusalWindow(t *testing.T) {
 	}
 }
 
+func TestSettledBillingHeartbeatBeforeTerminal(t *testing.T) {
+	var polls atomic.Int32
+	r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/api/v1/commercial/get_session_usage" {
+			io.Copy(io.Discard, req.Body)
+			time.Sleep(time.Second)
+			if polls.Add(1) == 1 {
+				io.WriteString(w, "{}")
+				return
+			}
+			io.WriteString(w, `{"credits_float":0.125,"extra_info":{"input_token":100,"output_token":10,"cache_read_token":30}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, `event: output
+data: {"response":"OK"}
+
+event: token_usage
+data: {"prompt_tokens":100,"completion_tokens":10}
+
+event: done
+data: {"finish_reason":"stop"}
+
+`)
+	})
+	if err := r.db.SaveSettings(map[string]string{"trae_settled_usage": "1"}); err != nil {
+		t.Fatal(err)
+	}
+	identity := &auth.Auth{AccessToken: "fixture", UID: "billing", Variant: "cn", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	models := []upstream.ModelInfo{{ID: "m", Name: "M"}}
+	r.accounts[accountID(identity.UID)] = &accountState{Auth: identity, Enabled: true, Identities: map[string]*auth.Auth{"cn": identity}, Models: models, Catalogs: map[string][]upstream.ModelInfo{"cn": models}}
+	w := httptest.NewRecorder()
+	report, err := r.Serve(t.Context(), provider.ServeRequest{Protocol: provider.Protocol(protocol.Chat), Writer: w, Payload: map[string]any{"model": "trae/m", "stream": true, "messages": []any{map[string]any{"role": "user", "content": "hello"}}}})
+	body := w.Body.String()
+	beat := strings.Index(body, ": keepalive")
+	if err != nil || report.Credits == nil || *report.Credits != .125 || beat < 0 || strings.Index(body, "OK") > beat || strings.LastIndex(body, `"cached_tokens":30`) < beat || strings.Index(body, "[DONE]") < beat {
+		t.Fatal("unexpected stream", err, body)
+	}
+}
+
 func TestSettledBillingIsOptionalAndTracksOwnTurns(t *testing.T) {
 	var billing, chat atomic.Int32
 	var session string
@@ -2510,7 +2573,7 @@ func TestSettlementRejectsStaleResetOverlapAndRefusals(t *testing.T) {
 		lease := r.beginSettlement(key)
 		defer lease.close()
 		usage := map[string]any{"prompt_tokens": 100.0, "completion_tokens": 10.0, "prompt_tokens_details": map[string]any{"cached_tokens": cached}}
-		credit := lease.settle(t.Context(), a, "fixture", usage, true)
+		credit := lease.settle(t.Context(), a, "fixture", usage)
 		if cached > 0 && usage["prompt_tokens_details"].(map[string]any)["cached_tokens"] != cached {
 			t.Fatal("stream cache overwritten")
 		}
@@ -2524,7 +2587,7 @@ func TestSettlementRejectsStaleResetOverlapAndRefusals(t *testing.T) {
 		t.Fatal("baseline difference missing", c)
 	}
 	before := asks.Load()
-	if call("session", 0) != nil || asks.Load()-before > 2 {
+	if call("session", 0) != nil || asks.Load()-before > 7 {
 		t.Fatal("unchanged bill counted or unbounded polling")
 	}
 	payload.Store(`{"data":{"user_usage_group_by_session":{"credits_float":"0.1","extra_info":{"input_token":100,"output_token":10,"cache_read_token":30}}}}`)
@@ -2533,7 +2596,7 @@ func TestSettlementRejectsStaleResetOverlapAndRefusals(t *testing.T) {
 	}
 	l := r.beginSettlement("overlap")
 	other := r.beginSettlement("overlap")
-	if l.settle(t.Context(), a, "fixture", map[string]any{"prompt_tokens": 100.0, "completion_tokens": 10.0}, true) != nil {
+	if l.settle(t.Context(), a, "fixture", map[string]any{"prompt_tokens": 100.0, "completion_tokens": 10.0}) != nil {
 		t.Fatal("overlapping turns double charged")
 	}
 	l.close()
@@ -2546,7 +2609,7 @@ func TestSettlementRejectsStaleResetOverlapAndRefusals(t *testing.T) {
 	payload.Store("timeout")
 	before = asks.Load()
 	started := time.Now()
-	if call("slow", 0) != nil || asks.Load() != before+1 || time.Since(started) > 2*time.Second {
+	if call("slow", 0) != nil || asks.Load() != before+2 || time.Since(started) > 4*time.Second {
 		t.Fatal("billing timeout not bounded")
 	}
 }
@@ -2582,5 +2645,23 @@ func TestTraeContext4026UsesAnotherAccountWithoutGlobalCooldown(t *testing.T) {
 		if !a.Cooldown.IsZero() || a.Failures != 0 || len(a.ModelCooldowns) > 0 {
 			t.Fatal("shorter requests poisoned by a context refusal")
 		}
+	}
+}
+
+func TestPartialBillIsNotSettled(t *testing.T) {
+	var n atomic.Int32
+	r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+		if n.Add(1) == 1 {
+			io.WriteString(w, `{"data":{"credits_float":0,"extra_info":{"input_token":100,"output_token":10,"cache_read_token":0}}}`)
+			return
+		}
+		io.WriteString(w, `{"data":{"credits_float":0.125,"extra_info":{"input_token":100,"output_token":10,"cache_read_token":130}}}`)
+	})
+	l := r.beginSettlement("partial")
+	defer l.close()
+	usage := map[string]any{"prompt_tokens": 100.0, "completion_tokens": 10.0}
+	c := l.settle(t.Context(), &auth.Auth{AccessToken: "fixture", UID: "bill", Variant: "cn"}, "fixture", usage)
+	if c == nil || *c != 0.125 || n.Load() != 2 || asBillingMap(usage["prompt_tokens_details"])["cached_tokens"] != 100.0 {
+		t.Fatal(n.Load(), usage)
 	}
 }

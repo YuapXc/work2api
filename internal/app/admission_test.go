@@ -2168,6 +2168,7 @@ func TestCommonSessionObservationIsolationAndCompletion(t *testing.T) {
 }
 
 type routeProtocolProbe struct {
+	fallback   bool
 	normalized []bool
 	empty      bool
 	registryProbe
@@ -2182,6 +2183,7 @@ func (p *routeProtocolProbe) Models(context.Context) []provider.CatalogModel {
 	return []provider.CatalogModel{{ID: p.prefix + "model", Name: "Fixture"}}
 }
 func (p *routeProtocolProbe) Serve(ctx context.Context, req provider.ServeRequest) (provider.UsageReport, error) {
+	p.fallback = provider.CurrentInvocation(ctx).RouteFallback
 	p.normalized = append(p.normalized, req.InputNormalized)
 	p.calls++
 	if err := provider.CheckDispatch(ctx, provider.AccountRef{Provider: p.name, LocalID: "fixture"}, p.prefix+"model"); err != nil {
@@ -2233,6 +2235,10 @@ func TestUnifiedRouteUsesExplicitProviderRejections(t *testing.T) {
 		{"trae/test", 400, `{"error":{"code":4001,"type":"invalid_request_error"}}`, false},
 		{"trae/test", 403, `{"error":{"code":1005,"type":"permission_error"}}`, false},
 		{"other/test", 403, `{"error":{"code":1005,"type":"model_unavailable"}}`, false},
+		{"other/test", 400, `{"error":{"message":"at most 16 new images and 64 in total per request"}}`, true},
+		{"other/test", 422, `{"error":{"message":"too many images"}}`, true},
+		{"other/test", 400, `{"error":{"message":"too many images for context length"}}`, false},
+		{"other/test", 400, `{"error":{"message":"invalid image format"}}`, false},
 		{"other/test", 400, `{"error":{"code":11133}}`, false},
 	} {
 		w := &routeWriter{status: tc.status}
@@ -2251,6 +2257,7 @@ func TestUnifiedRouteFallbackAndNoReplayAfterOutput(t *testing.T) {
 		second  int
 		code    int
 	}{
+		{"queued", 429, false, 1, 200},
 		{"retry-before-response", 503, false, 1, 200}, {"request-rejection", 400, false, 0, 400}, {"partial-output", 0, true, 0, 200}, {"empty-success", 0, false, 1, 200}, {"trae-plan-rejection", 403, false, 1, 200},
 		{"trae-model-rejection", 400, false, 1, 200},
 		{"tool-argument-loop", 502, false, 0, 502},
@@ -2258,6 +2265,9 @@ func TestUnifiedRouteFallbackAndNoReplayAfterOutput(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			o, _ := newDNSFailoverOrch(t, &failingUpstream{})
 			first := &routeProtocolProbe{registryProbe: registryProbe{name: "first", prefix: "first/"}, status: tc.status, partial: tc.partial, empty: tc.name == "empty-success"}
+			if tc.name == "queued" {
+				first.failure = map[string]any{"type": "upstream_queued"}
+			}
 			if tc.name == "tool-argument-loop" {
 				first.failure = map[string]any{"type": "reply_loop", "code": "reply_loop"}
 			}
@@ -2290,6 +2300,9 @@ func TestUnifiedRouteFallbackAndNoReplayAfterOutput(t *testing.T) {
 			r = r.WithContext(context.WithValue(r.Context(), principalContextKey{}, &Principal{AppID: appID, AppName: "route-caller"}))
 			w := httptest.NewRecorder()
 			s.handleChat(w, r)
+			if !first.fallback || second.fallback {
+				t.Fatal("wrong fallback budget", first.fallback, second.fallback)
+			}
 			if w.Code != tc.code || first.calls != 1 || second.calls != tc.second {
 				t.Fatal("routing decision", w.Code, w.Body.String(), first.calls, second.calls)
 			}
@@ -2559,10 +2572,29 @@ func TestStep5RouteKeepsLegacyGrantAndRealCatalog(t *testing.T) {
 }
 
 func TestRouteEmptyReplyGateNeverReplaysOutput(t *testing.T) {
+	reason := `data: {"choices":[{"delta":{"reasoning_content":"think"}}]}` + "\n\n"
+	end := `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"
+	for _, separate := range []bool{false, true} {
+		w := &routeWriter{dst: httptest.NewRecorder(), header: make(http.Header), logical: "g", stream: true, fallback: true, protocol: protocol.Chat, probe: protocol.NewEmptyReplyProbe(protocol.Chat)}
+		if separate {
+			io.WriteString(w, reason)
+			w.Flush()
+			io.WriteString(w, end)
+		} else {
+			io.WriteString(w, reason+end)
+		}
+		if w.started != separate || w.emptySuccess() == separate {
+			t.Fatal("reasoning delivery boundary", separate, w.started, w.emptySuccess())
+		}
+	}
+
 	for _, tc := range []struct {
 		name, body    string
 		stream, empty bool
 	}{
+		{"reason-only", `{"choices":[{"message":{"reasoning_content":"think"},"finish_reason":"stop"}]}`, false, true},
+		{"filtered", `{"choices":[{"message":{"reasoning_content":"think"},"finish_reason":"content_filter"}]}`, false, false},
+		{"reason-stop", "data: " + `{"choices":[{"delta":{"reasoning_text":"think"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n", true, true},
 		{"json-empty", `{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}`, false, true},
 		{"json-length", `{"choices":[{"message":{"content":""},"finish_reason":"length"}]}`, false, false},
 		{"sse-no-finish", `data: {"choices":[{"delta":{"role":"assistant"}}]}` + "\n\ndata: [DONE]\n\n", true, true},

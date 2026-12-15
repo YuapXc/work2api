@@ -316,3 +316,30 @@ func TestHistoricalCreditsKeepCurrentBalanceAndOfficialCumulative(t *testing.T) 
 		}
 	}
 }
+
+func TestCheckinOnlyWhenActiveAndUnchecked(t *testing.T) {
+	for _, tc := range []struct {
+		body  string
+		claim bool
+	}{
+		{`{"code":0,"data":{"active":true,"today_checked_in":false}}`, true},
+		{`{"code":0,"data":{"active":true,"today_checked_in":true}}`, false},
+		{`{"code":0,"data":{"active":false}}`, false},
+		{`{"code":0,"data":{"active":true}}`, false},
+	} {
+		n := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/checkin-activity-status") {
+				w.Write([]byte(tc.body))
+				return
+			}
+			n++
+			w.Write([]byte(`{"code":0}`))
+		}))
+		res, _ := CheckinIfAvailable(t.Context(), checkinCredential{srv.URL})
+		srv.Close()
+		if (n == 1) != tc.claim || n > 1 || res.OK != tc.claim {
+			t.Fatal(tc, n, res)
+		}
+	}
+}

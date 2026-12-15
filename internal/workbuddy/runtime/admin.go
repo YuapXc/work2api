@@ -51,7 +51,7 @@ func (r *Runtime) AccountsForDisplay() []map[string]any {
 		// 曾误写成 checked_in_today，导致签到成功后页面状态永不同步。
 		a["checkin_today"] = dates[uid] == today
 		a["label"] = AccountLabel(a)
-		a["supports_checkin"] = a["site"] != "international"
+		a["supports_checkin"] = a["profile"] != "intl-cli"
 	}
 	return accounts
 }
@@ -197,7 +197,7 @@ func (r *Runtime) checkin(ctx context.Context) map[string]any {
 		if mgr == nil {
 			continue
 		}
-		if a.Provider == "workbuddy" && siterouting.ProfileSite(a.Profile) == "international" {
+		if a.Profile == "intl-cli" {
 			continue
 		}
 		if dates[a.UID] == today {

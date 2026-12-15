@@ -422,3 +422,44 @@ func TestLongLivedSignInRefreshesBeforeExpiryAndBacksOff(t *testing.T) {
 		}
 	}
 }
+
+func TestRefreshRevokedEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   bool
+	}{
+		{400, `{"error":{"message":"invalid_grant"}}`, true},
+		{401, "refresh token revoked", true},
+		{200, `{"code":"12153"}`, true},
+		{400, `{"message":"invalid request","request":{"error":"invalid_grant"}}`, false},
+		{200, `{"code":0,"data":{"accessToken":"test"},"msg":"invalid_grant"}`, false},
+		{429, `{"error":"invalid_grant"}`, false},
+		{503, `{"code":12153}`, false},
+	} {
+		var data map[string]any
+		_ = json.Unmarshal([]byte(tc.body), &data)
+		if refreshRevoked(tc.status, data, []byte(tc.body)) != tc.want {
+			t.Errorf("status %d body %s", tc.status, tc.body)
+		}
+	}
+}
+
+func TestRefreshInvalidGrantSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "old.info")
+	writeTestCredential(t, path, "old")
+	for i := range 2 {
+		m := NewManager(path)
+		m.BindMaintenance(provider.NewMaintenanceGuard(filepath.Join(dir, "guard.json")), "test")
+		m.client = &http.Client{Transport: refreshTransport(func(req *http.Request) (*http.Response, error) {
+			if i > 0 {
+				t.Error("retried revoked credential")
+			}
+			return &http.Response{StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":"invalid_grant"}`))}, nil
+		})}
+		if _, e := m.GetChatHeadersContext(t.Context()); !errors.Is(e, ErrLoginRequired) || !m.AuthorizationInvalid() {
+			t.Fatal(e)
+		}
+	}
+}

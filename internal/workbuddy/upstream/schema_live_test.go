@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -729,5 +730,46 @@ func TestReasoningCoalescingKeepsFirstAndAllBoundaries(t *testing.T) {
 			}
 			t.Logf("reasoning_mode=%s fragments_in=%d fragments_out=%d", mode, inputFrames, frames)
 		})
+	}
+}
+
+func TestWorkBuddyChatAttachmentParts(t *testing.T) {
+	escaped := "data:text/plain,a" + strings.Repeat("%41", 66000)
+	long := strings.Repeat("文", 22000)
+	data := base64.StdEncoding.EncodeToString([]byte(long))
+	input := []any{map[string]any{"type": "file", "file": map[string]any{"filename": "a.txt", "file_data": "data:text/plain;base64," + data}}, map[string]any{"type": "input_file", "filename": "f.pdf", "file_data": "data:application/pdf;base64,QUJD"}, map[string]any{"type": "input_audio", "input_audio": map[string]any{"data": "private"}}, map[string]any{"type": "file", "file": map[string]any{"file_url": "https://example.org/private"}}, map[string]any{"type": "input_image", "image_url": "https://example.org/img"}, map[string]any{"type": "input_file", "file_data": escaped}}
+	body := map[string]any{"messages": []any{map[string]any{"role": "user", "content": input}}}
+	before, _ := json.Marshal(body)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var wire struct {
+			Messages []struct{ Content []struct{ Type, Text string } }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+			t.Error(err)
+			return
+		}
+		parts := wire.Messages[0].Content
+		if len(parts) != 6 || parts[5].Text != "[file: file]\na"+strings.Repeat("A", (64<<10)-1)+"\n...[truncated]" {
+			t.Error("truncation split a percent escape")
+			return
+		}
+		if parts[4].Type != "image_url" || !strings.Contains(parts[0].Text, "[truncated]") || strings.Contains(parts[0].Text, "�") {
+			t.Error("bad conversion")
+		}
+		for _, part := range parts[1:4] {
+			if !strings.Contains(part.Text, "not read") || strings.Contains(part.Text, "private") {
+				t.Error("bad attachment metadata")
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	if err := upstream.NewClient(server.Client()).StreamUpstream(t.Context(), nil, body, server.URL, func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := json.Marshal(body)
+	if !bytes.Equal(before, after) {
+		t.Fatal("mutated original")
 	}
 }

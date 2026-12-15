@@ -36,7 +36,7 @@ type Watch struct {
 
 	ctx        context.Context
 	underlying ioCloser
-	idle       time.Duration
+	idle       atomic.Int64
 	total      time.Duration
 
 	touch chan struct{}
@@ -72,16 +72,23 @@ func NewWatch(body io.ReadCloser, ctx context.Context, idle, total time.Duration
 	w := &Watch{
 		ctx:        ctx,
 		underlying: body,
-		idle:       idle,
-		total:      total,
-		touch:      make(chan struct{}, 1),
-		done:       make(chan struct{}),
+
+		total: total,
+		touch: make(chan struct{}, 1),
+		done:  make(chan struct{}),
 	}
+	w.idle.Store(int64(idle))
 	go w.loop(ctx)
 	return w
 }
 
 // Touch records stream activity, postponing the idle deadline.
+func (w *Watch) SetIdle(d time.Duration) {
+	if d > 0 {
+		w.idle.Store(int64(d))
+		w.Touch()
+	}
+}
 func (w *Watch) Touch() {
 	select {
 	case w.touch <- struct{}{}:
@@ -104,7 +111,7 @@ func (w *Watch) Err() error {
 }
 
 func (w *Watch) loop(ctx context.Context) {
-	idleTimer := time.NewTimer(w.idle)
+	idleTimer := time.NewTimer(time.Duration(w.idle.Load()))
 	totalTimer := time.NewTimer(w.total)
 	defer idleTimer.Stop()
 	defer totalTimer.Stop()
@@ -121,7 +128,7 @@ func (w *Watch) loop(ctx context.Context) {
 			_ = w.underlying.Close()
 			return
 		case <-idleTimer.C:
-			abort("idle", w.idle)
+			abort("idle", time.Duration(w.idle.Load()))
 			return
 		case <-totalTimer.C:
 			abort("total", w.total)
@@ -133,7 +140,7 @@ func (w *Watch) loop(ctx context.Context) {
 				default:
 				}
 			}
-			idleTimer.Reset(w.idle)
+			idleTimer.Reset(time.Duration(w.idle.Load()))
 		}
 	}
 }

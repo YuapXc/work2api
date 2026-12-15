@@ -153,7 +153,7 @@ func (parser *bridgeStreamParser) parseChatEvent(eventName string, value map[str
 		choice, _ := raw.(map[string]any)
 		delta := jsonutil.MapAt(choice, "delta")
 		if !parser.chatOutput {
-			for _, key := range []string{"content", "refusal", "reasoning", "reasoning_content", "reasoning_details", "tool_calls", "function_call"} {
+			for _, key := range []string{"content", "refusal", "reasoning", "reasoning_content", "reasoning_text", "reasoning_details", "tool_calls", "function_call"} {
 				switch v := delta[key].(type) {
 				case string:
 					parser.chatOutput = parser.chatOutput || v != ""
@@ -167,6 +167,9 @@ func (parser *bridgeStreamParser) parseChatEvent(eventName string, value map[str
 		reasoning := jsonutil.StringAt(delta, "reasoning_content")
 		if reasoning == "" {
 			reasoning = jsonutil.StringAt(delta, "reasoning")
+			if reasoning == "" {
+				reasoning = jsonutil.StringAt(delta, "reasoning_text")
+			}
 		}
 		if reasoning != "" {
 			events = append(events, bridgeStreamEvent{Kind: "reasoning", Text: reasoning})

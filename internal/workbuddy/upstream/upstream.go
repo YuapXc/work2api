@@ -156,6 +156,7 @@ func PrepareStreamBody(body map[string]any) (*PreparedStreamBody, error) {
 	if err := ValidateChoiceCount(body); err != nil {
 		return nil, err
 	}
+	body = normalizeChatParts(body)
 	body, toolNames, err := prepareToolNames(body)
 	if err != nil {
 		return nil, err

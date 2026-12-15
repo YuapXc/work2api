@@ -377,3 +377,16 @@ func TestResponsesAdapterRequiresPortableHistory(t *testing.T) {
 		t.Fatal("portable input rejected", err)
 	}
 }
+
+func TestInlineToolAdditionOnWorkBuddyChat(t *testing.T) {
+	var body map[string]any
+	json.Unmarshal([]byte(`{"model":"m","messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"lookup","input_schema":{"type":"object"}}}},{"type":"text","text":"use lookup"}]},{"role":"user","content":"hi"}]}`), &body)
+	out, err := AnthropicRequestToChat(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(out)
+	if !strings.Contains(string(raw), `"name":"lookup"`) || !strings.Contains(string(raw), "use lookup") {
+		t.Fatal(string(raw))
+	}
+}

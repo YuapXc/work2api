@@ -589,6 +589,10 @@ func (b *Bridge) CallQoderWithOpts(ctx context.Context, agent string, messages [
 	}
 	current := b
 	began := time.Now()
+	if provider.CurrentInvocation(ctx).RouteFallback {
+		remaining := time.Minute
+		ctx = context.WithValue(ctx, queueBudgetKey{}, &remaining)
+	}
 	tools, instruction, internalTool := opts.format.prepare(tools)
 	if instruction != "" {
 		messages = appendFormatInstruction(messages, instruction)
@@ -872,9 +876,10 @@ func (b *Bridge) callQoderWithOpts(ctx context.Context, messages []interface{}, 
 		}
 		if !emitted && attempt < TransientMaxRetries && ctx.Err() == nil {
 			if state, ok := queuedFailure(lastErr); ok {
-				queueCtx, cancel := context.WithDeadline(ctx, began.Add(budget))
-				ready, err := b.waitQueued(queueCtx, qurl, body, extra, state)
-				cancel()
+				ready, err := b.waitWithBudget(ctx, began.Add(budget), qurl, body, extra, state)
+				if errors.Is(err, errQueueBudget) && ctx.Err() == nil {
+					return queueWaitError(lastErr, err, false)
+				}
 				if ctx.Err() != nil {
 					if errors.Is(ctx.Err(), context.Canceled) {
 						return ctx.Err()

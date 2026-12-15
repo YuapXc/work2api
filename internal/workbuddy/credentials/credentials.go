@@ -82,23 +82,23 @@ type Session struct {
 
 // Manager manages one account's credentials: read, expiry, refresh, write-back.
 type Manager struct {
-	authGuard      *provider.MaintenanceGuard
-	authKey        string
-	path           string
-	client         *http.Client
-	mu             sync.Mutex
-	cached         *Session
-	mtime          time.Time
-	retired        bool
-	flight         *refreshTask
-	deniedToken    [32]byte
-	deniedAt       time.Time
-	deniedErr      error
-	aheadAt        time.Time
-	aheadFailures  int
-	aheadIdentity  [32]byte
-	pendingBase    []byte
-	revokedRefresh string
+	authGuard       *provider.MaintenanceGuard
+	authKey         string
+	path            string
+	client          *http.Client
+	mu              sync.Mutex
+	cached          *Session
+	mtime           time.Time
+	retired         bool
+	flight          *refreshTask
+	deniedToken     [32]byte
+	deniedAt        time.Time
+	deniedErr       error
+	aheadAt         time.Time
+	aheadFailures   int
+	aheadIdentity   [32]byte
+	pendingBase     []byte
+	revokedIdentity string
 }
 
 type refreshTask struct {
@@ -276,6 +276,33 @@ func (m *Manager) Endpoint() string {
 
 var errRefreshUnchanged = errors.New("上游未返回新的凭据")
 
+func refreshRevoked(status int, data map[string]any, body []byte) bool {
+	if status == 429 || status >= 500 {
+		return false
+	}
+	if data["code"] == float64(12153) || data["code"] == "12153" {
+		return true
+	}
+	if status < 400 && data["data"] != nil && (data["code"] == nil || data["code"] == float64(0)) {
+		return false
+	}
+	matches := func(value any) bool {
+		s, _ := value.(string)
+		s = strings.ToLower(s)
+		return strings.Contains(s, "invalid_grant") || status == 401 && strings.Contains(s, "refresh token revoked")
+	}
+	if data == nil {
+		return status >= 400 && !json.Valid(body) && matches(string(body))
+	}
+	detail, _ := data["error"].(map[string]any)
+	for _, key := range []string{"code", "error", "message", "msg", "error_description"} {
+		if matches(data[key]) || matches(detail[key]) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) refreshContext(ctx context.Context, force bool) error {
 	m.mu.Lock()
 	if m.retired {
@@ -346,11 +373,12 @@ func (m *Manager) refreshContext(ctx context.Context, force bool) error {
 	var data map[string]any
 	decodeErr := json.Unmarshal(body, &data)
 	code, _ := data["code"].(float64)
-	if resp.StatusCode == 401 || code == 12153 || code == 11140 {
+	revoked := refreshRevoked(resp.StatusCode, data, body)
+	if resp.StatusCode == 401 || revoked || code == 11140 {
 		err := m.reissued(ctx, s)
-		if (resp.StatusCode == 401 || code == 12153) && errors.Is(err, ErrLoginRequired) && strings.Contains(strings.ToLower(string(body)), "refresh token revoked") {
+		if revoked && errors.Is(err, ErrLoginRequired) {
 			m.mu.Lock()
-			m.revokedRefresh = refreshToken
+			m.revokedIdentity = maintenanceIdentity(s)
 			m.mu.Unlock()
 		}
 		return err
@@ -549,11 +577,11 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 		m.mu.Unlock()
 		return ErrLoginRequired
 	}
-	if m.revokedRefresh != "" && s.Auth["refreshToken"] == m.revokedRefresh {
+	identity := maintenanceIdentity(s)
+	if identity == m.revokedIdentity {
 		m.mu.Unlock()
 		return ErrLoginRequired
 	}
-	identity := maintenanceIdentity(s)
 	guard, key := m.authGuard, m.authKey
 	if guard != nil && guard.State(key, identity).NeedsLogin {
 		m.mu.Unlock()
@@ -608,7 +636,7 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 					m.aheadFailures, m.aheadAt = 0, time.Time{}
 				}
 			}
-			revoked := m.revokedRefresh != "" && m.cached != nil && m.cached.Auth["refreshToken"] == m.revokedRefresh
+			revoked := m.revokedIdentity == identity
 			if early && err != nil && !revoked && sameAccess && !m.isExpired() && !errors.Is(err, errRefreshUnchanged) {
 				log.Printf("WorkBuddy 提前续期失败，继续使用当前有效凭据并延后重试（%T）", err)
 			}
@@ -649,7 +677,7 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 			early && task.proactive && task.err != nil && !errors.Is(task.err, ErrCredentialsChanged)
 		if canKeepAccess {
 			m.mu.Lock()
-			usable := !m.retired && !m.isExpired() && (m.revokedRefresh == "" || m.cached == nil || m.cached.Auth["refreshToken"] != m.revokedRefresh)
+			usable := !m.retired && !m.isExpired() && (m.revokedIdentity == "" || m.cached != nil && maintenanceIdentity(m.cached) != m.revokedIdentity)
 			m.mu.Unlock()
 			if usable {
 				return nil

@@ -160,7 +160,7 @@ func (r *Runtime) readSettlement(ctx context.Context, a *auth.Auth, session stri
 	if endpoint == "" {
 		endpoint = "https://api5-normal.mchost.guru/api/v1/commercial/get_session_usage"
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	body, _ := json.Marshal(map[string]string{"session_id": session})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
@@ -202,38 +202,52 @@ func settlementDifference(now, before *float64) *float64 {
 	}
 	return &n
 }
-func (l *settlementLease) settle(ctx context.Context, a *auth.Auth, session string, usage map[string]any, stream bool) *float64 {
-	wait := 2500 * time.Millisecond
-	if stream {
-		wait = 400 * time.Millisecond
-	}
-	ctx, cancel := context.WithTimeout(ctx, wait)
+func (l *settlementLease) settle(ctx context.Context, a *auth.Auth, session string, usage map[string]any) *float64 {
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	deadline, _ := ctx.Deadline()
+	asked := billingField(usage, "prompt_tokens")
+	wrote := billingField(usage, "completion_tokens")
+	own := func(r settledRecord) bool {
+		return asked != nil && *asked > 0 && r.input != nil && math.Abs(*r.input-*asked) <= math.Max(64, *asked*.02) && (r.output == nil || wrote != nil && *r.output <= *wrote+64)
+	}
+	increased := func(value, before *float64) bool {
+		return value != nil && *value > 0 && (before == nil || *value > *before)
+	}
+	baseline := l.before.record
 	var record *settledRecord
-	for attempt := 0; ; attempt++ {
+	complete := false
+	delays := [...]time.Duration{150, 300, 550, 800, 900}
+	for i := 0; ; i++ {
 		next, retry := l.r.readSettlement(ctx, a, session)
 		if !retry {
 			return nil
 		}
-		record = next
-		if record != nil && (l.before.version == 0 || settlementTotal(*record) != settlementTotal(l.before.record)) {
+		if next != nil {
+			record = next
+			if l.before.version == 0 && !own(*next) || settlementTotal(*next) < settlementTotal(baseline) {
+				break
+			}
+			if increased(next.cache, baseline.cache) || increased(next.credits, baseline.credits) {
+				complete = true
+				break
+			}
+		}
+		left := time.Until(deadline) - 250*time.Millisecond
+		if left <= 0 {
 			break
-		}
-		delays := []time.Duration{150 * time.Millisecond, 300 * time.Millisecond, 600 * time.Millisecond}
-		if attempt >= len(delays) {
-			return nil
-		}
-		deadline, _ := ctx.Deadline()
-		if time.Until(deadline) <= delays[attempt] {
-			return nil
 		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(delays[attempt]):
+		case <-time.After(min(left, delays[min(i, len(delays)-1)]*time.Millisecond)):
 		}
 	}
-	if record == nil || ctx.Err() != nil {
+	if record == nil || parent.Err() != nil {
+		return nil
+	}
+	if !complete && l.before.version > 0 && settlementTotal(*record) >= settlementTotal(baseline) {
 		return nil
 	}
 	l.r.mu.Lock()
@@ -253,6 +267,9 @@ func (l *settlementLease) settle(ctx context.Context, a *auth.Auth, session stri
 	}
 	l.r.settlementClock++
 	l.r.settlements[l.key] = settlementEntry{*record, l.r.settlementClock}
+	if !complete {
+		return nil
+	}
 	share := *record
 	if l.before.version > 0 {
 		for _, pair := range [][2]*float64{{record.credits, l.before.record.credits}, {record.cache, l.before.record.cache}, {record.input, l.before.record.input}, {record.output, l.before.record.output}} {
@@ -262,18 +279,16 @@ func (l *settlementLease) settle(ctx context.Context, a *auth.Auth, session stri
 		}
 		share = settledRecord{settlementDifference(record.credits, l.before.record.credits), settlementDifference(record.cache, l.before.record.cache), settlementDifference(record.input, l.before.record.input), settlementDifference(record.output, l.before.record.output)}
 	}
-	asked := billingField(usage, "prompt_tokens")
-	wrote := billingField(usage, "completion_tokens")
-	if l.state.overlap || asked == nil || *asked <= 0 || share.input == nil || math.Abs(*share.input-*asked) > math.Max(64, *asked*.02) || share.output != nil && (wrote == nil || *share.output > *wrote+64) {
+	if l.state.overlap || !own(share) {
 		return nil
 	}
 	streamCache := billingField(asBillingMap(usage["prompt_tokens_details"]), "cached_tokens")
-	if share.cache != nil && math.Trunc(*share.cache) == *share.cache && *share.cache <= *asked && (streamCache == nil || *streamCache == 0) {
+	if share.cache != nil && math.Trunc(*share.cache) == *share.cache && (streamCache == nil || *streamCache == 0) {
 		details := map[string]any{}
 		for k, v := range asBillingMap(usage["prompt_tokens_details"]) {
 			details[k] = v
 		}
-		details["cached_tokens"] = *share.cache
+		details["cached_tokens"] = min(*share.cache, *asked)
 		usage["prompt_tokens_details"] = details
 	}
 	if share.credits != nil {

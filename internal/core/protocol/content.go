@@ -154,6 +154,9 @@ func decodeChatReasoning(message map[string]any) []bridgeBlock {
 	if !exists {
 		value, exists = message["reasoning"]
 	}
+	if !exists {
+		value, exists = message["reasoning_text"]
+	}
 	text, ok := value.(string)
 	if !exists || !ok {
 		return nil

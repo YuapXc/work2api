@@ -36,11 +36,12 @@ func ApplyBillingIdentity(headers map[string]string) {
 // Pinned client versions (from verified official releases; no local desktop
 // config or machine id is read).
 const (
-	cliVersion          = "2.168.2"
-	workbuddyVersion    = "5.12.3"
-	workbuddyAIVersion  = "5.12.4"
-	workbuddyCLIVersion = "2.181.0"
-	cliUserAgent        = "CLI/" + cliVersion + " CodeBuddy/" + cliVersion
+	cliVersion            = "2.168.2"
+	workbuddyVersion      = "5.13.1"
+	workbuddyAIVersion    = "5.12.4"
+	workbuddyCLIVersion   = "2.185.0"
+	workbuddyAICLIVersion = "2.181.0"
+	cliUserAgent          = "CLI/" + cliVersion + " CodeBuddy/" + cliVersion
 )
 
 // sdkHeaders are fixed regardless of site: "this is a node-env SDK call".
@@ -156,12 +157,12 @@ func IdentityHeaders(profile string) map[string]string {
 			"X-IDE-Version": cliVersion,
 		}
 	}
-	name, version := "WorkBuddy", workbuddyVersion
+	name, version, cli := "WorkBuddy", workbuddyVersion, workbuddyCLIVersion
 	if region, _ := siterouting.ProfileRegion(profile); region == "intl" {
-		name, version = "workbuddy-ai", workbuddyAIVersion
+		name, version, cli = "workbuddy-ai", workbuddyAIVersion, workbuddyAICLIVersion
 	}
 	return map[string]string{
-		"User-Agent":    "WorkBuddy/" + version + " " + name + "/" + version + " CLI/" + workbuddyCLIVersion,
+		"User-Agent":    "WorkBuddy/" + version + " " + name + "/" + version + " CLI/" + cli,
 		"X-IDE-Type":    "WorkBuddy",
 		"X-IDE-Name":    "WorkBuddy",
 		"X-IDE-Version": version,

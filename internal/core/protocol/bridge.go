@@ -133,6 +133,9 @@ func ConvertRequest(from, to Protocol, input map[string]any) (map[string]any, er
 			return nil, err
 		}
 	}
+	if from == Anthropic {
+		input = ExpandInlineTools(input)
+	}
 	filtered, err := FunctionToolSubset(input, from)
 	if err != nil {
 		return nil, err

@@ -121,6 +121,7 @@ func NewEmptyReplyProbe(from Protocol) *EmptyReplyProbe {
 	return &EmptyReplyProbe{parser: &bridgeStreamParser{protocol: from, tools: map[string]bool{}, toolIDs: map[string]string{}, toolNames: map[string]string{}, responseArgs: map[string]bool{}, responseReasoning: map[string]bool{}}}
 }
 func (p *EmptyReplyProbe) Observe(data []byte) {
+	reasoning := false
 	for _, b := range data {
 		if p.Ready {
 			return
@@ -167,7 +168,12 @@ func (p *EmptyReplyProbe) Observe(data []byte) {
 		}
 		for _, ev := range events {
 			switch ev.Kind {
-			case "text", "reasoning":
+			case "reasoning":
+				reasoning = reasoning || visibleStreamContent(ev)
+				if ev.Encrypted != "" || ev.Signature != "" {
+					p.Ready = true
+				}
+			case "text":
 				if visibleStreamContent(ev) {
 					p.Ready = true
 				} else if ev.Kind == "text" && ev.Text != "" {
@@ -193,6 +199,10 @@ func (p *EmptyReplyProbe) Observe(data []byte) {
 			}
 		}
 	}
+	// Reasoning is committed at the end of this write unless it already ended empty.
+	if reasoning && p.stop != "stop" && !p.Done {
+		p.Ready = true
+	}
 }
 func CompleteEmptyResponse(from Protocol, body []byte) bool {
 	var doc map[string]any
@@ -203,5 +213,10 @@ func CompleteEmptyResponse(from Protocol, body []byte) bool {
 		return false
 	}
 	r, err := decodeBridgeResponse(from, doc)
-	return err == nil && r.Stop == "stop" && r.Error == "" && r.Text == "" && len(r.Tools) == 0 && len(r.Reasoning) == 0
+	for _, part := range r.Reasoning {
+		if part.Encrypted != "" || part.NativeThinking != nil || part.Signature != "" {
+			return false
+		}
+	}
+	return err == nil && r.Stop == "stop" && r.Error == "" && r.Text == "" && len(r.Tools) == 0
 }
