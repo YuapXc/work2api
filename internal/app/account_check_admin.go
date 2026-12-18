@@ -3,9 +3,11 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"work2api/internal/core/provider"
@@ -146,37 +148,46 @@ func (s *Server) adminAccountTest(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	report, err := rt.Serve(ctx, provider.ServeRequest{Caller: caller, Protocol: provider.ProtocolChat, Payload: payload, Writer: rec, AppName: "account-test"})
 	result := provider.Checked("warning", "指定模型调用", "该账号未返回有效模型响应")
-	var response struct {
-		Error   any `json:"error"`
-		Choices []struct {
-			Finish  string `json:"finish_reason"`
-			Message struct {
-				Content      string `json:"content"`
-				Reasoning    string `json:"reasoning_content"`
-				ReasoningAlt string `json:"reasoning"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
+	var response testResponse
 	if ctx.Err() != nil {
 		result.Message = "模型测试超时或取消"
 	} else if err == nil && report.Status != "error" && rec.code < 400 && json.Unmarshal(rec.body, &response) == nil && response.Error == nil && len(response.Choices) > 0 {
-		result.Status = "valid"
-		result.Message = "指定账号已返回有效模型响应"
-		choice := response.Choices[0]
-		if choice.Finish == "error" || choice.Finish == "content_filter" || strings.TrimSpace(choice.Message.Content+choice.Message.Reasoning+choice.Message.ReasoningAlt) == "" {
-			result.Status = "warning"
-			result.Message = "上游未返回有效生成内容，未确认调用成功"
+		if message := response.Choices[0].warning(); message != "" {
+			result.Message = message
+		} else if report.Status == "incomplete" {
+			result.Message = "模型已响应，但输出未完整结束"
+		} else {
+			result.Status = "valid"
+			result.Message = "指定账号已返回有效模型响应"
 		}
-		if response.Choices[0].Finish == "length" {
-			result.Status = "warning"
-			result.Message = "模型已响应，但测试输出预算耗尽"
+	} else if err != nil || rec.code >= 400 {
+		var api *provider.APIError
+		if errors.As(err, &api) {
+			rec.code = api.Status
+			detail, _ := api.Body["error"].(map[string]any)
+			if api.Status == 429 && detail["code"] == int64(4011) && rt.Name() == "trae" {
+				result.Message, _ = detail["message"].(string)
+				result.Code = "4011"
+				result.Source = "upstream"
+			} else if detail["type"] == "account_cooldown" {
+				result.Source = "gateway_cooldown"
+				result.Message = "账号正在网关冷却，本次未发送到上游"
+			} else if detail["source"] == "gateway_selection" {
+				result.Source = "gateway_selection"
+				result.Message, _ = detail["message"].(string)
+			}
+			if api.RetryAfter > 0 {
+				result.RetryAfter = strconv.Itoa(api.RetryAfter)
+			}
 		}
-	} else if rec.code >= 400 {
-		result.Message = fmt.Sprintf("指定账号测试失败（HTTP %d）；未切换其他账号", rec.code)
-	}
-	if report.Status == "incomplete" {
-		result.Status = "warning"
-		result.Message = "模型已响应，但输出未完整结束"
+		if retry := rec.header.Get("Retry-After"); retry != "" {
+			result.RetryAfter = retry
+		}
+		if result.Source == "" && rec.code >= 400 {
+			result.Message = fmt.Sprintf("指定账号测试失败（HTTP %d）；未切换其他账号", rec.code)
+		} else if result.Source == "" && report.Status == "incomplete" {
+			result.Message = "模型已响应，但输出未完整结束"
+		}
 	}
 	result.Model = model
 	result.LatencyMS = time.Since(start).Milliseconds()

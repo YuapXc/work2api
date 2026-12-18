@@ -18,6 +18,7 @@ type bridgeStreamParser struct {
 	argumentsGuard           ToolArgumentGuard
 	chatIndexes              ToolCallIndexes
 	chatOutput, chatFinish   bool
+	chatNeedsDone            bool
 	captureResponsesEvent    func(string, map[string]any)
 	usageSnapshot            map[string]any
 	responseReasonHashes     map[string]hash.Hash
@@ -49,6 +50,18 @@ type responseSummaryPart struct {
 type responseCustomCall struct {
 	key                  string
 	emittedInput, closed bool
+}
+
+func (parser *bridgeStreamParser) confirmedChatFinish(stop string) bool {
+	if parser == nil || parser.protocol != Chat || !parser.chatFinish || parser.chatNeedsDone {
+		return false
+	}
+	switch stop {
+	case "stop", "tool_calls", "function_call", "length", "content_filter", "content-filter":
+		return true
+	default:
+		return false
+	}
 }
 
 func (parser *bridgeStreamParser) Parse(eventName, data string) ([]bridgeStreamEvent, error) {
@@ -149,8 +162,12 @@ func (parser *bridgeStreamParser) parseChatEvent(eventName string, value map[str
 		usage := parser.readUsage(usageMap, false)
 		events = append(events, bridgeStreamEvent{Kind: "usage", Usage: &usage})
 	}
-	for _, raw := range jsonutil.SliceAt(value, "choices") {
+	choices := jsonutil.SliceAt(value, "choices")
+	for _, raw := range choices {
 		choice, _ := raw.(map[string]any)
+		if parser.chatFinish || len(choices) != 1 || choice == nil || choice["index"] != nil && choice["index"] != float64(0) && choice["index"] != 0 {
+			parser.chatNeedsDone = true
+		}
 		delta := jsonutil.MapAt(choice, "delta")
 		if !parser.chatOutput {
 			for _, key := range []string{"content", "refusal", "reasoning", "reasoning_content", "reasoning_text", "reasoning_details", "tool_calls", "function_call"} {

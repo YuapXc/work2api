@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"work2api/internal/core/provider"
+	"work2api/internal/trae/auth"
 	"work2api/internal/trae/upstream"
 )
 
@@ -292,7 +293,7 @@ func (r *Runtime) refreshQuotaRaw(ctx context.Context, id string, force bool, ex
 
 func (r *Runtime) refreshBlockedQuotas(ctx context.Context, req provider.ServeRequest, model string, image bool) {
 	excluded := map[string]bool{}
-	if req.Caller.UserID <= 0 {
+	if req.Caller.UserID <= 0 && req.Caller.TestAccount == "" {
 		var err error
 		excluded, err = r.db.PrivatePoolExcludedUIDs()
 		if err != nil {
@@ -304,10 +305,10 @@ func (r *Runtime) refreshBlockedQuotas(ctx context.Context, req provider.ServeRe
 	now := time.Now()
 	nowFloat := float64(now.UnixNano()) / 1e9
 	for id, a := range r.accounts {
-		if !a.Enabled || req.Caller.UserID > 0 && !req.Caller.AccountScope[id] || req.Caller.UserID <= 0 && excluded[id] {
+		if !a.Enabled || !accountInScope(req.Caller, id, excluded) {
 			continue
 		}
-		if identity, _ := a.modelIdentityFor(model, image, r.identityAvailableLocked); identity == nil {
+		if identity, _ := a.modelIdentityFor(model, image, func(candidate *auth.Auth) bool { return r.modelIdentityAvailableLocked(a, candidate, model) }); identity == nil {
 			continue
 		}
 		// Healthy resources should serve immediately; recovery reads must not

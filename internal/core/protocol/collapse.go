@@ -105,6 +105,9 @@ func collapseStream(ctx context.Context, reader io.Reader, protocol, target Prot
 		}
 		return nil, acc.response.Usage, acc.reported, readErr
 	}
+	if !terminated && streamErr == nil && parser.confirmedChatFinish(acc.response.Stop) {
+		terminated = true
+	}
 	if !terminated {
 		if streamErr != nil {
 			return nil, acc.response.Usage, acc.reported, streamErr

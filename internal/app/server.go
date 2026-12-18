@@ -645,6 +645,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeAPIErr(w http.ResponseWriter, e *apiError) {
+	if e.RetryAfter > 0 && w.Header().Get("Retry-After") == "" {
+		w.Header().Set("Retry-After", strconv.Itoa(e.RetryAfter))
+	}
 	writeJSON(w, e.Status, e.Body)
 }
 

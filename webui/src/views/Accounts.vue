@@ -1102,7 +1102,7 @@ async function saveConfig() {
           <WButton :loading="testing" :disabled="checking || !checkModel || checkTarget?.raw.enabled === false" @click="runAccountTest">测试调用</WButton>
           <p v-if="checkTarget?.raw.enabled === false" class="text-micro text-faint">已手动停用的账号可做只读检查；实际调用需先由你启用。</p>
           <div v-if="modelTestResult" class="rounded-lg border border-line bg-bg/70 p-3 text-small" :class="modelTestResult.status === 'valid' ? 'text-live' : 'text-warn'">
-            <p>{{ modelTestResult.message }}</p><p class="mt-1 text-micro text-faint">{{ modelTestResult.model }} · {{ modelTestResult.latency_ms }} ms · {{ dt(modelTestResult.checked_at) }}</p>
+            <p>{{ modelTestResult.message }}<span v-if="modelTestResult.retry_after">（Retry-After: {{ modelTestResult.retry_after }}）</span></p><p class="mt-1 text-micro text-faint">{{ modelTestResult.model }} · {{ modelTestResult.latency_ms }} ms · {{ dt(modelTestResult.checked_at) }}</p>
           </div>
         </section>
       </div>

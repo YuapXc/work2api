@@ -66,6 +66,8 @@ const (
 	SoftRateMax       = 7200.0
 	ModelBlockBaseTTL = 6 * 3600.0
 	RetryAfterSanity  = 7200.0
+
+	modelBlockedReason = "模型在该账号不可用（11102）"
 )
 
 var (
@@ -385,7 +387,7 @@ func ActionFor(kind ErrKind, raw []byte, headers http.Header, now float64) ErrAc
 	case ErrContentBlocked, ErrPromptTooLong, ErrImageInvalid:
 		return ErrAction{Rotate: false, Cooldown: 0, FailFast: true}
 	case ErrModelBlocked:
-		return ErrAction{Rotate: true, Cooldown: ModelBlockBaseTTL, ModelScoped: true, Reason: "模型在该账号不可用（11102）"}
+		return ErrAction{Rotate: true, Cooldown: ModelBlockBaseTTL, ModelScoped: true, Reason: modelBlockedReason}
 	case ErrModelState:
 		return ErrAction{Rotate: true, Reason: "上游模型暂时拒绝（11133）"}
 	case ErrModelOffline:

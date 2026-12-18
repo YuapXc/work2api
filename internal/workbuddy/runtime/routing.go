@@ -77,6 +77,11 @@ func (o *Runtime) penalizeAccount(acc *pool.Account, model string, ue *upstream.
 			o.Pool.SetEnabled(acc.UID, false, act.Reason)
 		}
 	case act.ModelScoped && act.Cooldown > 0:
+		o.AccountMu.Lock()
+		defer o.AccountMu.Unlock()
+		if o.Manager(acc.UID) != mgr {
+			return act
+		}
 		until := now + act.Cooldown
 		o.CooldownMu.Lock()
 		o.Cooldowns[acc.UID+"|"+model] = CooldownEntry{Until: until, Reason: act.Reason}
@@ -546,17 +551,16 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 		}
 		if started {
 			if upstreamErr {
-				kind := ClassifyUpstream(ue.StatusCode, ue.Raw, ue.Header)
-				if kind == ErrEmptyText || kind == ErrModelState {
+				switch ClassifyUpstream(ue.StatusCode, ue.Raw, ue.Header) {
+				case ErrEmptyText, ErrModelState, ErrImageInvalid:
 					return acc, err
-				}
-				if kind == ErrModelProvider || kind == ErrModelRate || kind == ErrModelOffline {
+				case ErrModelBlocked, ErrModelProvider, ErrModelRate, ErrModelOffline:
 					o.penalizeAccount(acc, model, ue, attemptManager)
 					return acc, err
 				}
-			}
-			if denied || (upstreamErr && (ClassifyUpstream(ue.StatusCode, ue.Raw, ue.Header) == ErrImageInvalid || (nativeMessagesEndpoint(acc.Profile, model) != "" && BusinessCode(string(ue.Raw), "11159")))) {
-				return acc, err
+				if denied || (nativeMessagesEndpoint(acc.Profile, model) != "" && BusinessCode(string(ue.Raw), "11159")) {
+					return acc, err
+				}
 			}
 			// Transport failures do not establish account failure; never replay started output.
 			if !transportFailure(err) {

@@ -734,11 +734,10 @@ func readResponseHistoryResult(reader io.Reader, contentType string) (string, []
 	scanner.Buffer(make([]byte, 64<<10), responseHistoryCaptureLimit)
 	var final response
 	var data []byte
-	var eventName string
+	var eventName []byte
 	done := map[int]json.RawMessage{}
 	consume := func() bool {
-		if len(data) == 0 {
-			eventName = ""
+		if len(data) == 0 || responseHistoryIgnorableEvent(data) {
 			return true
 		}
 		var event struct {
@@ -747,16 +746,12 @@ func readResponseHistoryResult(reader io.Reader, contentType string) (string, []
 			Index    int             `json:"output_index"`
 			Item     json.RawMessage `json:"item"`
 		}
-		err := json.Unmarshal(data, &event)
-		data = nil
-		if err != nil {
-			eventName = ""
+		if json.Unmarshal(data, &event) != nil {
 			return true
 		}
 		if event.Type == "" {
-			event.Type = eventName
+			event.Type = string(eventName)
 		}
-		eventName = ""
 		switch event.Type {
 		case "response.failed", "error":
 			return false
@@ -791,10 +786,19 @@ func readResponseHistoryResult(reader io.Reader, contentType string) (string, []
 			if !consume() {
 				return "", nil, false
 			}
+			if cap(data) > 64<<10 {
+				data = nil
+			} else {
+				data = data[:0]
+			}
+			eventName = eventName[:0]
 			continue
 		}
 		if bytes.HasPrefix(line, []byte("event:")) {
-			eventName = strings.TrimSpace(string(line[6:]))
+			eventName = eventName[:0]
+			if name := bytes.TrimSpace(line[6:]); len(name) <= 128 {
+				eventName = append(eventName, name...)
+			}
 		}
 		if bytes.HasPrefix(line, []byte("data:")) {
 			field := line[5:]
@@ -812,6 +816,31 @@ func readResponseHistoryResult(reader io.Reader, contentType string) (string, []
 	}
 	// An unterminated SSE frame is not an acknowledged terminal response.
 	return final.ID, final.Output, scanner.Err() == nil && valid(final)
+}
+
+// The JSON type takes precedence over the SSE name. Only fast-path the
+// compact first/last field forms emitted by upstream and by our bridge.
+func responseHistoryIgnorableEvent(data []byte) bool {
+	var name []byte
+	if rest, ok := bytes.CutPrefix(data, []byte(`{"type":"`)); ok {
+		name, _, _ = bytes.Cut(rest, []byte(`"`))
+	} else if rest, ok := bytes.CutSuffix(data, []byte(`"}`)); ok {
+		last := rest[max(0, len(rest)-64):]
+		if i := bytes.LastIndex(last, []byte(`,"type":"`)); i >= 0 {
+			name = last[i+len(`,"type":"`):]
+		}
+	}
+	switch string(name) {
+	case "response.created", "response.in_progress", "response.queued", "response.output_item.added",
+		"response.content_part.added", "response.output_text.delta", "response.output_text.done",
+		"response.refusal.delta", "response.refusal.done", "response.reasoning_summary_part.added",
+		"response.reasoning_summary_text.delta", "response.reasoning_summary_text.done", "response.reasoning_summary_part.done", "response.reasoning_text.delta",
+		"response.function_call_arguments.delta", "response.function_call_arguments.done",
+		"response.custom_tool_call_input.delta", "response.custom_tool_call_input.done", "response.content_part.done":
+		return true
+	default:
+		return false
+	}
 }
 
 // Only top-level JSON type and SSE framing are retained; response bodies stay on disk.

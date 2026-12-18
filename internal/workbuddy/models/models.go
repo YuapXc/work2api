@@ -11,6 +11,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	stdurl "net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -1083,6 +1084,26 @@ func (r *Registry) fetchCatalogURL(ctx context.Context, url string, headers map[
 	if !cliFound {
 		return nil
 	}
+	enterprise := strings.TrimSpace(headers["X-Enterprise-Id"])
+	if (account.Profile == "cn-cli" || account.Profile == "intl-cli") && strings.HasSuffix(url, "/v3/config") && enterprise != "" && enterprise != "." && enterprise != ".." {
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		rows, _ := r.fetchCatalogEnvelope(readCtx, strings.TrimSuffix(url, "/v3/config")+"/console/enterprises/"+stdurl.PathEscape(enterprise)+"/config/models", headers)
+		cancel()
+		known := make(map[string]bool, len(modelsRaw))
+		for _, raw := range modelsRaw {
+			m, _ := raw.(map[string]any)
+			known[str(m["id"])] = true
+		}
+		extra, _ := rows.([]any)
+		for _, raw := range extra {
+			m, _ := raw.(map[string]any)
+			id := str(m["id"])
+			if strings.HasPrefix(id, "custom:") && !known[id] {
+				modelsRaw = append(modelsRaw, m)
+				known[id] = true
+			}
+		}
+	}
 	dyn := map[string]map[string]any{}
 	for _, m := range modelsRaw {
 		if mm, ok := m.(map[string]any); ok {
@@ -1142,6 +1163,17 @@ func (r *Registry) fetchCatalogDocument(ctx context.Context, url string, headers
 }
 
 func (r *Registry) fetchCatalogDocumentResult(ctx context.Context, url string, headers map[string]string) (map[string]any, error) {
+	raw, err := r.fetchCatalogEnvelope(ctx, url, headers)
+	if err != nil {
+		return nil, err
+	}
+	d, _ := raw.(map[string]any)
+	if d == nil {
+		return nil, errors.New("模型目录响应无效")
+	}
+	return d, nil
+}
+func (r *Registry) fetchCatalogEnvelope(ctx context.Context, url string, headers map[string]string) (any, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -1186,11 +1218,7 @@ func (r *Registry) fetchCatalogDocumentResult(ctx context.Context, url string, h
 			return nil, errors.New("模型目录响应无效")
 		}
 	}
-	d, _ := data["data"].(map[string]any)
-	if d == nil {
-		return nil, errors.New("模型目录响应无效")
-	}
-	return d, nil
+	return data["data"], nil
 }
 
 func entry(mid, name string, ctx, maxtok int) map[string]any {

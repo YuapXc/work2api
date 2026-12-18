@@ -36,7 +36,7 @@ func TestModelFaultDoesNotCoolOtherModels(t *testing.T) {
 		status int
 		raw    string
 		kind   ErrKind
-	}{{500, `{"code":11134}`, ErrModelProvider}, {502, `{"error":{"code":"11134"}}`, ErrModelProvider}, {429, `{"code":6004,"msg":"switch models"}`, ErrModelRate}} {
+	}{{500, `{"code":11134}`, ErrModelProvider}, {502, `{"error":{"code":"11134"}}`, ErrModelProvider}, {429, `{"code":6004,"msg":"switch models"}`, ErrModelRate}, {400, `{"code":11102}`, ErrModelBlocked}} {
 		mgrPath := filepath.Join(t.TempDir(), "auth.info")
 		if err := os.WriteFile(mgrPath, []byte(`{"auth":{"accessToken":"fixture","domain":"www.codebuddy.cn"},"account":{"uid":"fixture"}}`), 0600); err != nil {
 			t.Fatal(err)
@@ -51,7 +51,58 @@ func TestModelFaultDoesNotCoolOtherModels(t *testing.T) {
 		if !act.ModelScoped || !act.Rotate || p.Get("fixture").CooldownUntil > nowSec() || !p.Get("fixture").Enabled || r.Cooldowns["fixture|m"].Until <= nowSec() {
 			t.Fatal("account-wide penalty", act)
 		}
+		if r.ModelCooldownUntil("fixture", "another-model") > nowSec() {
+			t.Fatal("model refusal cooled an unrelated model")
+		}
+		if tc.kind == ErrModelBlocked {
+			r.SetManager("fixture", credentials.NewManager(mgrPath))
+			late := r.penalizeAccount(p.Get("fixture"), "stale-after-reauth", &upstream.UpstreamError{StatusCode: tc.status, Raw: []byte(tc.raw)}, mgr)
+			if !late.Rotate || r.ModelCooldownUntil("fixture", "stale-after-reauth") != 0 {
+				t.Fatal("old model refusal affected the new authorization")
+			}
+			rows, err := db.ActiveModelCooldowns(0)
+			if err != nil || len(rows) != 1 || rows[0]["model"] != "m" {
+				t.Fatalf("unexpected persisted model cooldowns: %v, %v", rows, err)
+			}
+		}
 	}
+}
+
+func TestReauthorizationClearsOnlyMissingModelCooldown(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.New(filepath.Join(dir, "reauth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r := &Runtime{ProjectAuths: dir, Pool: pool.New(nil, "")}
+	r.Configure(&config.Config{DataDir: dir}, db, NewSessionRouter())
+	register := func(uid, token string) {
+		t.Helper()
+		data := fmt.Sprintf(`{"auth":{"accessToken":%q,"domain":"www.workbuddy.cn"},"account":{"uid":%q}}`, token, uid)
+		if _, err := r.RegisterAuthUpload([]byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, uid := range []string{"one", "two"} {
+		register(uid, "before")
+		r.PenalizeAccount(r.Pool.Get(uid), "missing", &upstream.UpstreamError{StatusCode: 400, Raw: []byte(`{"code":11102}`)})
+	}
+	r.PenalizeAccount(r.Pool.Get("one"), "limited", &upstream.UpstreamError{StatusCode: 429, Raw: []byte(`{"code":6004,"msg":"switch models"}`)})
+	register("one", "before")
+	if r.ModelCooldownUntil("one", "missing") <= nowSec() {
+		t.Fatal("identical credentials reset the missing model cache")
+	}
+	register("one", "after")
+	check := func(stage string) {
+		t.Helper()
+		if r.ModelCooldownUntil("one", "missing") != 0 || r.ModelCooldownUntil("two", "missing") <= nowSec() || r.ModelCooldownUntil("one", "limited") <= nowSec() {
+			t.Fatalf("wrong cooldowns %s: %v", stage, r.Cooldowns)
+		}
+	}
+	check("after reauthorization")
+	r.Configure(&config.Config{DataDir: dir}, db, NewSessionRouter())
+	check("after reload")
 }
 
 func TestDisabledAccountEntersMaintenanceWithoutReenabling(t *testing.T) {

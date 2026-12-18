@@ -735,3 +735,23 @@ func TestEnterpriseCatalogUsesAccountOrigin(t *testing.T) {
 		t.Fatal("chat uses different origin")
 	}
 }
+
+func TestEnterpriseConsoleSupplement(t *testing.T) {
+	for _, status := range []int{200, 503} {
+		calls := 0
+		r := NewWithCatalogClient(nil, nil, &http.Client{Transport: isolatedCatalogTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/v3/config" {
+				return catalogResponse(req, 200, `{"data":{"agents":[{"name":"cli","models":["chat"]}],"models":[{"id":"chat"},{"id":"custom:base","disabled":true}]}}`), nil
+			}
+			calls++
+			if req.URL.Path != "/console/enterprises/team/config/models" || req.Header.Get("X-Enterprise-Id") != "team" {
+				t.Fatal(req.URL)
+			}
+			return catalogResponse(req, status, `{"code":0,"data":[{"id":"custom:extra"},{"id":"custom:extra"},{"id":"custom:base"},{"id":"foreign"}]}`), nil
+		})})
+		got := r.fetchCatalogURL(t.Context(), "https://example.org/v3/config", map[string]string{"X-Enterprise-Id": "team"}, &pool.Account{Profile: "cn-cli"})
+		if calls != 1 || len(got) == 0 || got[0].id != "chat" || (status == 200 && (len(got) != 2 || got[1].id != "custom:extra")) || (status != 200 && len(got) != 1) {
+			t.Fatalf("status=%d models=%v", status, got)
+		}
+	}
+}

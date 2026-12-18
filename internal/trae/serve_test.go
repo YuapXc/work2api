@@ -832,8 +832,8 @@ func TestHTTPAndStreamRejectionsRemainRequestLevel(t *testing.T) {
 		t.Fatal("stream message lost before classification")
 	}
 	r := &Runtime{accounts: map[string]*accountState{"a": {}}}
-	r.cool("a", rejected.Kind())
-	r.cool("a", upstream.ErrModelUnavailable)
+	r.accounts["a"].coolLocked(rejected.Kind(), 0)
+	r.accounts["a"].coolLocked(upstream.ErrModelUnavailable, 0)
 	if r.accounts["a"].Failures != 0 || !r.accounts["a"].Cooldown.IsZero() {
 		t.Fatal("request error punished healthy account")
 	}
@@ -846,7 +846,7 @@ func TestHTTPAndStreamRejectionsRemainRequestLevel(t *testing.T) {
 }
 
 func TestServeRejectionBoundaries(t *testing.T) {
-	for _, scenario := range []string{"http-rate", "sse-input", "after-output", "retry-success", "revoked", "dial-failover", "ambiguous-send", "silent-first", "usage-first", "edge-first"} {
+	for _, scenario := range []string{"http-rate", "sse-rate", "auth-with-rate-code", "sse-input", "after-output", "late-rate", "retry-success", "revoked", "dial-failover", "ambiguous-send", "silent-first", "usage-first", "edge-first"} {
 		t.Run(scenario, func(t *testing.T) {
 			var calls atomic.Int32
 			r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
@@ -880,6 +880,14 @@ func TestServeRejectionBoundaries(t *testing.T) {
 					w.Header().Set("Retry-After", "120")
 					w.WriteHeader(429)
 					io.WriteString(w, `{"code":429}`)
+				case "sse-rate":
+					w.Header().Set("Retry-After", "120")
+					io.WriteString(w, "event: error\ndata: {\"code\":4011}\n\n")
+				case "auth-with-rate-code":
+					w.WriteHeader(401)
+					io.WriteString(w, `{"code":4011}`)
+				case "late-rate":
+					io.WriteString(w, "event: output\ndata: {\"response\":\"partial\"}\n\nevent: error\ndata: {\"code\":4011,\"msg\":\"private detail\"}\n\n")
 				case "retry-success":
 					if n == 1 {
 						w.Header().Set("Retry-After", "120")
@@ -937,9 +945,20 @@ func TestServeRejectionBoundaries(t *testing.T) {
 				if err == nil || calls.Load() != 1 {
 					t.Fatalf("possibly submitted request was replayed: %v calls=%d", err, calls.Load())
 				}
-			case "http-rate":
+			case "http-rate", "sse-rate":
 				if err == nil || calls.Load() != 1 || writer.Header().Get("Retry-After") != "120" || r.accounts[accountID("one")].CooldownKind != upstream.ErrSoftRate {
 					t.Fatalf("rate boundary failed: %v", err)
+				}
+			case "auth-with-rate-code":
+				var api *provider.APIError
+				a := r.accounts[accountID("one")]
+				if !errors.As(err, &api) || api.Status != 503 || a.CooldownKind != upstream.ErrSessionDead || !a.RateSince.IsZero() || writer.Header().Get("Retry-After") != "" {
+					t.Fatalf("401 was misreported as daily exhaustion: %v", err)
+				}
+			case "late-rate":
+				wire := writer.Body.String()
+				if err == nil || calls.Load() != 1 || report.Status != "incomplete" || !strings.Contains(wire, "partial") || !strings.Contains(wire, `"code":4011`) || !strings.Contains(wire, `"status":429`) || strings.Contains(wire, "private detail") || strings.Count(wire, "[DONE]") != 1 {
+					t.Fatal(err, calls.Load(), wire)
 				}
 			case "sse-input":
 				if err == nil || calls.Load() != 1 || r.accounts[accountID("one")].Failures != 0 || strings.Contains(err.Error(), "private content") {
@@ -1461,6 +1480,47 @@ func TestConfirmedTraeExpiryExcludesOnlyFailedProduct(t *testing.T) {
 	}
 }
 
+func TestPinnedTestSurvivesOnlySameAccountRenewal(t *testing.T) {
+	var renewals, sends atomic.Int32
+	r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == upstream.EpExchange {
+			renewals.Add(1)
+			io.WriteString(w, `{"Result":{"Token":"new","RefreshToken":"rotated","TokenExpireDuration":86400}}`)
+			return
+		}
+		sends.Add(1)
+		io.WriteString(w, "event: output\ndata: {\"response\":\"OK\"}\n\nevent: done\ndata: {}\n\n")
+	})
+	a := &auth.Auth{UID: "one", Variant: "cn", AccessToken: "old", RefreshToken: "refresh", ExpiresAt: time.Now().Add(-time.Hour).Unix(), FilePath: filepath.Join(r.dir, "one.json")}
+	id := accountID(a.UID)
+	state := &accountState{Auth: a, Enabled: true, Identities: map[string]*auth.Auth{"cn": a}, Catalogs: map[string][]upstream.ModelInfo{"cn": {{ID: "m"}}}}
+	r.accounts[id] = state
+	before, check := a.MaintenanceIdentity(), r.CheckAccountIdentity(id)
+	caller := provider.Caller{TestAccount: id, AccountScope: map[string]bool{id: true}}
+	ctx := provider.WithInvocation(t.Context(), provider.Invocation{Provider: "trae", Caller: caller, Diagnostic: true, Check: func(context.Context, provider.AccountRef, string) error {
+		if check == "" || r.CheckAccountIdentity(id) != check {
+			return errors.New("account changed")
+		}
+		return nil
+	}})
+	report, err := r.Serve(ctx, provider.ServeRequest{Caller: caller, AppName: "account-test", Writer: httptest.NewRecorder(), Protocol: provider.ProtocolChat, Payload: map[string]any{"model": "trae/m", "messages": []any{map[string]any{"role": "user", "content": "test"}}}})
+	if err != nil || report.Status != "ok" || renewals.Load() != 1 || sends.Load() != 1 || before == a.MaintenanceIdentity() || check != r.CheckAccountIdentity(id) {
+		t.Fatalf("renewals=%d sends=%d status=%s err=%v", renewals.Load(), sends.Load(), report.Status, err)
+	}
+	state.Enabled = false
+	if check == r.CheckAccountIdentity(id) {
+		t.Fatal("disabled account retained test identity")
+	}
+	r.accounts[id] = &accountState{Auth: a, Enabled: true, Identities: map[string]*auth.Auth{"cn": a}}
+	if check == r.CheckAccountIdentity(id) {
+		t.Fatal("replacement registration inherited the previous test")
+	}
+	delete(r.accounts, id)
+	if r.CheckAccountIdentity(id) != "" {
+		t.Fatal("removed account retained test identity")
+	}
+}
+
 func TestReadOnlyCheckPreservesDisabledAccountAndScope(t *testing.T) {
 	var gets, posts atomic.Int32
 	r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
@@ -1778,7 +1838,7 @@ func TestLiveTraeQuotaExpiryProjection(t *testing.T) {
 }
 
 func TestExpiredQuotaRecoveryKeepsHealthyCallsFast(t *testing.T) {
-	for _, scenario := range []string{"renewed", "empty", "failed", "healthy-other", "unknown", "revoked", "disabled", "reference"} {
+	for _, scenario := range []string{"renewed", "empty", "failed", "healthy-other", "pinned", "unknown", "revoked", "disabled", "reference"} {
 		t.Run(scenario, func(t *testing.T) {
 			var reads atomic.Int32
 			now := time.Now()
@@ -1806,9 +1866,12 @@ func TestExpiredQuotaRecoveryKeepsHealthyCallsFast(t *testing.T) {
 			r.affinityUsed["session"] = now
 			req := provider.ServeRequest{}
 			switch scenario {
-			case "healthy-other":
+			case "healthy-other", "pinned":
 				b := &auth.Auth{UID: "live", Variant: "cn", AccessToken: "fixture"}
 				r.accounts[accountID("live")] = &accountState{Auth: b, Enabled: true, Identities: map[string]*auth.Auth{"cn": b}, Catalogs: map[string][]upstream.ModelInfo{"cn": {{ID: "m"}}}}
+				if scenario == "pinned" {
+					req.Caller = provider.Caller{TestAccount: expiredID, AccountScope: map[string]bool{expiredID: true}}
+				}
 			case "unknown":
 				state.Remaining = nil
 			case "disabled":
@@ -1817,11 +1880,14 @@ func TestExpiredQuotaRecoveryKeepsHealthyCallsFast(t *testing.T) {
 				state.CreditPackages[0]["display_only"] = true
 			}
 			ctx := t.Context()
+			if scenario == "pinned" {
+				ctx = provider.WithInvocation(ctx, provider.Invocation{Provider: "trae", Diagnostic: true, Caller: req.Caller})
+			}
 			if scenario == "revoked" {
 				ctx = provider.WithInvocation(ctx, provider.Invocation{Check: func(context.Context, provider.AccountRef, string) error { return errors.New("revoked") }})
 			}
 			before, beforeErr := r.selectAccountFor(req, "m", "session", nil, nil, false)
-			if scenario == "renewed" || scenario == "empty" || scenario == "failed" {
+			if scenario == "renewed" || scenario == "empty" || scenario == "failed" || scenario == "pinned" {
 				if beforeErr == nil || before != "" {
 					t.Fatal("expired sticky account selected before recovery", before, beforeErr)
 				}
@@ -1829,7 +1895,7 @@ func TestExpiredQuotaRecoveryKeepsHealthyCallsFast(t *testing.T) {
 			r.refreshBlockedQuotas(ctx, req, "m", false)
 			r.refreshBlockedQuotas(ctx, req, "m", false)
 			expected := int32(0)
-			if scenario == "renewed" || scenario == "empty" || scenario == "failed" {
+			if scenario == "renewed" || scenario == "empty" || scenario == "failed" || scenario == "pinned" {
 				expected = 1
 			}
 			if reads.Load() != expected {
@@ -1837,7 +1903,7 @@ func TestExpiredQuotaRecoveryKeepsHealthyCallsFast(t *testing.T) {
 			}
 			selected, err := r.selectAccountFor(req, "m", "session", nil, nil, false)
 			switch scenario {
-			case "renewed":
+			case "renewed", "pinned":
 				if err != nil || selected != expiredID {
 					t.Fatal("new credits not restored", selected, err)
 				}
@@ -2384,6 +2450,50 @@ func TestNestedSeatClaimsAndLateAffinity(t *testing.T) {
 		t.Fatal("legitimate failover lost")
 	}
 }
+func TestLateRateRefusalAfterReauthorization(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+		close(entered)
+		select {
+		case <-release:
+		case <-req.Context().Done():
+			return
+		}
+		w.WriteHeader(429)
+		io.WriteString(w, `{"code":4011}`)
+	})
+	id := accountID("one")
+	account := func(token string) *accountState {
+		a := &auth.Auth{UID: "one", Variant: "cn", AccessToken: token}
+		return &accountState{Auth: a, Enabled: true, Identities: map[string]*auth.Auth{"cn": a}, Catalogs: map[string][]upstream.ModelInfo{"cn": {{ID: "m"}}}}
+	}
+	r.accounts[id] = account("first")
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Serve(t.Context(), provider.ServeRequest{Writer: httptest.NewRecorder(), Protocol: provider.ProtocolChat, Payload: map[string]any{"model": "trae/m", "messages": []any{map[string]any{"role": "user", "content": "ok"}}}})
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("request never arrived")
+	}
+	current := account("replacement")
+	r.mu.Lock()
+	r.accounts[id] = current
+	r.mu.Unlock()
+	close(release)
+	var refusal *provider.APIError
+	if err := <-done; !errors.As(err, &refusal) || refusal.Status != 429 {
+		t.Fatal("lost original rejection", err)
+	}
+	selected, err := r.selectAccountFor(provider.ServeRequest{AppName: "model-test"}, "m", "", nil, nil, false)
+	if err != nil || selected != id || !current.RateSince.IsZero() || !current.Cooldown.IsZero() || current.Failures != 0 {
+		t.Fatal("late refusal blocked new authorization", err)
+	}
+}
+
 func TestDomesticRateRefusalWindow(t *testing.T) {
 	for _, variant := range []string{"cn", "solo"} {
 		for _, mode := range []string{"first", "idle", "elapsed", "disabled", "reset"} {
@@ -2424,6 +2534,15 @@ func TestDomesticRateRefusalWindow(t *testing.T) {
 				if !errors.As(err, &api) || api.Status != 429 || w.Header().Get("Retry-After") != want || a.CooldownKind != upstream.ErrSoftRate {
 					t.Fatalf("err=%v headers=%v kind=%v", err, w.Header(), a.CooldownKind)
 				}
+				detail := api.Body["error"].(map[string]any)
+				if detail["code"] != int64(4011) || !strings.Contains(fmt.Sprint(detail["message"]), "重新授权") {
+					t.Fatal(detail)
+				}
+				_, err = r.Serve(t.Context(), provider.ServeRequest{AppName: "model-test", Writer: httptest.NewRecorder(), Protocol: provider.ProtocolChat, Payload: map[string]any{"model": "trae/m", "messages": []any{map[string]any{"role": "user", "content": "test"}}}})
+				if !errors.As(err, &api) || api.Body["error"].(map[string]any)["type"] != "account_cooldown" || api.RetryAfter < 1 {
+					t.Fatalf("expected local cooldown, got %v", err)
+				}
+
 			})
 		}
 	}

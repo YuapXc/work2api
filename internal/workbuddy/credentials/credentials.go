@@ -122,6 +122,8 @@ func NewManager(path string) *Manager {
 // Path returns the auth file path (used to classify account source).
 func (m *Manager) Path() string { return m.path }
 
+func (m *Manager) RevocationPath() string { return m.path + ".revoked" }
+
 // Retire prevents an in-flight manager from recreating a deleted auth file.
 func (m *Manager) Retire(removeFile bool) error {
 	m.mu.Lock()
@@ -132,7 +134,7 @@ func (m *Manager) Retire(removeFile bool) error {
 	}
 	if removeFile {
 		var failures []error
-		for _, path := range []string{m.path, m.path + ".tmp"} {
+		for _, path := range []string{m.path, m.path + ".tmp", m.RevocationPath()} {
 			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 				failures = append(failures, err)
 			}
@@ -185,7 +187,76 @@ func (m *Manager) loadIfStale() {
 			m.pendingBase = nil
 			m.cached = s
 			m.mtime = info.ModTime()
+			m.reconcileRevokedMarker(s)
 		}
+	}
+}
+
+type revokedMarker struct {
+	Version  int       `json:"version"`
+	Identity string    `json:"identity"`
+	FirstAt  time.Time `json:"first_at"`
+}
+
+func (m *Manager) reconcileRevokedMarker(session *Session) {
+	if m.revokedIdentity != "" && m.revokedIdentity == maintenanceIdentity(session) {
+		return
+	}
+	m.revokedIdentity = ""
+	data, err := os.ReadFile(m.RevocationPath())
+	if err != nil {
+		return
+	}
+	var marker revokedMarker
+	if json.Unmarshal(data, &marker) == nil && marker.Version == 1 && marker.Identity == maintenanceIdentity(session) {
+		m.revokedIdentity = marker.Identity
+		return
+	}
+	_ = os.Remove(m.RevocationPath())
+}
+
+func writeRevokedMarker(destination string, marker revokedMarker) error {
+	if existing, err := os.ReadFile(destination); err == nil {
+		var saved revokedMarker
+		if json.Unmarshal(existing, &saved) == nil && saved.Version == marker.Version && saved.Identity == marker.Identity {
+			return nil
+		}
+	}
+	data, err := json.Marshal(marker)
+	if err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(filepath.Dir(destination), ".workbuddy-revoked-*")
+	if err != nil {
+		return err
+	}
+	tempName := temp.Name()
+	defer os.Remove(tempName)
+	if _, err := temp.Write(data); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempName, destination)
+}
+
+func (m *Manager) rememberRevoked(session *Session) {
+	identity := maintenanceIdentity(session)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.retired || m.cached == nil || maintenanceIdentity(m.cached) != identity {
+		return
+	}
+	m.revokedIdentity = identity
+	current, err := m.readRaw()
+	if err != nil || maintenanceIdentity(current) != identity {
+		return
+	}
+	marker := revokedMarker{Version: 1, Identity: identity, FirstAt: time.Now().UTC()}
+	if err := writeRevokedMarker(m.RevocationPath(), marker); err != nil {
+		log.Printf("WorkBuddy 已确认刷新凭据撤销，但无法保存本地状态标记")
 	}
 }
 
@@ -377,9 +448,7 @@ func (m *Manager) refreshContext(ctx context.Context, force bool) error {
 	if resp.StatusCode == 401 || revoked || code == 11140 {
 		err := m.reissued(ctx, s)
 		if revoked && errors.Is(err, ErrLoginRequired) {
-			m.mu.Lock()
-			m.revokedIdentity = maintenanceIdentity(s)
-			m.mu.Unlock()
+			m.rememberRevoked(s)
 		}
 		return err
 	}

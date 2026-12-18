@@ -1393,6 +1393,13 @@ func (w *historyFailWriter) WriteHeader(int)           {}
 func (w *historyFailWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 func TestResponseHistorySSEAndRestoredLimits(t *testing.T) {
 	stream := "event: response.output_item.done\ndata: {\"output_index\":0,\"item\":{\"type\":\"custom_tool_call\",\"call_id\":\"call_x\",\"name\":\"apply_patch\",\"input\":\"patch\"}}\n\nevent: response.completed\ndata: {\"response\":{\"id\":\"resp_sse\",\"status\":\"completed\"}}\n\n"
+	deltas := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"text\"}\n\n" +
+		"data: {\"delta\":\"arguments\",\"type\":\"response.function_call_arguments.delta\"}\n\n"
+	fallback := "event: response.output_text.delta\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\"}}\n\n" +
+		"data: {\"response\":{\"id\":\"resp_fallback\"},\n" + "data: \"type\":\"response.completed\"}\n\n"
+	if id, items, ok := readResponseHistoryResult(strings.NewReader(deltas+fallback), "text/event-stream"); !ok || id != "resp_fallback" || len(items) != 1 || !bytes.Contains(items[0], []byte(`"msg_1"`)) {
+		t.Fatal("lost terminal or item after deltas", id, items)
+	}
 	s := historyTestServer(t)
 	w, f := historyTestPrepare(t, s, "key", map[string]any{"input": "first"})
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -1410,7 +1417,12 @@ func TestResponseHistorySSEAndRestoredLimits(t *testing.T) {
 	if len(input) != 3 || input[1].(map[string]any)["type"] != "custom_tool_call" {
 		t.Fatal("custom tool lost")
 	}
-	for _, bad := range []string{strings.TrimSuffix(stream, "\n\n"), strings.ReplaceAll(stream, "response.completed", "response.failed"), stream + "data: {\"type\":\"error\"}\n\n"} {
+	for _, bad := range []string{
+		strings.TrimSuffix(stream, "\n\n"), strings.ReplaceAll(stream, "response.completed", "response.failed"),
+		stream + "data: {\"type\":\"error\"}\n\n",
+		deltas + "event: response.output_text.delta\ndata: {\"type\":\"response.failed\"}\n\n" + stream,
+		"event: error\ndata: {\"message\":\"failed\"}\n\n" + stream,
+	} {
 		if _, _, ok := readResponseHistoryResult(strings.NewReader(bad), "text/event-stream"); ok {
 			t.Fatal("cached invalid stream")
 		}
@@ -1464,6 +1476,27 @@ func BenchmarkResponseHistoryRestore(b *testing.B) {
 	}
 	b.ReportMetric(float64(len(full)), "full-wire-B")
 	b.ReportMetric(float64(len(delta)), "delta-wire-B")
+}
+
+func BenchmarkResponseHistoryResultManyDeltas(b *testing.B) {
+	var wire strings.Builder
+	delta := `event: response.output_text.delta` + "\n" + `data: {"type":"response.output_text.delta","delta":"partial output with a reusable body"}` + "\n\n"
+	for i := 0; i < 2000; i++ {
+		wire.WriteString(delta)
+	}
+	wire.WriteString("event: response.completed\n")
+	wire.WriteString(`data: {"type":"response.completed","response":{"id":"resp_bench","status":"completed","output":[]}}`)
+	wire.WriteString("\n\n")
+	body := wire.String()
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		id, _, ok := readResponseHistoryResult(strings.NewReader(body), "text/event-stream")
+		if !ok || id != "resp_bench" {
+			b.Fatal("failed to read terminal response")
+		}
+	}
 }
 
 func TestResponseHistoryHTTPPermissionsAndWireSavings(t *testing.T) {

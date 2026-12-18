@@ -181,6 +181,90 @@ func TestAccountTestPinsIdentityAndValidatesInput(t *testing.T) {
 		t.Fatal("test result missing")
 	}
 }
+
+type diagnosticProbe struct {
+	*accountCheckerProbe
+	body   string
+	fault  *provider.APIError
+	status string
+}
+
+func (p *diagnosticProbe) Models(context.Context) []provider.CatalogModel {
+	return []provider.CatalogModel{{ID: "trae/m", Extra: map[string]any{"account_uids": []string{"target"}}}}
+}
+
+func (p *diagnosticProbe) Serve(ctx context.Context, req provider.ServeRequest) (provider.UsageReport, error) {
+	if err := provider.CheckDispatch(ctx, provider.AccountRef{Provider: "trae", LocalID: "target"}, "trae/m"); err != nil {
+		return provider.UsageReport{}, err
+	}
+	if p.fault != nil {
+		return provider.UsageReport{Status: "error"}, p.fault
+	}
+	_, err := req.Writer.Write([]byte(p.body))
+	return provider.UsageReport{Status: p.status, AccountUID: "target"}, err
+}
+
+func TestModelAndAccountDiagnosticResults(t *testing.T) {
+	o, _ := newDNSFailoverOrch(t, &failingUpstream{})
+	p := &diagnosticProbe{accountCheckerProbe: newAccountCheckerProbe()}
+	p.name, p.prefix = "trae", "trae/"
+	if err := o.runtimes.Register(p); err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(o)
+	testMu.Lock()
+	old := testLastDone
+	testMu.Unlock()
+	t.Cleanup(func() { testMu.Lock(); testLastDone = old; testMu.Unlock() })
+	upstream := provider.NewAPIError(429, "今日用量已达上限", "rate_limit_exceeded")
+	upstream.Body["error"].(map[string]any)["code"] = int64(4011)
+	upstream.RetryAfter = 120
+	cooldown := provider.NewAPIError(429, "账号正在网关冷却", "account_cooldown")
+	cooldown.RetryAfter = 21
+	selection := provider.NewAPIError(503, "暂无可用账号", "account_unavailable")
+	selection.Body["error"].(map[string]any)["source"] = "gateway_selection"
+	for _, tc := range []struct {
+		name, body, message, source, retry string
+		fault                              *provider.APIError
+	}{
+		{"ok", `{"choices":[{"finish_reason":"stop","message":{"content":"OK"}}]}`, "", "", "", nil},
+		{"thinking", `{"choices":[{"finish_reason":"stop","message":{"reasoning_content":"private"}}]}`, "仅返回思考", "", "", nil},
+		{"length", `{"choices":[{"finish_reason":"length","message":{"content":"part"}}]}`, "预算耗尽", "", "", nil},
+		{"filtered", `{"choices":[{"finish_reason":"content-filter","message":{"content":"part"}}]}`, "未正常结束", "", "", nil},
+		{"failed", `{"choices":[{"finish_reason":"failed","message":{"content":"part"}}]}`, "未正常结束", "", "", nil},
+		{"4011", "", "今日用量", "upstream", "120", upstream},
+		{"cooldown", "", "网关冷却", "gateway_cooldown", "21", cooldown},
+		{"selection", "", "暂无可用账号", "gateway_selection", "", selection},
+	} {
+		p.body, p.fault, p.status = tc.body, tc.fault, "ok"
+		if tc.name == "length" {
+			p.status = "incomplete"
+		}
+		for _, pinned := range []bool{false, true} {
+			testMu.Lock()
+			testLastDone = time.Time{}
+			testMu.Unlock()
+			req := httptest.NewRequest("POST", "/admin/models/test", strings.NewReader(`{"model":"trae/m"}`))
+			w := httptest.NewRecorder()
+			if pinned {
+				req.SetPathValue("name", "trae")
+				req.SetPathValue("id", "target")
+				s.adminAccountTest(w, req)
+			} else {
+				s.adminModelTest(w, req)
+			}
+			var result map[string]any
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil {
+				t.Fatalf("%s pinned=%t HTTP %d %s", tc.name, pinned, w.Code, w.Body)
+			}
+			pass := result["ok"] == true || result["status"] == "valid"
+			if pass != (tc.name == "ok") || !strings.Contains(w.Body.String(), tc.message) || strings.Contains(w.Body.String(), "private") || strOr(result["source"], "") != tc.source || strOr(result["retry_after"], "") != tc.retry || strings.Contains(w.Body.String(), "4011") != (tc.name == "4011") {
+				t.Errorf("%s pinned=%t result=%s", tc.name, pinned, w.Body)
+			}
+		}
+	}
+}
+
 func TestAccountCheckScheduleCanBeDisabled(t *testing.T) {
 	p := newAccountCheckerProbe()
 	o := &Orchestrator{runtimes: provider.NewRegistry()}

@@ -272,6 +272,21 @@ func TranscodeStreamWithRewrite(ctx context.Context, w http.ResponseWriter, read
 		}
 		return emitter.usage, emitter.usageReported, readErr
 	}
+	if termination == streamOpen && parser.confirmedChatFinish(emitter.usage.FinishReason) {
+		if parser.rewrite != nil {
+			if err := parser.rewrite(nil); err != nil {
+				termination = streamErrorTermination
+				if emitErr := emitter.Emit(bridgeStreamEvent{Kind: "error", Error: err.Error(), ErrorType: "upstream_error"}); emitErr != nil {
+					return emitter.usage, emitter.usageReported, emitErr
+				}
+				return emitter.usage, emitter.usageReported, errStreamUpstreamFailure
+			}
+		}
+		if err := emitter.Emit(bridgeStreamEvent{Kind: "done"}); err != nil {
+			return emitter.usage, emitter.usageReported, err
+		}
+		return emitter.usage, emitter.usageReported, nil
+	}
 	if termination == streamNormalTermination {
 		return emitter.usage, emitter.usageReported, nil
 	}
@@ -415,7 +430,9 @@ func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 			}
 		}
 		if readErr != nil {
-			if !errors.Is(readErr, io.EOF) {
+			if readErr == io.EOF && protocol == Chat && !ClientCanceled(ctx, nil) && observer.ParseError() == nil {
+				copyErr = observer.finishChatRelay()
+			} else if !errors.Is(readErr, io.EOF) {
 				copyErr = readErr
 			}
 			break
@@ -464,6 +481,18 @@ func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 		return usage, observer.Reported(), err
 	}
 	return usage, observer.Reported(), cause
+}
+
+func (observer *streamUsageObserver) finishChatRelay() error {
+	tail := bytes.TrimSpace(observer.buffer)
+	if !bytes.Equal(tail, []byte("data: [DONE]")) {
+		if len(tail) != 0 || !observer.parser.confirmedChatFinish(observer.usage.FinishReason) {
+			return errSSEUnexpectedEOF
+		}
+	}
+	observer.buffer, observer.scan = nil, 0
+	_, err := observer.Write([]byte("data: [DONE]\n\n"))
+	return err
 }
 
 func replaceSSEData(frame, payload []byte) []byte {

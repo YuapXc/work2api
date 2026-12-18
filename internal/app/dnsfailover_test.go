@@ -1387,6 +1387,7 @@ func TestWorkBuddyPreambleFailover(t *testing.T) {
 }
 func TestWorkBuddyStartedModelFaultDoesNotReplayOrCoolAccount(t *testing.T) {
 	for _, fault := range []*upstream.UpstreamError{
+		{StatusCode: 400, Raw: []byte(`{"code":11102}`)},
 		{StatusCode: 500, Raw: []byte(`{"code":11134}`)},
 		{StatusCode: 429, Raw: []byte(`{"code":6004,"msg":"switch models"}`)},
 	} {

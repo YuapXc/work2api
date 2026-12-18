@@ -72,7 +72,7 @@ func retryAfter(value string, now time.Time) time.Duration {
 
 // Return a useful classification and numeric code, without echoing an upstream
 // body that may contain credentials, signed links, or fragments of user input.
-func rejectionError(kind upstream.ErrKind, status int, code int64) error {
+func rejectionError(kind upstream.ErrKind, status int, code int64) *provider.APIError {
 	message, errorType := "Trae 上游拒绝请求", "upstream_error"
 	switch kind {
 	case upstream.ErrContextWindow:
@@ -87,6 +87,9 @@ func rejectionError(kind upstream.ErrKind, status int, code int64) error {
 		status, message, errorType = 429, "Trae 账号的积分或模型配额不足，请等待额度恢复或使用其他有权账号", "quota_exceeded"
 	case upstream.ErrSoftRate:
 		status, message, errorType = 429, "Trae 上游限流，请稍后重试", "rate_limit_exceeded"
+		if code == 4011 {
+			message = "Trae 提示 AI 问答今日用量已达上限，可次日再试。若同账号在官方 IDE 中仍可调用，可在网关重新授权后用同一模型复测一次"
+		}
 	case upstream.ErrSessionDead:
 		status, message, errorType = 503, "Trae 账号授权已失效，自动刷新未恢复，请重新授权", "account_unavailable"
 	case upstream.ErrServer:
@@ -99,15 +102,16 @@ func rejectionError(kind upstream.ErrKind, status int, code int64) error {
 		message += fmt.Sprintf("（上游 code=%d）", code)
 	}
 	e := provider.NewAPIError(status, message, errorType)
-	if kind == upstream.ErrModelPlan || kind == upstream.ErrModelUnavailable || code == 4011 {
+	if kind == upstream.ErrModelPlan || kind == upstream.ErrModelUnavailable || kind == upstream.ErrSoftRate && code == 4011 {
 		e.Body["error"].(map[string]any)["code"] = code
 	}
 	return e
 }
 
 type rateAsk struct {
-	at   time.Time
-	idle time.Duration
+	identity *auth.Auth
+	at       time.Time
+	idle     time.Duration
 }
 
 func (r *Runtime) rateAsked(id string, identity *auth.Auth) rateAsk {
@@ -117,8 +121,8 @@ func (r *Runtime) rateAsked(id string, identity *auth.Auth) rateAsk {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
-	if a := r.accounts[id]; a != nil {
-		ask := rateAsk{at: now}
+	if a := r.accounts[id]; a != nil && a.Identities[identity.Variant] == identity {
+		ask := rateAsk{at: now, identity: identity}
 		if !a.AskedAt.IsZero() {
 			ask.idle = now.Sub(a.AskedAt)
 		}
@@ -128,32 +132,39 @@ func (r *Runtime) rateAsked(id string, identity *auth.Auth) rateAsk {
 	return rateAsk{}
 }
 
-func (r *Runtime) rateRejection(id string, code int64, ask rateAsk, rejection error, delay time.Duration) (error, time.Duration) {
-	if code != 4011 || ask.at.IsZero() {
+func (r *Runtime) classifyRejection(id string, kind upstream.ErrKind, status int, code int64, ask rateAsk, headers http.Header) (error, time.Duration) {
+	rejection := rejectionError(kind, status, code)
+	if kind != upstream.ErrSoftRate {
+		return rejection, 0
+	}
+	delay := retryAfter(headers.Get("Retry-After"), time.Now())
+	if delay == 0 {
+		delay = time.Minute
+	}
+	if code != 4011 || ask.identity == nil {
 		return rejection, delay
 	}
 	r.mu.Lock()
 	a := r.accounts[id]
 	long := false
-	if a != nil {
+	if a != nil && a.Identities[ask.identity.Variant] == ask.identity {
 		if a.RateSince.IsZero() {
 			a.RateSince, a.RateIdle = ask.at, ask.idle
 		}
 		long = time.Since(a.RateSince) >= 30*time.Minute || a.RateIdle >= 30*time.Minute
 	}
 	r.mu.Unlock()
-	if !long {
-		return rejection, delay
+	if long {
+		detail := rejection.Body["error"].(map[string]any)
+		detail["message"] = detail["message"].(string) + "。该账号已持续受限或在长时间空闲后仍受限"
 	}
-	e := provider.NewAPIError(429, "Trae 国内账号持续返回 code=4011，已不是短暂限流；可先使用官方客户端或其他有权账号。重新登录未必能恢复", "rate_limit_exceeded")
-	e.Body["error"].(map[string]any)["code"] = int64(4011)
-	if r.db != nil {
+	if long && r.db != nil {
 		settings, err := r.db.GetSettings()
 		if err == nil && settings["trae_long_rate_cooldown"] == "1" {
 			delay = max(delay, 30*time.Minute)
 		}
 	}
-	return e, delay
+	return rejection, delay
 }
 
 func (r *Runtime) rateAnswered(id string, identity *auth.Auth) {
@@ -162,7 +173,7 @@ func (r *Runtime) rateAnswered(id string, identity *auth.Auth) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if a := r.accounts[id]; a != nil {
+	if a := r.accounts[id]; a != nil && a.Identities[identity.Variant] == identity {
 		a.RateSince, a.RateIdle = time.Time{}, 0
 	}
 }
@@ -250,14 +261,14 @@ func (r *Runtime) modelIdentityAvailableLocked(a *accountState, identity *auth.A
 	return r.identityAvailableLocked(identity) && !time.Now().Before(a.ModelCooldowns[identity][strings.ToLower(model)])
 }
 func (r *Runtime) coolRejection(id, model string, identity *auth.Auth, kind upstream.ErrKind, delay time.Duration) {
-	if kind != upstream.ErrModelPlan {
-		r.coolWithDelay(id, kind, delay)
-		return
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	a := r.accounts[id]
 	if a == nil || a.Identities[identity.Variant] != identity {
+		return
+	}
+	if kind != upstream.ErrModelPlan {
+		a.coolLocked(kind, delay)
 		return
 	}
 	if a.ModelCooldowns == nil {

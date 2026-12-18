@@ -13,6 +13,16 @@ func maintenanceIdentity(s *Session) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// The retired manager's file may already contain the replacement credentials.
+func (m *Manager) CachedMaintenanceIdentity() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cached == nil {
+		return ""
+	}
+	return maintenanceIdentity(m.cached)
+}
+
 func (m *Manager) BindMaintenance(g *provider.MaintenanceGuard, key string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -35,7 +45,10 @@ func (m *Manager) AuthorizationInvalid() bool {
 		}
 	}
 	invalid := func(s *Session) bool {
-		return encryptedToken(s.Auth) || m.authGuard != nil && m.authGuard.State(m.authKey, maintenanceIdentity(s)).NeedsLogin
+		if encryptedToken(s.Auth) || m.revokedIdentity != "" {
+			return true
+		}
+		return m.authGuard != nil && m.authGuard.State(m.authKey, maintenanceIdentity(s)).NeedsLogin
 	}
 	if !invalid(s) {
 		return false

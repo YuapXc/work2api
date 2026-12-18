@@ -8,13 +8,16 @@ import (
 // AccountCheck is an observation, never authority. Status valid applies only to
 // Scope; a read-only check cannot prove model inference or remove an auth block.
 type AccountCheck struct {
-	Status    string `json:"status"`
-	Scope     string `json:"scope"`
-	Message   string `json:"message"`
-	CheckedAt int64  `json:"checked_at"`
-	ExpiresAt int64  `json:"expires_at"`
-	LatencyMS int64  `json:"latency_ms"`
-	Model     string `json:"model,omitempty"`
+	Code       string `json:"code,omitempty"`
+	Source     string `json:"source,omitempty"`
+	RetryAfter string `json:"retry_after,omitempty"`
+	Status     string `json:"status"`
+	Scope      string `json:"scope"`
+	Message    string `json:"message"`
+	CheckedAt  int64  `json:"checked_at"`
+	ExpiresAt  int64  `json:"expires_at"`
+	LatencyMS  int64  `json:"latency_ms"`
+	Model      string `json:"model,omitempty"`
 }
 type AccountChecker interface {
 	CheckAccountIDs() []string

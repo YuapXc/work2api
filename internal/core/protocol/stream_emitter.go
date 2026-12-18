@@ -55,6 +55,23 @@ type chatFrameWriter struct {
 	tool    [1]chatToolFragment
 }
 
+type responseDeltaFrame struct {
+	ContentIndex   *int   `json:"content_index,omitempty"`
+	Delta          string `json:"delta"`
+	ItemID         string `json:"item_id"`
+	OutputIndex    int    `json:"output_index"`
+	SequenceNumber int    `json:"sequence_number"`
+	SummaryIndex   *int   `json:"summary_index,omitempty"`
+	Type           string `json:"type"`
+}
+
+type responseFrameWriter struct {
+	buf     bytes.Buffer
+	encoder *json.Encoder
+	frame   responseDeltaFrame
+	zero    int
+}
+
 func (e *bridgeStreamEmitter) emitFragment(delta chatFragment, tool *bridgeStreamTool, arg string) error {
 	if e.fragment == nil {
 		f := &chatFrameWriter{frame: chatFrame{Created: e.created, ID: asPrefix(e.id, "chatcmpl"), Model: e.model, Object: "chat.completion.chunk"}}
@@ -91,6 +108,7 @@ func (e *bridgeStreamEmitter) emitFragment(delta chatFragment, tool *bridgeStrea
 
 type bridgeStreamEmitter struct {
 	fragment           *chatFrameWriter
+	responseFragment   *responseFrameWriter
 	reasoningNative    map[string]any
 	reasoningSource    Protocol
 	reasoningSignature strings.Builder
@@ -434,7 +452,7 @@ func (emitter *bridgeStreamEmitter) emitText(delta string) error {
 				return err
 			}
 		}
-		return emitter.sse("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "delta": delta, "item_id": emitter.textItemID, "output_index": emitter.textOutput, "content_index": 0, "sequence_number": emitter.nextSequence()})
+		return emitter.responseDelta("response.output_text.delta", emitter.textItemID, emitter.textOutput, delta)
 	}
 	return nil
 }
@@ -453,7 +471,7 @@ func (emitter *bridgeStreamEmitter) emitReasoning(delta string) error {
 			"delta": map[string]any{"type": "thinking_delta", "thinking": delta},
 		})
 	case Responses:
-		return emitter.sse("response.reasoning_summary_text.delta", map[string]any{"type": "response.reasoning_summary_text.delta", "delta": delta, "item_id": emitter.reasoningItemID, "output_index": emitter.reasoningOutput, "summary_index": 0, "sequence_number": emitter.nextSequence()})
+		return emitter.responseDelta("response.reasoning_summary_text.delta", emitter.reasoningItemID, emitter.reasoningOutput, delta)
 	}
 	return nil
 }
@@ -595,7 +613,7 @@ func (emitter *bridgeStreamEmitter) emitToolDelta(tool *bridgeStreamTool, delta 
 	case Chat:
 		return emitter.emitFragment(chatFragment{}, tool, delta)
 	case Responses:
-		return emitter.sse("response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "delta": delta, "item_id": tool.ItemID, "output_index": tool.Index, "sequence_number": emitter.nextSequence()})
+		return emitter.responseDelta("response.function_call_arguments.delta", tool.ItemID, tool.Index, delta)
 	case Anthropic:
 		return emitter.sse("content_block_delta", map[string]any{"type": "content_block_delta", "index": tool.AnthropicIndex, "delta": map[string]any{"type": "input_json_delta", "partial_json": delta}})
 	}
@@ -800,6 +818,42 @@ func (emitter *bridgeStreamEmitter) sse(eventName string, value any) error {
 		return err
 	}
 	return emitter.rawSSE(eventName, string(data))
+}
+
+func (emitter *bridgeStreamEmitter) responseDelta(eventName, itemID string, index int, delta string) error {
+	if emitter.responseFragment == nil {
+		f := &responseFrameWriter{}
+		f.encoder = json.NewEncoder(&f.buf)
+		emitter.responseFragment = f
+	}
+	f := emitter.responseFragment
+	f.frame = responseDeltaFrame{Type: eventName, ItemID: itemID, Delta: delta, OutputIndex: index, SequenceNumber: emitter.nextSequence()}
+	switch eventName {
+	case "response.output_text.delta":
+		f.frame.ContentIndex = &f.zero
+	case "response.reasoning_summary_text.delta":
+		f.frame.SummaryIndex = &f.zero
+	}
+	f.buf.Reset()
+	f.buf.WriteString("event: ")
+	f.buf.WriteString(eventName)
+	f.buf.WriteString("\ndata: ")
+	err := f.encoder.Encode(&f.frame)
+	f.frame = responseDeltaFrame{}
+	if err != nil {
+		return err
+	}
+	f.buf.WriteByte('\n')
+	if _, err := emitter.w.Write(f.buf.Bytes()); err != nil {
+		return downstreamStreamError{err}
+	}
+	if f.buf.Cap() > 64<<10 {
+		emitter.responseFragment = nil
+	}
+	if err := emitter.flush(); err != nil {
+		return downstreamStreamError{err}
+	}
+	return nil
 }
 
 func (emitter *bridgeStreamEmitter) rawSSE(eventName, data string) error {

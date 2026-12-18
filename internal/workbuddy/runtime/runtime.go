@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"work2api/internal/config"
@@ -161,7 +162,7 @@ func (r *Runtime) SetManager(uid string, mgr *credentials.Manager) {
 		mgr.BindMaintenance(r.billingGuard(), uid)
 	}
 	r.ManagerMu.Lock()
-	defer r.ManagerMu.Unlock()
+	previous := r.Managers[uid]
 	if mgr == nil {
 		delete(r.Managers, uid)
 	} else {
@@ -169,6 +170,27 @@ func (r *Runtime) SetManager(uid string, mgr *credentials.Manager) {
 			r.Managers = map[string]*credentials.Manager{}
 		}
 		r.Managers[uid] = mgr
+	}
+	r.ManagerMu.Unlock()
+	if previous == nil || mgr == nil || previous == mgr {
+		return
+	}
+	before := previous.CachedMaintenanceIdentity()
+	after, err := mgr.MaintenanceIdentity()
+	if err != nil || before == "" || before == after {
+		return
+	}
+	r.CooldownMu.Lock()
+	for key, entry := range r.Cooldowns {
+		if entry.Reason == modelBlockedReason && strings.HasPrefix(key, uid+"|") {
+			delete(r.Cooldowns, key)
+		}
+	}
+	r.CooldownMu.Unlock()
+	if r.db != nil {
+		if err := r.db.ClearModelCooldownsByReason(uid, modelBlockedReason); err != nil {
+			log.Printf("WorkBuddy 重新授权后清除模型不可用记录失败: %v", err)
+		}
 	}
 }
 

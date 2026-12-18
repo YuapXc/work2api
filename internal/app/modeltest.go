@@ -32,6 +32,39 @@ const (
 	testTimeout     = 90 * time.Second
 )
 
+type testChoice struct {
+	Finish  string `json:"finish_reason"`
+	Message struct {
+		Content       string `json:"content"`
+		Reasoning     string `json:"reasoning_content"`
+		ReasoningAlt  string `json:"reasoning"`
+		ReasoningText string `json:"reasoning_text"`
+	} `json:"message"`
+}
+
+type testResponse struct {
+	Error   any            `json:"error"`
+	Choices []testChoice   `json:"choices"`
+	Usage   map[string]any `json:"usage"`
+}
+
+func (c testChoice) warning() string {
+	switch strings.ToLower(strings.TrimSpace(c.Finish)) {
+	case "length":
+		return "模型已响应，但测试输出预算耗尽"
+	case "content_filter", "content-filter", "error", "failed", "failure", "network_error", "server_error":
+		return "模型测试未正常结束（" + c.Finish + "）"
+	}
+	m := c.Message
+	if strings.TrimSpace(m.Content) != "" {
+		return ""
+	}
+	if strings.TrimSpace(m.Reasoning) != "" || strings.TrimSpace(m.ReasoningAlt) != "" || strings.TrimSpace(m.ReasoningText) != "" {
+		return "模型仅返回思考，未确认正文生成"
+	}
+	return "模型返回空回复，未确认正文生成"
+}
+
 func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Model  string `json:"model"`
@@ -58,13 +91,13 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 	testMu.Lock()
 	if testRunning {
 		testMu.Unlock()
-		writeJSON(w, 429, errBody(429, "已有测试在进行，请稍候", "rate_limit_error").Body)
+		writeJSON(w, 429, errBody(429, "已有测试在进行，请稍候", "diagnostic_busy").Body)
 		return
 	}
 	if since := time.Since(testLastDone); since < testMinInterval {
 		wait := int((testMinInterval - since).Seconds()) + 1
 		testMu.Unlock()
-		writeJSON(w, 429, errBody(429, fmt.Sprintf("测试过于频繁，请 %d 秒后再试", wait), "rate_limit_error").Body)
+		writeJSON(w, 429, errBody(429, fmt.Sprintf("测试过于频繁，请 %d 秒后再试", wait), "diagnostic_busy").Body)
 		return
 	}
 	testRunning = true
@@ -110,7 +143,7 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 	}
 	latency := time.Since(t0).Milliseconds()
 
-	var payload map[string]any
+	var payload testResponse
 	parseOK := json.Unmarshal(rec.Body.Bytes(), &payload) == nil
 
 	resp := map[string]any{
@@ -127,62 +160,61 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 	if rec.Code >= 400 {
 		msg := ""
 		if parseOK {
-			if e, ok := payload["error"].(map[string]any); ok {
+			if e, ok := payload.Error.(map[string]any); ok {
 				msg, _ = e["message"].(string)
+				resp["error_type"] = e["type"]
+				if code := e["code"]; code != nil {
+					resp["code"] = code
+				}
+				if rec.Code == 429 && e["code"] == float64(4011) {
+					resp["source"] = "upstream"
+				} else if e["type"] == "account_cooldown" {
+					resp["source"] = "gateway_cooldown"
+				} else if e["source"] == "gateway_selection" {
+					resp["source"] = "gateway_selection"
+				}
 			}
 		}
 		if msg == "" {
 			msg = fmt.Sprintf("HTTP %d", rec.Code)
+		}
+		if retry := rec.Header().Get("Retry-After"); retry != "" {
+			resp["retry_after"] = retry
+			msg += "（Retry-After: " + retry + "）"
 		}
 		resp["status"] = rec.Code
 		resp["error"] = msg
 		writeJSON(w, 200, resp)
 		return
 	}
-	if parseOK && payload["error"] != nil {
-		if e, ok := payload["error"].(map[string]any); ok {
+	if parseOK && payload.Error != nil {
+		if e, ok := payload.Error.(map[string]any); ok {
 			resp["error"], _ = e["message"].(string)
 		} else {
-			resp["error"] = fmt.Sprintf("%v", payload["error"])
+			resp["error"] = fmt.Sprintf("%v", payload.Error)
 		}
 		writeJSON(w, 200, resp)
 		return
 	}
 
-	choices, validChoices := payload["choices"].([]any)
-	if !parseOK || !validChoices || len(choices) == 0 {
+	if !parseOK || len(payload.Choices) == 0 {
 		resp["error"] = "上游未返回有效的模型响应"
 		writeJSON(w, 200, resp)
 		return
 	}
-	content := ""
-	finish := ""
-	var usage map[string]any
-	if parseOK {
-		if choices, ok := payload["choices"].([]any); ok && len(choices) > 0 {
-			if c, ok := choices[0].(map[string]any); ok {
-				finish, _ = c["finish_reason"].(string)
-				if m, ok := c["message"].(map[string]any); ok {
-					if ct, ok := m["content"].(string); ok {
-						content = ct
-					}
-				}
-			}
-		}
-		if u, ok := payload["usage"].(map[string]any); ok {
-			usage = u
-		}
+	choice := payload.Choices[0]
+	resp["finish_reason"] = choice.Finish
+	resp["usage"] = payload.Usage
+	if message := choice.warning(); message != "" {
+		resp["error"] = message
+		writeJSON(w, 200, resp)
+		return
 	}
-	content = strings.TrimSpace(content)
-	if content == "" {
-		content = "(空回复)"
-	}
+	content := strings.TrimSpace(choice.Message.Content)
 	if chars := []rune(content); len(chars) > 200 {
 		content = string(chars[:200])
 	}
 	resp["ok"] = true
 	resp["content"] = content
-	resp["finish_reason"] = finish
-	resp["usage"] = usage
 	writeJSON(w, 200, resp)
 }

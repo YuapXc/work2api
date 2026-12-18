@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"context"
 	"unicode/utf8"
@@ -2442,6 +2443,195 @@ func BenchmarkChatFragment(b *testing.B) {
 				} else {
 					e.emitText("hello 世界")
 				}
+			}
+		})
+	}
+}
+
+func BenchmarkResponsesDeltaMapEncoding(b *testing.B) {
+	e := newBridgeStreamEmitter(io.Discard, httptest.NewRecorder(), Responses, "model")
+	e.id = "resp_test"
+	e.textItemID = "msg_test"
+	e.w = io.Discard
+	e.flush = func() error { return nil }
+	text := "partial output 世界"
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := e.sse("response.output_text.delta", map[string]any{
+			"type": "response.output_text.delta", "delta": text, "item_id": e.textItemID,
+			"output_index": 0, "content_index": 0, "sequence_number": e.nextSequence(),
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkResponsesDeltaTypedEncoding(b *testing.B) {
+	e := newBridgeStreamEmitter(io.Discard, httptest.NewRecorder(), Responses, "model")
+	e.id = "resp_test"
+	e.textItemID = "msg_test"
+	e.w = io.Discard
+	e.flush = func() error { return nil }
+	text := "partial output 世界"
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := e.responseDelta("response.output_text.delta", e.textItemID, 0, text); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestResponsesDeltaTypedEncodingMatchesMapSemantics(t *testing.T) {
+	w := httptest.NewRecorder()
+	e := newBridgeStreamEmitter(w, w, Responses, "model")
+	e.textOpen, e.textItemID, e.textOutput = true, "msg_test", 3
+	e.reasoningOpen, e.reasoningClosed, e.reasoningItemID, e.reasoningOutput = true, true, "rs_test", 4
+	tool := &bridgeStreamTool{ItemID: "fc_test", Index: 5}
+	seq := 0
+	for _, text := range []string{"plain", "<>&\"\\\n\u2028世界", strings.Repeat("x", 70<<10), "next"} {
+		for _, tc := range []struct {
+			kind, itemID, indexKey string
+			index                  int
+			emit                   func(string) error
+		}{
+			{"response.output_text.delta", "msg_test", "content_index", 3, e.emitText},
+			{"response.reasoning_summary_text.delta", "rs_test", "summary_index", 4, e.emitReasoning},
+			{"response.function_call_arguments.delta", "fc_test", "", 5, func(s string) error { return e.emitToolDelta(tool, s) }},
+		} {
+			w.Body.Reset()
+			w.Flushed = false
+			if err := tc.emit(text); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]any{"type": tc.kind, "delta": text, "item_id": tc.itemID, "output_index": tc.index, "sequence_number": seq}
+			if tc.indexKey != "" {
+				want[tc.indexKey] = 0
+			}
+			data, _ := json.Marshal(want)
+			if !w.Flushed || w.Body.String() != "event: "+tc.kind+"\ndata: "+string(data)+"\n\n" {
+				t.Fatalf("wire mismatch for %s at sequence %d", tc.kind, seq)
+			}
+			if len(text) > 64<<10 && e.responseFragment != nil {
+				t.Fatal("oversized delta buffer retained")
+			}
+			seq++
+		}
+	}
+}
+
+func TestPartialMessagesStreamSignalsInterruption(t *testing.T) {
+	wire := "event: content_block_delta\ndata: " + `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}` + "\n\n"
+	w := httptest.NewRecorder()
+	_, _, err := ForwardStream(t.Context(), w, strings.NewReader(wire), Anthropic, "test")
+	if err == nil || !strings.Contains(w.Body.String(), "partial") || !strings.Contains(w.Body.String(), "event: error") || strings.Contains(w.Body.String(), "message_stop") {
+		t.Fatalf("err=%v body=%s", err, w.Body)
+	}
+}
+
+func TestChatRelayRequiresConfirmedFinishAtEOF(t *testing.T) {
+	text := `data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}` + "\n\n"
+	stop := `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n"
+	usage := `data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}` + "\n\n"
+	for _, tc := range []struct {
+		name, wire string
+		wantOK     bool
+	}{
+		{"complete", text + stop + usage, true},
+		{"crlf", strings.ReplaceAll(text+stop+usage, "\n", "\r\n"), true},
+		{"done-no-delimiter", text + stop + usage + "data: [DONE]", true},
+		{"normal", text + stop + usage + "data: [DONE]\n\n", true},
+		{"partial", text, false},
+		{"usage-only", text + usage, false},
+		{"unfinished-tail", text + stop + usage + `data: {"error":`, false},
+		{"more-text", text + stop + text + usage, false},
+		{"unfinished-choice", text + strings.Replace(text, `"index":0`, `"index":1`, 1) + stop + usage, false},
+		{"refused", text + stop + "data: {\"error\":{\"message\":\"rejected\"}}\n\n", false},
+		{"read-failure", text + stop + usage, false},
+		{"cancel", text + stop + usage, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var reader io.Reader = iotest.OneByteReader(strings.NewReader(tc.wire))
+			if tc.name == "read-failure" {
+				reader = io.MultiReader(reader, iotest.ErrReader(io.ErrUnexpectedEOF))
+			}
+			if tc.name == "cancel" {
+				cancel()
+			}
+			ends := 0
+			w := httptest.NewRecorder()
+			got, known, err := ForwardChatStreamWithRewrite(ctx, w, reader, "model", func(v map[string]any) (bool, error) {
+				if v == nil {
+					ends++
+				}
+				return false, nil
+			})
+			wire := w.Body.String()
+			if (err == nil) != tc.wantOK || tc.wantOK && (!known || got.Input != 3 || got.Output != 1 || got.FinishReason != "stop" || strings.Contains(wire, `"error"`) || strings.Count(wire, "[DONE]") != 1 || ends != 1) {
+				t.Fatalf("err=%v ends=%d usage=%+v wire=%q", err, ends, got, wire)
+			}
+			if tc.name == "cancel" && strings.Contains(wire, "[DONE]") {
+				t.Fatal("wrote after cancellation")
+			}
+		})
+	}
+}
+
+func TestChatFinishAtEOFIsConsistentAcrossProtocols(t *testing.T) {
+	text := "data: " + `{"choices":[{"index":0,"delta":{"content":"ok"}}]}` + "\n\n"
+	finish := "data: " + `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n"
+	usage := "data: " + `{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}` + "\n\n"
+	valid := text + finish + usage
+	for _, target := range []Protocol{Chat, Anthropic, Responses} {
+		t.Run("transcode/"+string(target), func(t *testing.T) {
+			w := httptest.NewRecorder()
+			got, known, err := TranscodeStream(t.Context(), w, strings.NewReader(valid), Chat, target, "model")
+			if err != nil || !known || got.Input != 3 || got.Output != 1 || got.FinishReason != "stop" {
+				t.Fatalf("transcode: err=%v known=%v usage=%+v", err, known, got)
+			}
+			wire := w.Body.String()
+			switch target {
+			case Chat:
+				if !strings.Contains(wire, "[DONE]") {
+					t.Fatalf("missing Chat terminator: %s", wire)
+				}
+			case Anthropic:
+				if !strings.Contains(wire, "event: message_stop") {
+					t.Fatalf("missing Messages terminator: %s", wire)
+				}
+			case Responses:
+				if !strings.Contains(wire, "response.completed") {
+					t.Fatalf("missing Responses terminator: %s", wire)
+				}
+			}
+		})
+		t.Run("collapse/"+string(target), func(t *testing.T) {
+			body, got, known, err := CollapseChatStreamAs(t.Context(), strings.NewReader(valid), target, "model", nil)
+			if err != nil || !known || got.Input != 3 || got.Output != 1 || got.FinishReason != "stop" {
+				t.Fatalf("collapse: err=%v known=%v usage=%+v", err, known, got)
+			}
+			if !json.Valid(body) || !bytes.Contains(body, []byte(`"ok"`)) {
+				t.Fatalf("invalid collapsed response: %s", body)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		wire string
+	}{
+		{"partial-frame", valid + `data: {"choices":[`},
+		{"content-after-finish", valid + text},
+		{"error-after-finish", valid + "data: {\"error\":{\"message\":\"failed\"}}\n\n"},
+	} {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			if _, _, err := TranscodeStream(t.Context(), w, strings.NewReader(tc.wire), Chat, Responses, "model"); err == nil {
+				t.Fatal("transcode accepted an incomplete or failed stream")
+			}
+			if _, _, _, err := CollapseChatStreamAs(t.Context(), strings.NewReader(tc.wire), Responses, "model", nil); err == nil {
+				t.Fatal("collapse accepted an incomplete or failed stream")
 			}
 		})
 	}

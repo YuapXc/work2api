@@ -663,6 +663,13 @@ func (d *DB) SetModelCooldown(accountUID, model string, until float64, reason st
 	return err
 }
 
+func (d *DB) ClearModelCooldownsByReason(accountUID, reason string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, err := d.db.Exec("DELETE FROM model_cooldowns WHERE account_uid=? AND reason=?", accountUID, reason)
+	return err
+}
+
 // ActiveModelCooldowns purges expired rows and returns those still in effect.
 func (d *DB) ActiveModelCooldowns(now float64) ([]map[string]any, error) {
 	if now == 0 {

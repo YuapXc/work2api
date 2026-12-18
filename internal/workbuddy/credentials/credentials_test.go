@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -129,6 +130,55 @@ func TestRevokedRefreshTokenIsNotUsedAgain(t *testing.T) {
 	}
 	if attempts.Load() != 1 {
 		t.Fatalf("revoked refresh repeated: %d", attempts.Load())
+	}
+	marker, err := os.ReadFile(m.RevocationPath())
+	var saved revokedMarker
+	if err != nil || json.Unmarshal(marker, &saved) != nil || saved.FirstAt.IsZero() || strings.Contains(string(marker), "refresh-1") || strings.Contains(string(marker), `"old"`) {
+		t.Fatalf("invalid revocation marker: %v", err)
+	}
+	mode, err := os.Stat(m.RevocationPath())
+	if err != nil || runtime.GOOS != "windows" && mode.Mode().Perm() != 0600 {
+		t.Fatalf("unsafe revocation marker mode: %v %v", mode, err)
+	}
+	restarted := NewManager(path)
+	restarted.client = m.client
+	if !restarted.AuthorizationInvalid() {
+		t.Fatal("revoked credential eligible for selection after restart")
+	}
+	if _, err := restarted.GetChatHeadersContext(t.Context()); !errors.Is(err, ErrLoginRequired) || attempts.Load() != 1 {
+		t.Fatalf("restart resent revoked credential: %v attempts=%d", err, attempts.Load())
+	}
+	old, _ := restarted.RawSession()
+	writeTestCredential(t, path, "reauthorized")
+	updated := time.Now().Add(time.Second)
+	if err := os.Chtimes(path, updated, updated); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.AuthorizationInvalid() {
+		t.Fatal("reauthorized account still ineligible")
+	}
+	m.rememberRevoked(old)
+	if _, err := os.Stat(m.RevocationPath()); !os.IsNotExist(err) {
+		t.Fatalf("old refusal replaced reauthorization: %v", err)
+	}
+	restarted.client = &http.Client{Transport: refreshTransport(func(req *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		return refreshResponse(req, `{"code":0,"data":{"accessToken":"new-access","refreshToken":"new-refresh","expiresIn":3600,"domain":"www.workbuddy.cn"}}`), nil
+	})}
+	if _, err := restarted.GetChatHeadersContext(t.Context()); err != nil || attempts.Load() != 2 {
+		t.Fatalf("replacement credential remained blocked: %v attempts=%d", err, attempts.Load())
+	}
+	current, _ := restarted.RawSession()
+	restarted.rememberRevoked(current)
+	if _, err := os.Stat(restarted.RevocationPath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.Retire(true); err != nil {
+		t.Fatal(err)
+	}
+	restarted.rememberRevoked(current)
+	if _, err := os.Stat(restarted.RevocationPath()); !os.IsNotExist(err) {
+		t.Fatalf("retired account retained a revocation marker: %v", err)
 	}
 }
 

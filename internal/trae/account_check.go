@@ -2,7 +2,7 @@ package trae
 
 import (
 	"context"
-	"strings"
+	"crypto/rand"
 	"time"
 	"work2api/internal/core/provider"
 )
@@ -20,20 +20,17 @@ func (r *Runtime) CheckAccountIdentity(id string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	a := r.accounts[id]
-	if a == nil {
+	if a == nil || len(a.Identities) == 0 {
 		return ""
 	}
-	parts := []string{}
-	for _, p := range []string{"cn", "solo"} {
-		if identity := a.Identities[p]; identity != nil {
-			fp, ready := identity.TryMaintenanceIdentity()
-			if !ready {
-				return ""
-			}
-			parts = append(parts, fp)
-		}
+	// Token renewal keeps this registration. Re-import replaces the account state.
+	if a.checkID == "" {
+		a.checkID = rand.Text()
 	}
-	return strings.Join(parts, ":")
+	if !a.Enabled {
+		return a.checkID + ":disabled"
+	}
+	return a.checkID
 }
 func (r *Runtime) CheckAccount(ctx context.Context, id string, force bool) provider.AccountCheck {
 	r.authGuard()

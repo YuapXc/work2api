@@ -115,7 +115,7 @@ func (r *Runtime) StateSources() []provider.StateSource {
 	defer r.ManagerMu.RUnlock()
 	for _, m := range r.Managers {
 		if m != nil {
-			out = append(out, provider.StateSource{Path: m.Path()})
+			out = append(out, provider.StateSource{Path: m.Path()}, provider.StateSource{Path: m.RevocationPath()})
 		}
 	}
 	return out

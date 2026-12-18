@@ -24,6 +24,7 @@ import (
 )
 
 type accountState struct {
+	checkID                  string
 	ModelCooldowns           map[*auth.Auth]map[string]time.Time
 	Auth                     *auth.Auth
 	Identities               map[string]*auth.Auth
@@ -642,7 +643,11 @@ func (r *Runtime) change(id string, fields map[string]any, apply func(*accountSt
 	return nil
 }
 func (r *Runtime) SetAccountEnabled(id string, enabled bool) error {
-	return r.change(id, map[string]any{"enabled": enabled}, func(a *accountState) { a.Enabled = enabled })
+	return r.change(id, map[string]any{"enabled": enabled}, func(a *accountState) {
+		if a.Enabled != enabled {
+			a.Enabled, a.checkID = enabled, ""
+		}
+	})
 }
 func (r *Runtime) RenameAccount(id, name string) error {
 	if len([]rune(name)) > 64 {
@@ -861,32 +866,49 @@ func (a *accountState) quotaDomain() (string, string) {
 	}
 }
 
+func accountInScope(caller provider.Caller, id string, excluded map[string]bool) bool {
+	if caller.TestAccount != "" {
+		return id == caller.TestAccount && caller.AccountScope[id]
+	}
+	if caller.UserID > 0 {
+		return caller.AccountScope[id]
+	}
+	return !excluded[id]
+}
+
 func (r *Runtime) selectAccountFor(req provider.ServeRequest, model, session string, tried, busy map[string]bool, image bool) (string, error) {
-	excluded, err := r.db.PrivatePoolExcludedUIDs()
-	if err != nil {
-		return "", err
+	var excluded map[string]bool
+	if req.Caller.UserID <= 0 && req.Caller.TestAccount == "" {
+		var err error
+		excluded, err = r.db.PrivatePoolExcludedUIDs()
+		if err != nil {
+			return "", err
+		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	choices := []provider.Candidate{}
 	waiting := false
+	var coolingUntil time.Time
 	modelBlocked := false
 	now := time.Now()
 	nowFloat := float64(now.UnixNano()) / 1e9
 	for id, a := range r.accounts {
-		if !a.Enabled || tried[id] || now.Before(a.Cooldown) {
+		if !a.Enabled || tried[id] || !accountInScope(req.Caller, id, excluded) {
 			continue
 		}
-		if req.Caller.UserID > 0 || req.Caller.TestAccount != "" {
-			if !req.Caller.AccountScope[id] {
-				continue
-			}
-		} else if excluded[id] {
+		if now.Before(a.Cooldown) && req.AppName != "model-test" && req.Caller.TestAccount == "" {
 			continue
 		}
 		if identity, _ := a.modelIdentityFor(model, image, func(candidate *auth.Auth) bool { return r.modelIdentityAvailableLocked(a, candidate, model) }); identity == nil {
 			if eligible, _ := a.modelIdentityFor(model, image, r.identityAvailableLocked); eligible != nil {
 				modelBlocked = true
+			}
+			continue
+		}
+		if now.Before(a.Cooldown) {
+			if coolingUntil.IsZero() || a.Cooldown.Before(coolingUntil) {
+				coolingUntil = a.Cooldown
 			}
 			continue
 		}
@@ -924,10 +946,21 @@ func (r *Runtime) selectAccountFor(req provider.ServeRequest, model, session str
 		if waiting {
 			return "", nil
 		}
-		if modelBlocked {
-			return "", provider.NewAPIError(403, "当前账号套餐暂不支持该 Trae 模型，请选择其他模型或有权账号", "model_unavailable")
+		if !coolingUntil.IsZero() {
+			e := provider.NewAPIError(429, "可调用该模型的账号正在网关冷却，本次未发送到 Trae", "account_cooldown")
+			e.RetryAfter = int(math.Ceil(coolingUntil.Sub(now).Seconds()))
+			return "", e
 		}
-		return "", provider.NewAPIError(503, "当前没有可用且有权调用该模型的 Trae 账号", "account_unavailable")
+		var refusal *provider.APIError
+		if modelBlocked {
+			refusal = provider.NewAPIError(403, "当前账号套餐暂不支持该 Trae 模型，请选择其他模型或有权账号", "model_unavailable")
+		} else {
+			refusal = provider.NewAPIError(503, "当前没有可用且有权调用该模型的 Trae 账号", "account_unavailable")
+		}
+		if req.AppName == "model-test" || req.Caller.TestAccount != "" {
+			refusal.Body["error"].(map[string]any)["source"] = "gateway_selection"
+		}
+		return "", refusal
 	}
 	r.accounts[id].LastUsed = nowSec()
 	return id, nil

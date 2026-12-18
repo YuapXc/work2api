@@ -52,7 +52,7 @@ func (r *eventReader) next() (*upstream.SOLOEvent, error) {
 		}
 		if r.event == "" && len(r.data) == 0 && strings.HasPrefix(strings.TrimSpace(line), "{") {
 			if code := upstream.BusinessCode([]byte(line)); code == 4245 || code == 4011 {
-				return nil, &upstream.SOLOStreamError{Code: code}
+				return &upstream.SOLOEvent{Event: "error", ErrorCode: code}, nil
 			}
 		}
 		if strings.HasPrefix(line, "event:") {
@@ -273,7 +273,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 		}
 		if err = r.ensure(ctx, identity); err != nil {
 			if ctx.Err() == nil && attempt < 2 {
-				r.cool(ref.LocalID, upstream.ErrSessionDead)
+				r.coolRejection(ref.LocalID, model, identity, upstream.ErrSessionDead, 0)
 				continue
 			}
 			return report, err
@@ -383,15 +383,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 					continue
 				}
 				log.Printf("trae rejection stage=http model=%q status=%d kind=%s code=%d", model, status, kind, upstream.BusinessCode(errorBody))
-				lastRejection = rejectionError(kind, status, upstream.BusinessCode(errorBody))
-				lastRetryDelay = 0
-				if kind == upstream.ErrSoftRate {
-					lastRetryDelay = retryAfter(headers.Get("Retry-After"), time.Now())
-					if lastRetryDelay == 0 {
-						lastRetryDelay = time.Minute
-					}
-				}
-				lastRejection, lastRetryDelay = r.rateRejection(ref.LocalID, upstream.BusinessCode(errorBody), asked, lastRejection, lastRetryDelay)
+				lastRejection, lastRetryDelay = r.classifyRejection(ref.LocalID, kind, status, upstream.BusinessCode(errorBody), asked, headers)
 				r.coolRejection(ref.LocalID, model, identity, kind, lastRetryDelay)
 				if retryable(kind) && attempt < 2 {
 					continue
@@ -448,12 +440,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				}
 				kind := rejection.Kind()
 				log.Printf("trae rejection stage=first_event model=%q kind=%s code=%d", model, kind, rejection.Code)
-				lastRejection = rejectionError(kind, 0, rejection.Code)
-				lastRetryDelay = 0
-				if kind == upstream.ErrSoftRate {
-					lastRetryDelay = time.Minute
-				}
-				lastRejection, lastRetryDelay = r.rateRejection(ref.LocalID, rejection.Code, asked, lastRejection, lastRetryDelay)
+				lastRejection, lastRetryDelay = r.classifyRejection(ref.LocalID, kind, 0, rejection.Code, asked, headers)
 				r.coolRejection(ref.LocalID, model, identity, kind, lastRetryDelay)
 				if retryable(kind) && attempt < 2 {
 					continue
@@ -497,16 +484,23 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				report.Credits = settlement.settle(ctx, identity, wireSession, usage)
 			}
 		}
+		streaming, _ := req.Payload["stream"].(bool)
 		readerDone := make(chan struct{})
 		go func() {
 			defer close(readerDone)
 			defer stream.Close()
-			pipeWriter.CloseWithError(normalizeStream(pipeWriter, events, first, "trae/"+model, initialUsage, limits["max_tokens"]))
+			readErr := normalizeStream(pipeWriter, events, first, "trae/"+model, initialUsage, limits["max_tokens"])
+			var rejection *provider.APIError
+			if streaming && ctx.Err() == nil && errors.As(readErr, &rejection) {
+				rejection.Body["error"].(map[string]any)["status"] = rejection.Status
+				raw, _ := json.Marshal(rejection.Body)
+				fmt.Fprintf(pipeWriter, "data: %s\n\n", raw)
+			}
+			pipeWriter.CloseWithError(readErr)
 		}()
 		stop := context.AfterFunc(ctx, func() { stream.Close(); pipeReader.CloseWithError(ctx.Err()) })
 		var usage protocol.Usage
 		var known bool
-		streaming, _ := req.Payload["stream"].(bool)
 		if streaming {
 			req.Writer.Header().Set("Content-Type", "text/event-stream")
 			req.Writer.Header().Set("Cache-Control", "no-cache")
@@ -533,28 +527,21 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 	}
 	return report, errors.New("Trae 可用账号已尝试完毕")
 }
-func (r *Runtime) cool(id string, kind upstream.ErrKind) {
-	r.coolWithDelay(id, kind, 0)
-}
-func (r *Runtime) coolWithDelay(id string, kind upstream.ErrKind, delay time.Duration) {
+func (a *accountState) coolLocked(kind upstream.ErrKind, delay time.Duration) {
 	if !retryable(kind) || kind == upstream.ErrModelPlan || kind == upstream.ErrContextWindow {
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if a := r.accounts[id]; a != nil {
-		a.Failures++
-		duration := time.Minute
-		if kind == upstream.ErrPlanLimit {
-			now := time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600))
-			duration = time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location()).Sub(now)
-		}
-		if kind == upstream.ErrSoftRate && delay > 0 {
-			duration = delay
-		}
-		a.Cooldown = time.Now().Add(duration)
-		a.CooldownKind = kind
+	a.Failures++
+	duration := time.Minute
+	if kind == upstream.ErrPlanLimit {
+		now := time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600))
+		duration = time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location()).Sub(now)
 	}
+	if kind == upstream.ErrSoftRate && delay > 0 {
+		duration = delay
+	}
+	a.Cooldown = time.Now().Add(duration)
+	a.CooldownKind = kind
 }
 
 func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent, model string, initialUsage map[string]any, sentLimit ...int) error {
