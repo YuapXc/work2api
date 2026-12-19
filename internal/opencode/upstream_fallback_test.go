@@ -197,6 +197,59 @@ func TestRetiredModelDoesNotDisableAnotherZenLane(t *testing.T) {
 	}
 }
 
+func TestCatalogRetiredModelIsDistinctFromUnknown(t *testing.T) {
+	cat := NewCatalog(TierZen, map[string]string{"retired": "chat", "live": "chat"})
+	cat.ReplaceWithCapabilities([]string{"retired", "live"}, nil, nil, nil, nil)
+	cat.mu.Lock()
+	if cat.modelMeta == nil {
+		cat.modelMeta = make(map[Tier]map[string]Metadata)
+	}
+	if cat.modelMeta[TierZen] == nil {
+		cat.modelMeta[TierZen] = make(map[string]Metadata)
+	}
+	cat.modelMeta[TierZen]["retired"] = Metadata{Deprecated: true}
+	cat.mu.Unlock()
+	if !cat.Retired("retired") {
+		t.Fatal("retired model was not classified")
+	}
+	if cat.Retired("unknown") {
+		t.Fatal("unknown model was classified as retired")
+	}
+	if cat.Retired("live") {
+		t.Fatal("supported model was classified as retired")
+	}
+}
+
+func TestServeReportsRetiredModelAsGone(t *testing.T) {
+	cat := NewCatalog(TierZen, map[string]string{"retired": "chat"})
+	cat.ReplaceWithCapabilities([]string{"retired"}, nil, nil, nil, nil)
+	cat.mu.Lock()
+	if cat.modelMeta == nil {
+		cat.modelMeta = make(map[Tier]map[string]Metadata)
+	}
+	if cat.modelMeta[TierZen] == nil {
+		cat.modelMeta[TierZen] = make(map[string]Metadata)
+	}
+	cat.modelMeta[TierZen]["retired"] = Metadata{Deprecated: true}
+	cat.mu.Unlock()
+	rt := &Runtime{
+		ready:    true,
+		catalog:  cat,
+		zenNodes: &nodePool{},
+		goNodes:  &nodePool{},
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	w := httptest.NewRecorder()
+	report, err := rt.Serve(t.Context(), provider.ServeRequest{
+		Protocol: provider.ProtocolChat,
+		Writer:   w,
+		Payload:  map[string]any{"model": "opencode/retired", "messages": []any{}},
+	})
+	if err != nil || report.Status != "error" || w.Code != http.StatusGone || !strings.Contains(w.Body.String(), "model_not_found") {
+		t.Fatalf("retired model response: status=%d report=%+v err=%v body=%s", w.Code, report, err, w.Body.String())
+	}
+}
+
 func TestGoKeyOffersOnlyZenFreeTextViaOfficialTransport(t *testing.T) {
 	prices, err := decodeModelsDev([]byte(`{"opencode":{"models":{"messages-free":{"cost":{"input":0,"output":0},"provider":{"api":"https://opencode.ai/inference/anthropic/v1"}},"zen-free":{"cost":{"input":0,"output":0}},"go-free":{"cost":{"input":0,"output":0}},"paid-free":{"cost":{"input":2,"output":2}},"image-free":{"cost":{"input":0,"output":0},"modalities":{"output":["image"]}},"retired-free":{"status":"deprecated","cost":{"input":0,"output":0}}}},"opencode-go":{"models":{"go-free":{}}}}`))
 	if err != nil {

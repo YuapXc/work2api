@@ -463,6 +463,40 @@ func (c *Catalog) Supported(model string) bool {
 	return c.supportedLocked(model)
 }
 
+// Retired reports whether the catalog knows the model but marks it unavailable
+// in every tier. It is kept separate from Supported so callers can distinguish
+// a retired upstream model from an unknown model or an unsupported protocol.
+func (c *Catalog) Retired(model string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	known, retired := false, false
+	for _, models := range []map[string]bool{c.zen, c.goModels} {
+		if models[model] {
+			known = true
+		}
+	}
+	for _, metadata := range c.modelMeta {
+		if md, ok := metadata[model]; ok {
+			known = true
+			retired = retired || md.Deprecated
+		}
+	}
+	if c.pricing != nil {
+		if _, ok := c.pricing.Price(model); ok {
+			known = true
+		}
+		retired = retired || c.pricing.deprecatedFor(model, TierZen) && c.pricing.deprecatedFor(model, TierGo)
+	}
+	available := false
+	if c.zen[model] && !c.modelRejectedLocked(model, TierZen, "") && c.tierSupportedLocked(model, TierZen) {
+		available = true
+	}
+	if c.goModels[model] && !c.modelRejectedLocked(model, TierGo, "") && c.tierSupportedLocked(model, TierGo) {
+		available = true
+	}
+	return known && retired && !available
+}
+
 // MetadataForTier returns the per-model metadata for the tier that will serve
 // the request (anonymous routes always resolve to TierZen).
 func (c *Catalog) MetadataForTier(model string, tier Tier) Metadata {
@@ -493,10 +527,10 @@ func (c *Catalog) supportedLocked(model string) bool {
 	if len(c.zen) == 0 && len(c.goModels) == 0 {
 		return true
 	}
-	if c.zen[model] && c.tierSupportedLocked(model, TierZen) {
+	if c.zen[model] && !c.modelRejectedLocked(model, TierZen, "") && c.tierSupportedLocked(model, TierZen) {
 		return true
 	}
-	if c.goModels[model] && c.tierSupportedLocked(model, TierGo) {
+	if c.goModels[model] && !c.modelRejectedLocked(model, TierGo, "") && c.tierSupportedLocked(model, TierGo) {
 		return true
 	}
 	return false

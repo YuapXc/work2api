@@ -102,6 +102,11 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 	}
 	route, err := rt.resolveRoute(model, req.Caller)
 	if !route.GoZenFree && !rt.catalog.Supported(model) && !subscriptionModel {
+		if rt.catalog.Retired(model) {
+			msg := fmt.Sprintf("model %q is retired or unavailable in the upstream catalog", model)
+			protocol.WriteError(w, external, http.StatusGone, msg, "model_not_found", "model")
+			return provider.UsageReport{Status: "error", Error: msg}, nil
+		}
 		msg := "the model is unavailable or uses an upstream protocol that opencode does not expose"
 		protocol.WriteError(w, external, http.StatusBadRequest, msg, "invalid_request_error", "model")
 		return provider.UsageReport{Status: "error", Error: msg}, nil
