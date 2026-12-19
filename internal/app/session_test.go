@@ -1330,6 +1330,7 @@ func TestResponseHistoryCaptureBoundaries(t *testing.T) {
 				}
 				_ = file.Close()
 				capture.file = file
+				_, _ = io.WriteString(w, strings.Repeat(" ", 16384))
 			} else {
 				capture.limit = 1
 			}
@@ -1729,9 +1730,7 @@ func BenchmarkResponseHistoryCapture(b *testing.B) {
 				calls := 0
 				w.publish = func() bool {
 					calls++
-					w.file.Seek(0, io.SeekStart)
-					_, _, ok := readResponseHistoryResult(w.file, "text/event-stream")
-					w.file.Seek(0, io.SeekEnd)
+					_, _, ok := readResponseHistoryResult(w.reader(), "text/event-stream")
 					return ok
 				}
 				for i := 0; i < 1000; i++ {
@@ -1869,5 +1868,78 @@ func TestPublicDiscoveryDSHUsesKnownWindowOnly(t *testing.T) {
 	media := publicModelEntry(map[string]any{"model_type": "video", "output_modalities": []string{"video"}})
 	if media["api_capabilities"] != nil {
 		t.Fatal("media advertised as messages model")
+	}
+}
+
+func TestSessionFailedSelectionDoesNotRenew(t *testing.T) {
+	r := newSessionRouter()
+	begin := func(key string) (context.Context, func()) {
+		ctx, finish := r.Begin(t.Context(), key, "m", nil, nil)
+		v, _ := r.View(key)
+		if !r.Commit(&sessionSelection{Key: key, Version: v.Version, Call: ctx.Value(sessionCallKey{}).(*sessionCall)}, "a") {
+			t.Fatal("commit")
+		}
+		return ctx, finish
+	}
+	ctx, finish := begin("new")
+	r.Outcome(ctx, "a", context.Canceled)
+	finish()
+	if r.Lookup("new") != "" {
+		t.Fatal("canceled request pinned a new account")
+	}
+	r.Bind("old", "a")
+	exp := r.M["old"].Expires
+	ctx, finish = begin("old")
+	r.Outcome(ctx, "a", io.ErrUnexpectedEOF)
+	finish()
+	if r.Lookup("old") != "a" || r.M["old"].Expires != exp {
+		t.Fatal("failed request changed established binding")
+	}
+	ctx, finish = begin("parallel")
+	other, end := begin("parallel")
+	r.Outcome(other, "a", nil)
+	end()
+	v, _ := r.View("parallel")
+	if !r.Commit(&sessionSelection{Key: "parallel", Version: v.Version, Call: ctx.Value(sessionCallKey{}).(*sessionCall)}, "b") || r.Lookup("parallel") != "a" {
+		t.Fatal("late retry replaced successful binding")
+	}
+	r.Outcome(ctx, "a", context.Canceled)
+	finish()
+	if r.Lookup("parallel") != "a" {
+		t.Fatal("late failure lost successful binding")
+	}
+}
+
+func TestHistorySpoolBoundaries(t *testing.T) {
+	for _, size := range []int{1, 17, 65536} {
+		w := &responseHistoryWriter{ResponseWriter: httptest.NewRecorder(), limit: 64 << 20}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.publish = func() bool {
+			id, items, ok := readResponseHistoryResult(w.reader(), "text/event-stream")
+			return ok && id == "r" && len(items) == 1
+		}
+		send := func(s string) {
+			for len(s) > 0 {
+				n := min(size, len(s))
+				io.WriteString(w, s[:n])
+				s = s[n:]
+			}
+		}
+		delta := "event: response.output_text.delta\r\ndata: {\"delta\":\"ok\"}\r\n\r\n"
+		delta = strings.Replace(delta, "ok", "\\u003c\\u003e\\u0026", 1)
+		send(strings.Repeat(delta, 400))
+		if w.file != nil || w.spool.n != 0 || w.kept != int64(len(delta)*400) {
+			t.Fatal("delta retained or not counted")
+		}
+		send("data: {\"type\":\"response.output_text.delta\",\"delta\":\"event: response.completed\"}\n\n")
+		if w.published {
+			t.Fatal("literal text became terminal")
+		}
+		send("data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"text\":\"" + strings.Repeat("x", 20000) + "\"}}\r\n\r\n")
+		send("data: {\"type\":\"response.compl\\u0065ted\",\"response\":{\"id\":\"r\"}}\n\n")
+		if !w.published || w.file == nil {
+			t.Fatal("spilled response unavailable", size)
+		}
+		w.close()
 	}
 }

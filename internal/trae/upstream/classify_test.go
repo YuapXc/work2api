@@ -443,6 +443,22 @@ func TestModelPlanRejectionAndMaxModeCatalog(t *testing.T) {
 	}
 }
 
+func TestRejectionHintBoundaries(t *testing.T) {
+	ev, err := ParseSOLOLine("", `{"code":200}`)
+	if err != nil || ev.Event == "error" {
+		t.Fatal(ev, err)
+	}
+	for body, want := range map[string]string{
+		`{"message":"known","extra":{"type":"bad"}}`:            "",
+		`{"extra":{"reason":"Bearer private","key":"private"}}`: "上游附加信息已隐藏",
+		`{"extra":{"type":"limit_hit","limit":4}}`:              "type=limit_hit，limit=4",
+	} {
+		if got := RejectionHint([]byte(body)); got != want {
+			t.Fatal(got)
+		}
+	}
+}
+
 func TestDomesticRateLimit4011(t *testing.T) {
 	raw := `{"code":4011,"message":"requests have exceeded the rate limit"}`
 	for _, status := range []int{200, 400, 502} {
@@ -586,5 +602,28 @@ func TestEnterpriseTwinIDsPreservePhysicalConfig(t *testing.T) {
 	}
 	if Classify(400, `{"code":4026}`) != ErrContextWindow || (&SOLOStreamError{Code: 4026}).Kind() != ErrContextWindow {
 		t.Fatal("4026 classification lost")
+	}
+}
+
+func TestPaygoQuotaIsIndependent(t *testing.T) {
+	for _, v := range []any{nil, "", false, "bad", -1.0, 0.0, "3.5"} {
+		q := map[string]any{"seat_pool_currency_quota": 0.0, "paygo_currency_quota": 400.0}
+		parse := func() *EnterpriseQuota {
+			x, err := parseEnterpriseQuota(map[string]any{"user_model_quota": q}, nil, map[string]any{"Data": map[string]any{"PayAsYouGoUsed": v}}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return x
+		}
+		x := parse()
+		if *x.Limit != 0 || *x.PaygoLimit != 400 || (x.PaygoUsed != nil) != (v == 0.0 || v == "3.5") {
+			t.Fatal(v, x)
+		}
+		for _, limit := range []any{nil, 0.0, -1.0, 9999999999.0} {
+			q["paygo_currency_quota"] = limit
+			if parse().PaygoLimit != nil {
+				t.Fatal(limit)
+			}
+		}
 	}
 }

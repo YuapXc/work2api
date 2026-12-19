@@ -49,6 +49,7 @@ type SessionView struct {
 }
 type SessionCallKey struct{}
 type SessionCall struct {
+	bindingVersion, confirmed                       uint64
 	sequence                                        int
 	previousInput                                   int
 	previousAccount, previousModel, previousProfile string
@@ -59,6 +60,11 @@ type SessionCall struct {
 	ControlVersion                                  uint64
 	TargetUID                                       string
 }
+
+func (c *SessionCall) ownsBinding(e SessionEntry) bool {
+	return c.State == e.Info && c.bindingVersion == e.Info.Version && c.confirmed == e.confirmed
+}
+
 type SessionSelection struct {
 	Key                      string
 	Version                  uint64
@@ -118,7 +124,9 @@ func (r *SessionRouter) Begin(ctx context.Context, key, model string, p SessionP
 	}
 	info.Waiting++
 	info.Last = now
-	entry.Expires = now + r.Ttl
+	if entry.Uid == "" {
+		entry.Expires = now + r.Ttl
+	}
 	r.M[key] = entry
 	r.Order.MoveToBack(entry.Order)
 	call := &SessionCall{Router: r, Key: key, State: info, sequence: info.Requests, previousInput: previousInput, previousAccount: info.cacheAccount, previousModel: info.cacheModel, previousProfile: info.cacheProfile}
@@ -165,7 +173,16 @@ func (c *SessionCall) Finish() {
 		c.State.Waiting--
 	}
 	c.State.Last = nowSec()
-	e.Expires = c.State.Last + c.Router.Ttl
+	if e.tentative && e.Info.Running+e.Info.Waiting == 0 {
+		e.Uid = ""
+		e.tentative = false
+		ClearCompatibility(e.Info)
+		c.Router.Sequence++
+		e.Info.Version = c.Router.Sequence
+	}
+	if e.Uid == "" {
+		e.Expires = c.State.Last + c.Router.Ttl
+	}
 	c.Router.M[c.Key] = e
 }
 func SessionPhase(ctx context.Context, running bool) {
@@ -265,11 +282,17 @@ func (r *SessionRouter) Commit(selection *SessionSelection, uid string) bool {
 	if e.Info.Version != selection.Version {
 		return false
 	}
+	if c := selection.Call; c != nil && c.bindingVersion != 0 && !c.ownsBinding(e) {
+		// A retry may use another account but must not replace a newer selection.
+		return true
+	}
 	if e.Uid != uid {
+		e.tentative = selection.Call != nil && e.Info.Pending == ""
 		ClearCompatibility(e.Info)
 	}
 	changed := e.Uid != uid || e.Info.Pending != ""
 	if e.Info.Pending != "" {
+		e.tentative = false
 		e.Info.RouteStatus = "selected"
 		e.Info.RouteMessage = "目标账号已选定，等待开始调用"
 		if e.Info.Pending == "switch" {
@@ -284,13 +307,18 @@ func (r *SessionRouter) Commit(selection *SessionSelection, uid string) bool {
 		r.Sequence++
 		e.Info.Version = r.Sequence
 	}
+	if c := selection.Call; c != nil {
+		c.bindingVersion, c.confirmed = e.Info.Version, e.confirmed
+	}
 	if selection.Call != nil && selection.Action != "" {
 		selection.Call.ControlVersion = e.Info.ControlEpoch
 		selection.Call.TargetUID = uid
 	}
 	e.Uid = uid
 	e.Info.LastUID = uid
-	e.Expires = nowSec() + r.Ttl
+	if changed && !e.tentative {
+		e.Expires = nowSec() + r.Ttl
+	}
 	r.M[selection.Key] = e
 	return true
 }
@@ -319,6 +347,10 @@ func (r *SessionRouter) Attempt(ctx context.Context, uid string) {
 }
 
 func (r *SessionRouter) Outcome(ctx context.Context, uid string, err error) {
+	r.attemptOutcome(ctx, uid, err, false)
+}
+
+func (r *SessionRouter) attemptOutcome(ctx context.Context, uid string, err error, started bool) {
 	c, _ := ctx.Value(SessionCallKey{}).(*SessionCall)
 	if c == nil {
 		return
@@ -328,6 +360,14 @@ func (r *SessionRouter) Outcome(ctx context.Context, uid string, err error) {
 	e := r.M[c.Key]
 	if e.Info != c.State {
 		return
+	}
+	if e.Uid == uid && (err == nil || started) {
+		e.confirmed++
+		e.tentative = false
+		if err == nil {
+			e.Expires = nowSec() + r.Ttl
+		}
+		r.M[c.Key] = e
 	}
 	if err == nil && e.Uid == uid {
 		e.Info.LastSuccess = uid

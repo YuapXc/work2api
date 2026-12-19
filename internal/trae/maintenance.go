@@ -3,6 +3,7 @@ package trae
 import (
 	"context"
 	"errors"
+	"maps"
 	"time"
 
 	"work2api/internal/core/provider"
@@ -249,17 +250,25 @@ func (r *Runtime) refreshQuotaRaw(ctx context.Context, id string, force bool, ex
 			packages = append(packages, reference)
 		} else if identity.EnterpriseConsole {
 			reference := map[string]any{"name": "企业席位额度（参考信息待刷新）", "display_only": true}
+			var paygo map[string]any
 			for _, old := range a.CreditPackages {
+				if old["kind"] == "enterprise_paygo" && old["display_only"] == true {
+					paygo = maps.Clone(old)
+					paygo["name"] = "企业按量付费额度（参考信息待刷新）"
+					continue
+				}
 				if isEnterpriseQuotaUnit(text(old["unit"])) && old["display_only"] == true {
 					for k, v := range old {
 						if k != "name" {
 							reference[k] = v
 						}
 					}
-					break
 				}
 			}
 			packages = append(packages, reference)
+			if paygo != nil {
+				packages = append(packages, paygo)
+			}
 		}
 		if enterprisePrimary {
 			a.QuotaUnit, a.QuotaReset, a.QuotaUnlimited = enterprise.Unit, enterprise.Reset, enterprise.Unlimited
@@ -274,6 +283,13 @@ func (r *Runtime) refreshQuotaRaw(ctx context.Context, id string, force bool, ex
 			primary := packages[len(packages)-1]
 			primary["name"], primary["display_only"], primary["remain"] = "企业席位额度", false, a.Remaining
 			a.QuotaFailed = enterprise.Partial
+		}
+		if enterprise != nil && enterprise.PaygoLimit != nil {
+			paygo := map[string]any{"kind": "enterprise_paygo", "name": "企业按量付费额度", "unit": "CNY", "display_only": true, "total": enterprise.PaygoLimit, "used": enterprise.PaygoUsed, "remain": nil}
+			if enterprise.PaygoUsed != nil {
+				paygo["remain"] = max(0.0, *enterprise.PaygoLimit-*enterprise.PaygoUsed)
+			}
+			packages = append(packages, paygo)
 		}
 		a.CreditPackages = packages
 		if a.CooldownKind == upstream.ErrPlanLimit && (!enterprisePrimary && (pool.Unlimited || pool.Known && remaining > 0) || enterprisePrimary && !enterprise.Partial && (enterprise.Unlimited || a.Remaining != nil && *a.Remaining > 0)) {

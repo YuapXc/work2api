@@ -51,8 +51,8 @@ func (r *eventReader) next() (*upstream.SOLOEvent, error) {
 			continue
 		}
 		if r.event == "" && len(r.data) == 0 && strings.HasPrefix(strings.TrimSpace(line), "{") {
-			if code := upstream.BusinessCode([]byte(line)); code == 4245 || code == 4011 {
-				return &upstream.SOLOEvent{Event: "error", ErrorCode: code}, nil
+			if code := upstream.BusinessCode([]byte(line)); code != 0 && code != 200 {
+				return r.parse("error", line)
 			}
 		}
 		if strings.HasPrefix(line, "event:") {
@@ -81,7 +81,7 @@ func (r *eventReader) parse(name, data string) (*upstream.SOLOEvent, error) {
 }
 
 func eventError(e *upstream.SOLOEvent) error {
-	return &upstream.SOLOStreamError{Code: e.ErrorCode, Msg: e.ErrorMessage, PlanPresent: e.PlanPresent}
+	return &upstream.SOLOStreamError{ExtraHint: e.ExtraHint, Code: e.ErrorCode, Msg: e.ErrorMessage, PlanPresent: e.PlanPresent}
 }
 
 var errTraeEmptyReply = errors.New("Trae 上游返回空回复")
@@ -383,7 +383,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 					continue
 				}
 				log.Printf("trae rejection stage=http model=%q status=%d kind=%s code=%d", model, status, kind, upstream.BusinessCode(errorBody))
-				lastRejection, lastRetryDelay = r.classifyRejection(ref.LocalID, kind, status, upstream.BusinessCode(errorBody), asked, headers)
+				lastRejection, lastRetryDelay = r.classifyRejection(ref.LocalID, kind, status, upstream.BusinessCode(errorBody), asked, headers, upstream.RejectionHint(errorBody))
 				r.coolRejection(ref.LocalID, model, identity, kind, lastRetryDelay)
 				if retryable(kind) && attempt < 2 {
 					continue
@@ -440,7 +440,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				}
 				kind := rejection.Kind()
 				log.Printf("trae rejection stage=first_event model=%q kind=%s code=%d", model, kind, rejection.Code)
-				lastRejection, lastRetryDelay = r.classifyRejection(ref.LocalID, kind, 0, rejection.Code, asked, headers)
+				lastRejection, lastRetryDelay = r.classifyRejection(ref.LocalID, kind, 0, rejection.Code, asked, headers, rejection.ExtraHint)
 				r.coolRejection(ref.LocalID, model, identity, kind, lastRetryDelay)
 				if retryable(kind) && attempt < 2 {
 					continue
@@ -601,7 +601,7 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 	for e := first; e != nil; {
 		switch e.Event {
 		case "error":
-			return rejectionError((&upstream.SOLOStreamError{Code: e.ErrorCode, Msg: e.ErrorMessage, PlanPresent: e.PlanPresent}).Kind(), 0, e.ErrorCode)
+			return rejectionError((&upstream.SOLOStreamError{Code: e.ErrorCode, Msg: e.ErrorMessage, PlanPresent: e.PlanPresent}).Kind(), 0, e.ErrorCode, e.ExtraHint)
 		case "output":
 			delta := map[string]any{}
 			if e.Response != "" {

@@ -15,7 +15,7 @@ func testAuth() siterouting.Auth {
 func TestDesktopVersionsAndModelPrivacyHeaders(t *testing.T) {
 	for profile, ua := range map[string]string{
 		"cn-work":   "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0",
-		"intl-work": "WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0",
+		"intl-work": "WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0",
 		"cn-cli":    "CLI/2.168.2 CodeBuddy/2.168.2",
 	} {
 		if got := IdentityHeaders(profile)["User-Agent"]; got != ua {

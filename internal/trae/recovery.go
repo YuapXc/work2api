@@ -72,7 +72,7 @@ func retryAfter(value string, now time.Time) time.Duration {
 
 // Return a useful classification and numeric code, without echoing an upstream
 // body that may contain credentials, signed links, or fragments of user input.
-func rejectionError(kind upstream.ErrKind, status int, code int64) *provider.APIError {
+func rejectionError(kind upstream.ErrKind, status int, code int64, hint ...string) *provider.APIError {
 	message, errorType := "Trae 上游拒绝请求", "upstream_error"
 	switch kind {
 	case upstream.ErrContextWindow:
@@ -100,6 +100,9 @@ func rejectionError(kind upstream.ErrKind, status int, code int64) *provider.API
 	}
 	if code != 0 {
 		message += fmt.Sprintf("（上游 code=%d）", code)
+	}
+	if len(hint) > 0 && hint[0] != "" {
+		message += "（" + hint[0] + "）"
 	}
 	e := provider.NewAPIError(status, message, errorType)
 	if kind == upstream.ErrModelPlan || kind == upstream.ErrModelUnavailable || kind == upstream.ErrSoftRate && code == 4011 {
@@ -132,8 +135,8 @@ func (r *Runtime) rateAsked(id string, identity *auth.Auth) rateAsk {
 	return rateAsk{}
 }
 
-func (r *Runtime) classifyRejection(id string, kind upstream.ErrKind, status int, code int64, ask rateAsk, headers http.Header) (error, time.Duration) {
-	rejection := rejectionError(kind, status, code)
+func (r *Runtime) classifyRejection(id string, kind upstream.ErrKind, status int, code int64, ask rateAsk, headers http.Header, hint string) (error, time.Duration) {
+	rejection := rejectionError(kind, status, code, hint)
 	if kind != upstream.ErrSoftRate {
 		return rejection, 0
 	}

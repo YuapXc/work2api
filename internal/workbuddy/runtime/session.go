@@ -310,10 +310,12 @@ func weakSessionText(text string) string {
 }
 
 type SessionEntry struct {
-	Uid     string
-	Expires float64
-	Order   *list.Element
-	Info    *SessionState
+	tentative bool
+	confirmed uint64
+	Uid       string
+	Expires   float64
+	Order     *list.Element
+	Info      *SessionState
 }
 
 // SessionRouter 是 会话键 → 账号 uid 的粘性映射（TTL + 惰性 GC，纯内存）。
@@ -390,6 +392,10 @@ func (r *SessionRouter) Unbind(key string) { r.UnbindMatching(key, "") }
 
 // An older in-flight failure must not clear a newer account binding.
 func (r *SessionRouter) UnbindMatching(key, failedUID string) {
+	r.unbindAttempt(key, failedUID, nil)
+}
+
+func (r *SessionRouter) unbindAttempt(key, failedUID string, call *SessionCall) {
 	if key == "" {
 		return
 	}
@@ -399,11 +405,19 @@ func (r *SessionRouter) UnbindMatching(key, failedUID string) {
 		return
 	}
 	if entry, ok := r.M[key]; ok && entry.Info != nil {
+		if call != nil && !call.ownsBinding(entry) {
+			r.Mu.Unlock()
+			return
+		}
 		entry.Uid = ""
+		entry.tentative = false
 		entry.Info.ManualUID = ""
 		ClearCompatibility(entry.Info)
 		r.Sequence++
 		entry.Info.Version = r.Sequence
+		if call != nil {
+			call.bindingVersion = r.Sequence
+		}
 		r.M[key] = entry
 	} else {
 		r.RemoveLocked(key)

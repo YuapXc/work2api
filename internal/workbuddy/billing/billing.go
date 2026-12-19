@@ -118,6 +118,18 @@ func postJSONStatus(ctx context.Context, mgr Credential, url string, body map[st
 	return postWithBillingHeaders(ctx, headers, url, body, detail...)
 }
 
+func applyBillingHeaders(req *http.Request) {
+	if req.URL.Scheme != "https" || req.URL.Host != "www.workbuddy.ai" {
+		return
+	}
+	switch req.URL.Path {
+	case "/v2/billing/meter/checkin-activity-status", "/v2/billing/meter/daily-checkin":
+		req.Header.Set("User-Agent", profiles.WorkBuddyAICheckinAgent())
+	case "/billing/meter/get-user-resource-summary", "/billing/meter/get-user-resource-paid-packages", "/billing/meter/get-user-resource-free-packages":
+		req.Header.Set("Accept-Language", "en")
+	}
+}
+
 func postWithBillingHeaders(ctx context.Context, headers map[string]string, url string, body map[string]any, detail ...*string) (map[string]any, int, error) {
 	payload, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
@@ -127,6 +139,7 @@ func postWithBillingHeaders(ctx context.Context, headers map[string]string, url 
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	applyBillingHeaders(req)
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		noteQuery(ctx, "network", err)

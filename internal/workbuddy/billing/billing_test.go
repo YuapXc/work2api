@@ -343,3 +343,17 @@ func TestCheckinOnlyWhenActiveAndUnchecked(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkBuddyAIBillingHeaders(t *testing.T) {
+	for _, host := range []string{"www.workbuddy.ai", "www.workbuddy.cn", "www.codebuddy.cn"} {
+		for _, path := range []string{"/v2/billing/meter/checkin-activity-status", "/v2/billing/meter/daily-checkin", "/billing/meter/get-user-resource-summary", "/billing/meter/get-user-resource-paid-packages", "/billing/meter/get-user-resource-free-packages", "/other"} {
+			req := httptest.NewRequest("POST", "https://"+host+path, nil)
+			req.Header.Set("User-Agent", browserUA)
+			applyBillingHeaders(req)
+			ai := host == "www.workbuddy.ai"
+			if strings.Contains(req.UserAgent(), "WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5") != (ai && strings.Contains(path, "checkin")) || (req.Header.Get("Accept-Language") == "en") != (ai && strings.Contains(path, "get-user-resource")) {
+				t.Fatal(host, path, req.Header)
+			}
+		}
+	}
+}

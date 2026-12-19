@@ -4,6 +4,7 @@ package upstream
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -16,9 +17,11 @@ type SOLOEvent struct {
 	FinishReason string          // done
 	ErrorCode    int64           // error
 	PlanPresent  bool
+	ExtraHint    string
 	ErrorMessage string // error
 }
 type SOLOStreamError struct {
+	ExtraHint   string
 	PlanPresent bool
 	Code        int64
 	Msg         string
@@ -89,7 +92,7 @@ func ParseSOLOLine(eventName, dataLine string) (*SOLOEvent, error) {
 	if code == 0 {
 		code, _ = raw["biz_code"].(float64)
 	}
-	if ev.Event == "" && (code == 4245 || code == 4011) {
+	if ev.Event == "" && code != 0 && code != 200 {
 		ev.Event = "error"
 	}
 	switch ev.Event {
@@ -114,6 +117,7 @@ func ParseSOLOLine(eventName, dataLine string) (*SOLOEvent, error) {
 	case "error":
 		ev.PlanPresent = HasPlan([]byte(dataLine))
 		ev.ErrorCode = int64(code)
+		ev.ExtraHint = extraHint(raw)
 		if v, ok := raw["message"].(string); ok {
 			ev.ErrorMessage = v
 		}
@@ -122,4 +126,50 @@ func ParseSOLOLine(eventName, dataLine string) (*SOLOEvent, error) {
 		}
 	}
 	return ev, nil
+}
+
+var extraLabel = regexp.MustCompile("^[A-Za-z0-9_-]{1,32}$")
+
+func RejectionHint(body []byte) string {
+	var doc map[string]any
+	if json.Unmarshal(body, &doc) != nil {
+		return ""
+	}
+	return extraHint(doc)
+}
+
+// Never echo request data or arbitrary fields from a provider error.
+func extraHint(doc map[string]any) string {
+	nested, _ := doc["error"].(map[string]any)
+	for _, obj := range []map[string]any{doc, nested} {
+		for _, k := range []string{"message", "msg"} {
+			if v, _ := obj[k].(string); strings.TrimSpace(v) != "" {
+				return ""
+			}
+		}
+	}
+	extra := doc["extra"]
+	if extra == nil {
+		extra = nested["extra"]
+	}
+	if extra == nil {
+		return ""
+	}
+	fields, _ := extra.(map[string]any)
+	var parts []string
+	for _, key := range []string{"code", "type", "reason", "plan", "status", "limit"} {
+		switch v := fields[key].(type) {
+		case float64:
+			parts = append(parts, fmt.Sprintf("%s=%g", key, v))
+		case string:
+			lower := strings.ToLower(v)
+			if extraLabel.MatchString(v) && !strings.Contains(lower, "bearer") && !strings.Contains(lower, "token") && !strings.Contains(lower, "secret") && !strings.HasPrefix(lower, "sk-") {
+				parts = append(parts, key+"="+v)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "上游附加信息已隐藏"
+	}
+	return strings.Join(parts, "，")
 }

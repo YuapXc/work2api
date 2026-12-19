@@ -1602,11 +1602,12 @@ func (m ModelInfo) NativeEffort(effort string) (string, bool) {
 }
 
 type EnterpriseQuota struct {
-	Limit, Used *float64
-	Reset       *float64
-	Unit        string
-	Unlimited   bool
-	Partial     bool
+	PaygoLimit, PaygoUsed *float64
+	Limit, Used           *float64
+	Reset                 *float64
+	Unit                  string
+	Unlimited             bool
+	Partial               bool
 }
 
 func (c *Client) EnterpriseUsage(ctx context.Context, a *auth.Auth) (*EnterpriseQuota, error) {
@@ -1745,6 +1746,12 @@ func parseEnterpriseQuota(quota, spent, core, user map[string]any) (*EnterpriseQ
 	data, _ := core["Data"].(map[string]any)
 	if data == nil {
 		data = core
+	}
+	if cap, known := enterpriseNumber(q["paygo_currency_quota"]); known && cap > 0 && cap < 9999999999 {
+		result.PaygoLimit = &cap
+		if used, ok := enterpriseNumber(data["PayAsYouGoUsed"]); ok && used >= 0 {
+			result.PaygoUsed = &used
+		}
 	}
 	if n, ok := enterpriseNumber(data["ResetTime"]); ok {
 		if n > 1e12 {

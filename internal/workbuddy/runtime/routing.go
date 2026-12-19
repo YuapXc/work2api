@@ -370,7 +370,7 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 	for attempt := 0; ; attempt++ {
 
 		SessionPhase(ctx, false)
-		_, tracked := ctx.Value(SessionCallKey{}).(*SessionCall)
+		call, tracked := ctx.Value(SessionCallKey{}).(*SessionCall)
 		if selectAccount := provider.CurrentInvocation(ctx).Select; selectAccount != nil || tracked {
 			leased := selectAccount != nil
 			for revisionRetry := 0; ; revisionRetry++ {
@@ -513,10 +513,10 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 		ue, upstreamErr := err.(*upstream.UpstreamError)
 		denied := upstreamErr && IsChannelDenied(ue.StatusCode, string(ue.Raw))
 		if denied && started {
-			o.Sessions.UnbindMatching(sessionKey, acc.UID)
+			o.Sessions.unbindAttempt(sessionKey, acc.UID, call)
 		}
 
-		o.Sessions.Outcome(ctx, acc.UID, err)
+		o.Sessions.attemptOutcome(ctx, acc.UID, err, started)
 		status := 200
 		if ue, ok := err.(*upstream.UpstreamError); ok {
 			status = ue.StatusCode
@@ -644,13 +644,15 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 				}
 			}
 		}
-		if sessionKey != "" {
-			o.Sessions.UnbindMatching(sessionKey, acc.UID)
+		o.Sessions.unbindAttempt(sessionKey, acc.UID, call)
+		retryKey := sessionKey
+		if tracked {
+			retryKey = ""
 		}
 		if attempt+1 >= maxFailoverAttempts || !recoveryAvailable(ctx) {
 			return acc, err
 		}
-		alt, aerr := o.PickAccountExcludingIn(model, sessionKey, tried, scope)
+		alt, aerr := o.PickAccountExcludingIn(model, retryKey, tried, scope)
 		if aerr != nil {
 			return acc, err // 候选耗尽：返回最后一次的上游错误
 		}

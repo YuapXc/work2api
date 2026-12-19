@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"work2api/internal/jsonutil"
 	"work2api/internal/streamwatch"
@@ -78,6 +80,11 @@ func (parser *bridgeStreamParser) Parse(eventName, data string) ([]bridgeStreamE
 			return []bridgeStreamEvent{{Kind: "error", Error: "upstream returned an empty Chat stream without finish_reason", ErrorType: "empty_response"}}, nil
 		}
 		return []bridgeStreamEvent{{Kind: "done"}}, nil
+	}
+	if parser.protocol == Chat && parser.started && !parser.chatFinish && parser.rewrite == nil && eventName != "error" {
+		if ev, ok := parser.simpleChatDelta(data); ok {
+			return []bridgeStreamEvent{ev}, nil
+		}
 	}
 	var value map[string]any
 	if err := json.Unmarshal([]byte(data), &value); err != nil {
@@ -780,4 +787,179 @@ func responseToolKey(event map[string]any, item map[string]any) string {
 		return id
 	}
 	return fmt.Sprint(event["output_index"])
+}
+
+// Only compact, single-choice continuations qualify. The full parser handles
+// new tools, mixed deltas, usage, errors, and any unexpected members.
+func (p *bridgeStreamParser) simpleChatDelta(data string) (bridgeStreamEvent, bool) {
+	var ev bridgeStreamEvent
+	rest, ok := strings.CutPrefix(data, "{")
+	if !ok {
+		return ev, false
+	}
+	var seen uint
+	var toolIndex int
+	for {
+		key, tail, found := strings.Cut(rest, ":")
+		if !found {
+			return ev, false
+		}
+		var field uint
+		switch key {
+		case `"id"`, `"model"`, `"object"`:
+			field = 1
+			if key == `"model"` {
+				field = 2
+			} else if key == `"object"` {
+				field = 4
+			}
+			_, rest, ok = chatString(tail)
+		case `"created"`:
+			field = 8
+			_, rest, ok = chatNumber(tail)
+		case `"choices"`:
+			field = 16
+			ev, toolIndex, rest, ok = chatDeltaChoice(tail)
+		default:
+			return ev, false
+		}
+		if !ok || seen&field != 0 {
+			return ev, false
+		}
+		seen |= field
+		if rest == "}" {
+			break
+		}
+		if rest, ok = strings.CutPrefix(rest, ","); !ok {
+			return ev, false
+		}
+	}
+	if ev.Text == "" {
+		return ev, false
+	}
+	if ev.Kind == "tool_delta" {
+		slot, exists := p.chatIndexes.open[[2]int{0, toolIndex}]
+		key := strconv.Itoa(slot.index)
+		if !exists || !p.tools[key] {
+			return ev, false
+		}
+		ev.ToolKey, ev.ToolID, ev.ToolName = key, p.toolIDs[key], p.toolNames[key]
+		if !p.peekResponseTools && p.argumentsGuard.Add("0/"+key, ev.Text, true) {
+			ev = toolLoopEvent()
+		}
+	}
+	p.chatOutput = true
+	if p.generationCtx != nil {
+		streamwatch.Generation(p.generationCtx)
+	}
+	return ev, true
+}
+
+func chatNumber(s string) (int, string, bool) {
+	n := 0
+	for n < len(s) && s[n] >= '0' && s[n] <= '9' {
+		n++
+	}
+	if n == 0 || n > 15 || n > 1 && s[0] == '0' {
+		return 0, s, false
+	}
+	v, err := strconv.Atoi(s[:n])
+	return v, s[n:], err == nil
+}
+
+func chatString(s string) (string, string, bool) {
+	if len(s) < 2 || s[0] != '"' {
+		return "", s, false
+	}
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			return s[1:i], s[i+1:], utf8.ValidString(s[1:i])
+		case '\\':
+			for ; i < len(s); i++ {
+				if s[i] == '\\' {
+					i++
+					continue
+				}
+				if s[i] == '"' {
+					var v string
+					err := json.Unmarshal([]byte(s[:i+1]), &v)
+					return v, s[i+1:], err == nil
+				}
+			}
+		default:
+			if s[i] < 32 {
+				return "", s, false
+			}
+		}
+	}
+	return "", s, false
+}
+
+func chatDeltaChoice(s string) (bridgeStreamEvent, int, string, bool) {
+	ev := bridgeStreamEvent{SealSource: Chat}
+	s, ok := strings.CutPrefix(s, `[{`)
+	if !ok {
+		return ev, 0, s, false
+	}
+	s, indexFirst := strings.CutPrefix(s, `"index":0,`)
+	s, ok = strings.CutPrefix(s, `"delta":{`)
+	if !ok {
+		return ev, 0, s, false
+	}
+	key, s, ok := strings.Cut(s, ":")
+	if !ok {
+		return ev, 0, s, false
+	}
+	idx := 0
+	switch key {
+	case `"content"`:
+		ev.Kind = "text"
+	case `"reasoning_content"`:
+		ev.Kind = "reasoning"
+	case `"tool_calls"`:
+		ev.Kind = "tool_delta"
+		s, ok = strings.CutPrefix(s, `[{`)
+		if !ok {
+			return ev, 0, s, false
+		}
+		var first bool
+		if s, first = strings.CutPrefix(s, `"index":`); first {
+			idx, s, ok = chatNumber(s)
+			if !ok || !strings.HasPrefix(s, ",") {
+				return ev, 0, s, false
+			}
+			s = s[1:]
+		}
+		s, ok = strings.CutPrefix(s, `"function":{"arguments":`)
+		if !ok {
+			return ev, 0, s, false
+		}
+		ev.Text, s, ok = chatString(s)
+		if !ok || !strings.HasPrefix(s, "}") {
+			return ev, 0, s, false
+		}
+		s = s[1:]
+		if !first && strings.HasPrefix(s, `,"index":`) {
+			idx, s, ok = chatNumber(s[len(`,"index":`):])
+			if !ok {
+				return ev, 0, s, false
+			}
+		}
+		s, ok = strings.CutPrefix(s, "}]")
+	default:
+		return ev, 0, s, false
+	}
+	if ev.Kind != "tool_delta" {
+		ev.Text, s, ok = chatString(s)
+	}
+	if !ok || !strings.HasPrefix(s, "}") {
+		return ev, 0, s, false
+	}
+	s = strings.TrimPrefix(s[1:], `,"finish_reason":null`)
+	if !indexFirst {
+		s = strings.TrimPrefix(s, `,"index":0`)
+	}
+	s, ok = strings.CutPrefix(s, "}]")
+	return ev, idx, s, ok
 }

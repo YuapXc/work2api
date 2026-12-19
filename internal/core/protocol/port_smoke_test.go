@@ -2636,3 +2636,85 @@ func TestChatFinishAtEOFIsConsistentAcrossProtocols(t *testing.T) {
 		})
 	}
 }
+
+func deltaParser(full bool) *bridgeStreamParser {
+	p := &bridgeStreamParser{protocol: Chat, started: true, tools: map[string]bool{"0": true}, toolIDs: map[string]string{"0": "call"}, toolNames: map[string]string{"0": "echo"}}
+	p.chatIndexes.Resolve(0, 4, "call")
+	if full {
+		p.rewrite = func(map[string]any) error { return nil }
+	}
+	return p
+}
+
+var deltaSamples = []string{
+	`{"choices":[{"delta":{"content":"你好"},"finish_reason":null,"index":0}],"created":1812345678,"id":"a","model":"m","object":"chat.completion.chunk"}`,
+	`{"id":"a","choices":[{"index":0,"delta":{"reasoning_content":"hello\n\uD83D\uDE00"}}]}`,
+	`{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"abc"},"index":4}]},"index":0}]}`,
+	`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":4,"function":{"arguments":"\"key\":"}}]},"finish_reason":null}]}`,
+}
+
+func TestCompactChatDeltaEquivalence(t *testing.T) {
+	for _, data := range deltaSamples {
+		if _, ok := deltaParser(false).simpleChatDelta(data); !ok {
+			t.Fatal(data)
+		}
+		fast, err := deltaParser(false).Parse("", data)
+		full, refErr := deltaParser(true).Parse("", data)
+		if err != nil || refErr != nil || !reflect.DeepEqual(fast, full) {
+			t.Fatal(data, fast, full, err, refErr)
+		}
+	}
+	for _, data := range []string{
+		`{"choices":[{"delta":{"content":"a","content":"b"}}]}`,
+		`{"choices":[{"delta":{"content":"a"}}],"usage":{}}`,
+		`{"choices":[{"delta":{"content":"a"}}],"error":{}}`,
+		`{"choices":[{"delta":{"content":"a"}},{"delta":{"content":"b"}}]}`,
+		`{"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":3,"function":{"arguments":"a"}}]}}]}`,
+		`{"choices":[{"delta":{"content":"\x00"}}]}`,
+	} {
+		if _, ok := deltaParser(false).simpleChatDelta(data); ok {
+			t.Fatal("ambiguous fast path", data)
+		}
+	}
+	p := deltaParser(false)
+	for i := 0; i < 2; i++ {
+		got, err := p.Parse("", strings.Replace(deltaSamples[2], "abc", strings.Repeat(" ", 16384), 1))
+		if err != nil || (got[0].ErrorType == "reply_loop") != (i == 1) {
+			t.Fatal("argument guard", err)
+		}
+	}
+}
+func BenchmarkCompactChatDelta(b *testing.B) {
+	for _, full := range []bool{true, false} {
+		for i, s := range deltaSamples {
+			b.Run(fmt.Sprintf("full=%t/sample%d", full, i), func(b *testing.B) {
+				p := deltaParser(full)
+				b.ReportAllocs()
+				for b.Loop() {
+					if ev, err := p.Parse("", s); err != nil || len(ev) != 1 {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestAnthropicFinalUsageReplacesStartEstimate(t *testing.T) {
+	start := "event: message_start\ndata: " + `{"type":"message_start","message":{"usage":{"input_tokens":189513,"output_tokens":0}}}` + "\n\n"
+	fault := "event: error\ndata: " + `{"type":"error","error":{"type":"rate_limit_error","message":"busy","status":429}}` + "\n\n"
+	var head *StreamHeadError
+	if _, err := ReadStreamHead(bufio.NewReader(strings.NewReader(start+fault)), Anthropic); !errors.As(err, &head) || head.Status != 429 {
+		t.Fatal("accepted upstream error")
+	}
+	text := "event: content_block_delta\ndata: " + `{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}` + "\n\n"
+	finish := "event: message_delta\ndata: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"output_tokens":2,"cache_read_input_tokens":198996}}` + "\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	for _, dest := range []Protocol{Chat, Responses, Anthropic} {
+		w := httptest.NewRecorder()
+		u, known, err := TranscodeStreamWithRewrite(t.Context(), w, strings.NewReader(start+text+finish), Anthropic, dest, "m", nil)
+		if err != nil || !known || u.Input != 198996 || u.Cached != 198996 || u.Output != 2 {
+			t.Fatal(dest, err, u)
+		}
+	}
+}

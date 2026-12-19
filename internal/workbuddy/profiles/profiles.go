@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"runtime"
 	"strings"
 
 	"work2api/internal/workbuddy/siterouting"
@@ -38,7 +39,7 @@ func ApplyBillingIdentity(headers map[string]string) {
 const (
 	cliVersion            = "2.168.2"
 	workbuddyVersion      = "5.13.1"
-	workbuddyAIVersion    = "5.12.4"
+	workbuddyAIVersion    = "5.12.5"
 	workbuddyCLIVersion   = "2.185.0"
 	workbuddyAICLIVersion = "2.181.0"
 	cliUserAgent          = "CLI/" + cliVersion + " CodeBuddy/" + cliVersion
@@ -275,4 +276,12 @@ func itoa(n int64) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+func WorkBuddyAICheckinAgent() string {
+	os := "Windows NT 10.0; Win64; x64"
+	if runtime.GOOS == "darwin" {
+		os = "Macintosh; Intel Mac OS X 10_15_7"
+	}
+	return "Mozilla/5.0 (" + os + ") AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/" + workbuddyAIVersion + " workbuddy-ai/" + workbuddyAIVersion + " Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
 }

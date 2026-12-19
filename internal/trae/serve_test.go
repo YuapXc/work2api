@@ -846,7 +846,7 @@ func TestHTTPAndStreamRejectionsRemainRequestLevel(t *testing.T) {
 }
 
 func TestServeRejectionBoundaries(t *testing.T) {
-	for _, scenario := range []string{"http-rate", "sse-rate", "auth-with-rate-code", "sse-input", "after-output", "late-rate", "retry-success", "revoked", "dial-failover", "ambiguous-send", "silent-first", "usage-first", "edge-first"} {
+	for _, scenario := range []string{"http-extra", "sse-extra", "json-extra", "http-rate", "sse-rate", "auth-with-rate-code", "sse-input", "after-output", "late-rate", "retry-success", "revoked", "dial-failover", "ambiguous-send", "silent-first", "usage-first", "edge-first"} {
 		t.Run(scenario, func(t *testing.T) {
 			var calls atomic.Int32
 			r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
@@ -876,6 +876,15 @@ func TestServeRejectionBoundaries(t *testing.T) {
 						return
 					}
 					io.WriteString(w, "event: output\ndata: {\"response\":\"OK\"}\n\nevent: done\ndata: {}\n\n")
+				case "http-extra", "sse-extra", "json-extra":
+					payload := `{"code":4227,"message":"","extra":{"reason":"seat_unavailable","token":"private","request":"private","type":"Bearer private"}}`
+					if scenario == "http-extra" {
+						w.WriteHeader(400)
+					}
+					if scenario == "sse-extra" {
+						payload = "event: error\ndata: " + payload + "\n\n"
+					}
+					io.WriteString(w, payload)
 				case "http-rate":
 					w.Header().Set("Retry-After", "120")
 					w.WriteHeader(429)
@@ -944,6 +953,15 @@ func TestServeRejectionBoundaries(t *testing.T) {
 			case "ambiguous-send":
 				if err == nil || calls.Load() != 1 {
 					t.Fatalf("possibly submitted request was replayed: %v calls=%d", err, calls.Load())
+				}
+			case "http-extra", "sse-extra", "json-extra":
+				var api *provider.APIError
+				if !errors.As(err, &api) || calls.Load() != 1 {
+					t.Fatal(err, calls.Load())
+				}
+				msg := fmt.Sprint(api.Body)
+				if !strings.Contains(msg, "seat_unavailable") || !strings.Contains(msg, "4227") || strings.Contains(msg, "private") {
+					t.Fatal(msg)
 				}
 			case "http-rate", "sse-rate":
 				if err == nil || calls.Load() != 1 || writer.Header().Get("Retry-After") != "120" || r.accounts[accountID("one")].CooldownKind != upstream.ErrSoftRate {
@@ -1623,7 +1641,7 @@ func TestEnterpriseQuotaPublicationKeepsCurrencyAndFailureScope(t *testing.T) {
 	r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
 		switch {
 		case strings.HasSuffix(req.URL.Path, "get_personal_quota"):
-			io.WriteString(w, `{"code":0,"user_model_quota":{"user_id":"me","seat_pool_currency_quota":100}}`)
+			io.WriteString(w, `{"code":0,"user_model_quota":{"user_id":"me","seat_pool_currency_quota":100,"paygo_currency_quota":400}}`)
 		case strings.HasSuffix(req.URL.Path, "get_user_model_usage"):
 			if fail.Load() {
 				w.WriteHeader(503)
@@ -1631,7 +1649,7 @@ func TestEnterpriseQuotaPublicationKeepsCurrencyAndFailureScope(t *testing.T) {
 			}
 			io.WriteString(w, `{"user_usage_list":[{"user_id":"me","in_seat_detail":{"chat_usage_details":[{"total_cost_currency":25}]}}]}`)
 		case strings.HasSuffix(req.URL.Path, "get_personal_core_data"):
-			io.WriteString(w, `{"Data":{"ResetTime":1800000000000}}`)
+			io.WriteString(w, `{"Data":{"ResetTime":1800000000000,"PayAsYouGoUsed":12.5}}`)
 		default:
 			io.WriteString(w, `{"is_credits_billing":true,"user_entitlement_pack_list":[{"display_desc":"Consumer","entitlement_base_info":{"quota":{"credits_limit":4000}},"usage":{"credits_amount":4}}]}`)
 		}
@@ -1643,7 +1661,7 @@ func TestEnterpriseQuotaPublicationKeepsCurrencyAndFailureScope(t *testing.T) {
 	if err := r.refreshQuota(context.Background(), id, true); err != nil {
 		t.Fatal(err)
 	}
-	if state.Remaining == nil || *state.Remaining != 75 || state.QuotaUnit != "CNY" || state.Expiry != nil || len(state.CreditPackages) != 2 || state.CreditPackages[0]["display_only"] != true {
+	if state.Remaining == nil || *state.Remaining != 75 || state.QuotaUnit != "CNY" || state.Expiry != nil || len(state.CreditPackages) != 3 || state.CreditPackages[2]["remain"] != 387.5 || state.CreditPackages[2]["display_only"] != true || state.CreditPackages[0]["display_only"] != true {
 		t.Fatal("enterprise quota mixed with credits", state)
 	}
 	data := r.AdminData(context.Background())
@@ -1659,6 +1677,23 @@ func TestEnterpriseQuotaPublicationKeepsCurrencyAndFailureScope(t *testing.T) {
 	}
 	if guard := r.authGuard().State(id+":cn:auth", a.MaintenanceIdentity()); guard.NeedsLogin {
 		t.Fatal("seat read failure invalidated sign-in", guard)
+	}
+	fail.Store(false)
+	disabled := false
+	a = &auth.Auth{UID: "fallback", Variant: "cn", AccessToken: "fixture", ExpiresAt: time.Now().Add(time.Hour).Unix(), EnterpriseConsole: true, ConsoleChat: &disabled}
+	id = accountID(a.UID)
+	state = &accountState{Auth: a, Enabled: true, Identities: map[string]*auth.Auth{"cn": a}}
+	r.accounts[id] = state
+	if err := r.refreshQuota(t.Context(), id, true); err != nil {
+		t.Fatal(err)
+	}
+	state.QuotaProbeAt = time.Time{}
+	if err := r.refreshQuota(t.Context(), id, false); err != nil {
+		t.Fatal(err)
+	}
+	pkgs := state.CreditPackages
+	if len(pkgs) != 3 || pkgs[1]["remain"] != float64(75) || pkgs[2]["remain"] != 387.5 || pkgs[2]["display_only"] != true {
+		t.Fatal(pkgs)
 	}
 }
 

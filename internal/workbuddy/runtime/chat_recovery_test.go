@@ -678,6 +678,37 @@ func TestNativeThinkingRecoveryCacheBound(t *testing.T) {
 	}
 }
 
+func TestLateFailureKeepsConcurrentBinding(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		r := NewSessionRouter()
+		begin := func() (context.Context, *SessionCall) {
+			ctx, finish := r.Begin(t.Context(), "k", "m", nil, nil)
+			t.Cleanup(finish)
+			c := ctx.Value(SessionCallKey{}).(*SessionCall)
+			_, _, _, _, v := r.Route("k")
+			if !r.Commit(&SessionSelection{Key: "k", Call: c, Version: v}, "a") {
+				t.Fatal("commit")
+			}
+			return ctx, c
+		}
+		_, first := begin()
+		if manual {
+			_, _, _, _, v := r.Route("k")
+			if !r.Control("k", v, "switch", "a") {
+				t.Fatal("switch")
+			}
+		}
+		other, _ := begin()
+		if !manual {
+			r.Outcome(other, "a", nil)
+		}
+		r.unbindAttempt("k", "a", first)
+		if r.Lookup("k") != "a" {
+			t.Fatalf("lost binding manual=%v", manual)
+		}
+	}
+}
+
 func TestSessionCacheObservationIgnoresOverlapAndUnknownUsage(t *testing.T) {
 	router := NewSessionRouter()
 	observe := func(ctx context.Context, account string, input, cached int, success bool) {

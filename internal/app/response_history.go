@@ -566,14 +566,10 @@ func (s *Server) prepareResponseHistory(w http.ResponseWriter, r *http.Request, 
 	}
 
 	capture.publish = func() bool {
-		if r.Context().Err() != nil || capture.failed || capture.status != http.StatusOK || capture.file == nil {
+		if r.Context().Err() != nil || capture.failed || capture.status != http.StatusOK || capture.spool == nil {
 			return false
 		}
-		if _, err := capture.file.Seek(0, io.SeekStart); err != nil {
-			return false
-		}
-		id, result, ok := readResponseHistoryResult(capture.file, capture.Header().Get("Content-Type"))
-		_, _ = capture.file.Seek(0, io.SeekEnd)
+		id, result, ok := readResponseHistoryResult(capture.reader(), capture.Header().Get("Content-Type"))
 		if !ok {
 			return false
 		}
@@ -606,6 +602,8 @@ func (s *Server) prepareResponseHistory(w http.ResponseWriter, r *http.Request, 
 type responseHistoryWriter struct {
 	http.ResponseWriter
 	file          *os.File
+	spool         *historySpool
+	stored        int64
 	limit         int64
 	kept          int64
 	status        int
@@ -640,36 +638,27 @@ func (w *responseHistoryWriter) Write(p []byte) (int, error) {
 			w.failed = true
 			w.close()
 		} else {
-			if w.file == nil {
-				var err error
-				w.file, err = os.CreateTemp("", "work2api-prevresp-*")
-				if err != nil {
-					w.failed = true
-				} else {
-					// On platforms permitting it, the open handle survives unlinking.
-					_ = os.Remove(w.file.Name())
+			w.kept += int64(len(p))
+			if w.spool == nil {
+				w.spool = historySpools.Get().(*historySpool)
+			}
+			ready := false
+			if strings.Contains(w.Header().Get("Content-Type"), "event-stream") {
+				ready = w.captureEvents(p)
+			} else {
+				w.keep(p)
+				if !w.completeTried {
+					for _, ch := range p {
+						w.bodyMeta.add(ch)
+					}
+					ready = w.bodyMeta.done
+					w.completeTried = ready
 				}
 			}
-			if !w.failed {
-				if n, err := w.file.Write(p); err != nil || n != len(p) {
-					w.failed = true
-					w.close()
-				} else {
-					w.kept += int64(len(p))
-					ready := false
-					if strings.Contains(w.Header().Get("Content-Type"), "event-stream") {
-						ready = w.events.observe(p)
-					} else if !w.completeTried {
-						for _, ch := range p {
-							w.bodyMeta.add(ch)
-						}
-						ready = w.bodyMeta.done
-						w.completeTried = ready
-					}
-					if ready && w.publish != nil {
-						w.published = w.publish()
-					}
-				}
+			if w.failed {
+				w.close()
+			} else if ready && w.publish != nil {
+				w.published = w.publish()
 			}
 		}
 	}
@@ -679,7 +668,139 @@ func (w *responseHistoryWriter) Write(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+type historySpool struct {
+	buf     [16 << 10]byte
+	event   [4 << 10]byte
+	n, held int
+	large   bool
+	line    bool
+}
+
+var historySpools = sync.Pool{New: func() any { return new(historySpool) }}
+
+func (w *responseHistoryWriter) reader() io.Reader {
+	tail := bytes.NewReader(w.spool.buf[:w.spool.n])
+	if w.file == nil {
+		return tail
+	}
+	return io.MultiReader(io.NewSectionReader(w.file, 0, w.stored), tail)
+}
+
+func (w *responseHistoryWriter) keep(p []byte) {
+	s := w.spool
+	for len(p) > 0 && !w.failed {
+		part := p
+		if s.n != 0 || len(p) < len(s.buf) {
+			n := copy(s.buf[s.n:], p)
+			s.n += n
+			p = p[n:]
+			if s.n < len(s.buf) {
+				return
+			}
+			part = s.buf[:]
+			s.n = 0
+		} else {
+			p = nil
+		}
+		if w.file == nil {
+			f, err := os.CreateTemp("", "work2api-prevresp-*")
+			if err != nil {
+				w.failed = true
+				return
+			}
+			w.file = f
+			_ = os.Remove(f.Name())
+		}
+		n, err := w.file.Write(part)
+		if err != nil || n != len(part) {
+			w.failed = true
+			return
+		}
+		w.stored += int64(n)
+	}
+}
+
+// Keep ambiguous and large frames intact. Dropped deltas still count against the wire limit.
+func (w *responseHistoryWriter) captureEvents(p []byte) bool {
+	s := w.spool
+	ready := false
+	for len(p) > 0 && !w.failed {
+		i := bytes.IndexByte(p, '\n')
+		end := len(p)
+		if i >= 0 {
+			end = i + 1
+		}
+		line := p[:end]
+		p = p[end:]
+		if !s.large && s.held+end > len(s.event) {
+			w.keep(s.event[:s.held])
+			w.events.observe(s.event[:s.held])
+			s.large = true
+		}
+		if s.large {
+			w.keep(line)
+			if w.events.observe(line) {
+				ready = true
+			}
+		} else {
+			s.held += copy(s.event[s.held:], line)
+		}
+		if i < 0 {
+			if len(line) > 1 || line[0] != '\r' {
+				s.line = true
+			}
+			break
+		}
+		blank := !s.line && (i == 0 || i == 1 && line[0] == '\r')
+		s.line = false
+		if !blank {
+			continue
+		}
+		if !s.large {
+			frame := s.event[:s.held]
+			if keepHistoryFrame(frame) {
+				w.keep(frame)
+				if w.events.observe(frame) {
+					ready = true
+				}
+			}
+		}
+		s.large = false
+		s.held = 0
+	}
+	return ready
+}
+
+func keepHistoryFrame(frame []byte) bool {
+	for _, kind := range [...]string{"response.output_item.done", "response.completed", "response.incomplete", "response.failed", "error"} {
+		if bytes.Contains(frame, []byte(kind)) {
+			return true
+		}
+	}
+	// Escaped event names need decoding, but escaped HTML in ordinary deltas does not.
+	for {
+		i := bytes.Index(frame, []byte("\\u00"))
+		if i < 0 {
+			return false
+		}
+		frame = frame[i+4:]
+		if len(frame) < 2 {
+			return true
+		}
+		code, err := strconv.ParseUint(string(frame[:2]), 16, 8)
+		if err != nil || code == '.' || code == '_' || code >= 'a' && code <= 'z' {
+			return true
+		}
+	}
+}
+
 func (w *responseHistoryWriter) close() {
+	if w.spool != nil {
+		*w.spool = historySpool{}
+		historySpools.Put(w.spool)
+		w.spool = nil
+	}
 	if w.file != nil {
 		name := w.file.Name()
 		_ = w.file.Close()
