@@ -49,7 +49,7 @@ func decodeToolImages(from Protocol, value any) (any, error) {
 				if !valid {
 					return nil, fmt.Errorf("content[%d] has an unsupported or conflicting image source", i)
 				}
-			} else if jsonutil.StringAt(part, "image_url") == "" || part["file_id"] != nil {
+			} else if imageURLValue(part["image_url"]) == "" || part["file_id"] != nil {
 				return nil, fmt.Errorf("content[%d] requires an image URL without a file reference", i)
 			}
 		default:

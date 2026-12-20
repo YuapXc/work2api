@@ -40,9 +40,9 @@ func decodeOpenAIBlocksChecked(value any) ([]bridgeBlock, error) {
 			case "text", "input_text", "output_text":
 				blocks = append(blocks, bridgeBlock{Kind: "text", Text: jsonutil.StringAt(part, "text")})
 			case "image_url":
-				blocks = append(blocks, bridgeBlock{Kind: "image", URL: jsonutil.FirstString(jsonutil.StringAt(part, "image_url", "url"), jsonutil.StringAt(part, "image_url"))})
+				blocks = append(blocks, bridgeBlock{Kind: "image", URL: jsonutil.FirstString(jsonutil.StringAt(part, "image_url", "url"), jsonutil.StringAt(part, "image_url")), Detail: jsonutil.FirstString(jsonutil.StringAt(part, "detail"), jsonutil.StringAt(part, "image_url", "detail"))})
 			case "input_image":
-				blocks = append(blocks, bridgeBlock{Kind: "image", URL: jsonutil.StringAt(part, "image_url")})
+				blocks = append(blocks, bridgeBlock{Kind: "image", URL: imageURLValue(part["image_url"]), Detail: jsonutil.FirstString(jsonutil.StringAt(part, "detail"), jsonutil.StringAt(part, "image_url", "detail"))})
 			case "file", "input_file":
 				file := jsonutil.MapAt(part, "file")
 				block := bridgeBlock{
@@ -75,6 +75,16 @@ func decodeOpenAIBlocksChecked(value any) ([]bridgeBlock, error) {
 		}
 		return nil, errors.New("unsupported OpenAI content value")
 	}
+}
+
+func imageURLValue(value any) string {
+	if s, ok := value.(string); ok {
+		return s
+	}
+	if object, ok := value.(map[string]any); ok {
+		return jsonutil.StringAt(object, "url")
+	}
+	return ""
 }
 
 func decodeAnthropicBlocks(value any) []bridgeBlock {
@@ -277,7 +287,9 @@ func encodeChatBlocks(blocks []bridgeBlock) any {
 			if url == "" && block.Data != "" {
 				url = "data:" + block.MediaType + ";base64," + block.Data
 			}
-			parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": url}})
+			image := map[string]any{"url": url}
+			jsonutil.Put(image, "detail", block.Detail)
+			parts = append(parts, map[string]any{"type": "image_url", "image_url": image})
 		case "file":
 			file := map[string]any{}
 			jsonutil.Put(file, "file_id", block.FileID)

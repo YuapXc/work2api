@@ -24,6 +24,7 @@ type bridgeBlock struct {
 	Signature      string
 	Encrypted      string
 	URL            string
+	Detail         string
 	MediaType      string
 	Data           string
 	FileID         string

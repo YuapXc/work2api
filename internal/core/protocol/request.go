@@ -1090,7 +1090,9 @@ func encodeResponsesRequest(request bridgeRequest) map[string]any {
 				if url == "" && block.Data != "" {
 					url = "data:" + block.MediaType + ";base64," + block.Data
 				}
-				content = append(content, map[string]any{"type": "input_image", "image_url": url})
+				image := map[string]any{"type": "input_image", "image_url": url}
+				jsonutil.Put(image, "detail", block.Detail)
+				content = append(content, image)
 			case "file":
 				item := map[string]any{"type": "input_file"}
 				jsonutil.Put(item, "file_id", block.FileID)

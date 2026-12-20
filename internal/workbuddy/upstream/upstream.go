@@ -139,10 +139,11 @@ func (c *Client) StreamUpstream(ctx context.Context, headers map[string]string, 
 
 // PreparedStreamBody is owned by one dispatch and may be reused serially on authorization renewal.
 type PreparedStreamBody struct {
-	offersTools bool
-	payload     []byte
-	toolNames   map[string]string
-	gzipWire    []byte
+	offersTools  bool
+	payload      []byte
+	toolNames    map[string]string
+	gzipWire     []byte
+	deepSeekEcho *deepSeekEchoCleaner
 }
 
 func (b *PreparedStreamBody) Size() int {
@@ -167,7 +168,8 @@ func PrepareStreamBody(body map[string]any) (*PreparedStreamBody, error) {
 	}
 	tools, _ := body["tools"].([]any)
 	functions, _ := body["functions"].([]any)
-	return &PreparedStreamBody{payload: payload, toolNames: toolNames, offersTools: len(tools)+len(functions) > 0}, nil
+	model, _ := body["model"].(string)
+	return &PreparedStreamBody{payload: payload, toolNames: toolNames, offersTools: len(tools)+len(functions) > 0, deepSeekEcho: newDeepSeekEchoCleaner(model)}, nil
 }
 
 func (c *Client) StreamPrepared(ctx context.Context, headers map[string]string, body *PreparedStreamBody, url string, yield LineFunc) error {
@@ -265,6 +267,19 @@ func (c *Client) handleJSONResponse(resp *http.Response, yield LineFunc, body *P
 			return err
 		}
 	}
+	if body.deepSeekEcho != nil {
+		body.deepSeekEcho.rewriteChunk(chunk)
+		if pending := body.deepSeekEcho.end(); pending != "" {
+			if choices, ok := chunk["choices"].([]any); ok && len(choices) > 0 {
+				if choice, ok := choices[0].(map[string]any); ok {
+					if message, ok := choice["message"].(map[string]any); ok {
+						message["content"], _ = message["content"].(string)
+						message["content"] = message["content"].(string) + pending
+					}
+				}
+			}
+		}
+	}
 	state := completionState{}
 	if err := state.observe(chunk); err != nil {
 		return err
@@ -301,6 +316,7 @@ func streamSSE(resp *http.Response, yield LineFunc, body *PreparedStreamBody) er
 	done := false
 	restore := toolNameRestorer{reverse: body.toolNames}
 	var residue *toolResidue
+	echo := body.deepSeekEcho
 	if body.offersTools {
 		residue = new(toolResidue)
 	}
@@ -329,6 +345,14 @@ func streamSSE(resp *http.Response, yield LineFunc, body *PreparedStreamBody) er
 		data := strings.TrimSuffix(event.String(), "\n")
 		event.Reset()
 		if strings.TrimSpace(data) == "[DONE]" {
+			if echo != nil {
+				if pending := echo.end(); pending != "" {
+					raw, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": pending}}}})
+					if err := yield("data: " + string(raw)); err != nil {
+						return err
+					}
+				}
+			}
 			if err := flushResidue(); err != nil {
 				return err
 			}
@@ -348,13 +372,17 @@ func streamSSE(resp *http.Response, yield LineFunc, body *PreparedStreamBody) er
 		if json.Unmarshal([]byte(data), &chunk) != nil {
 			return invalidStream("上游返回了无效 SSE 数据")
 		}
+		echoChanged := false
+		if echo != nil {
+			echoChanged = echo.rewriteChunk(chunk)
+		}
 		tidied := dropEmptyToolCalls(chunk)
 		changed, skip, err := residue.filter(chunk, false)
 		if err != nil || skip {
 			return err
 		}
 		remapped := state.toolIndexes.NormalizeChunk(chunk)
-		renamed := restore.restore(chunk) || remapped || tidied || changed
+		renamed := echoChanged || restore.restore(chunk) || remapped || tidied || changed
 		if usage, ok := chunk["usage"].(map[string]any); ok {
 			if normalized := tokenusage.ChatUsage(usage); normalized != nil {
 				chunk["usage"] = normalized
