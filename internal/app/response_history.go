@@ -280,6 +280,14 @@ func (c *responseHistoryCache) put(key responseHistoryKey, parent *responseHisto
 	}
 	meta := int64(512 + len(key.scope) + len(key.id) + count*8)
 	if segment.bytes+meta > c.limit {
+		// An oversized continuation must not leave an older entry under the
+		// same response ID. A later request may reuse that ID, and serving the
+		// stale entry would restore unrelated history.
+		c.mu.Lock()
+		if existing := c.items[key]; existing != nil {
+			c.drop(existing)
+		}
+		c.mu.Unlock()
 		return false
 	}
 	c.mu.Lock()

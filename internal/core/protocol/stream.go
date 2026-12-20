@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 	"work2api/internal/jsonutil"
 	"work2api/internal/streamwatch"
 )
@@ -23,10 +24,16 @@ var errSSEUnexpectedEOF = errors.New("unexpected end of SSE stream")
 var ErrToolArgumentsLoop = errors.New("上游工具参数连续空白过长，已结束本次回复，请检查后重新发起请求")
 
 // ToolArgumentGuard counts each call independently and keeps no argument text.
-type ToolArgumentGuard struct{ calls map[string]*argumentBlankRun }
+type ToolArgumentGuard struct {
+	calls map[string]*argumentBlankRun
+	ids   map[string]string
+}
 type argumentBlankRun struct {
 	n, digits, hex int
 	escaped        bool
+	recent         string
+	repeatedBytes  int
+	repeatedCycles int
 }
 
 func (g *ToolArgumentGuard) Add(key, text string, jsonText bool) bool {
@@ -92,6 +99,43 @@ func (g *ToolArgumentGuard) Add(key, text string, jsonText bool) bool {
 			return true
 		}
 	}
+	if hasWordBearingText(text) {
+		if text == r.recent {
+			r.repeatedBytes += len(text)
+			r.repeatedCycles++
+		} else {
+			r.recent = text
+			r.repeatedBytes = len(text)
+			r.repeatedCycles = 1
+		}
+		if r.repeatedBytes >= 16<<10 && r.repeatedCycles >= 4 {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *ToolArgumentGuard) Reset(key string) {
+	if g == nil || g.calls == nil {
+		return
+	}
+	delete(g.calls, key)
+	delete(g.ids, key)
+}
+
+func hasWordBearingText(text string) bool {
+	letters := 0
+	for _, r := range text {
+		if r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' {
+			letters++
+			if letters >= 2 {
+				return true
+			}
+		}
+		if r >= 0x80 && utf8.ValidRune(r) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -100,12 +144,20 @@ func (g *ToolArgumentGuard) frame(from Protocol, name string, value map[string]a
 	case Chat:
 		return g.Chat(value)
 	case Anthropic:
+		if name == "content_block_start" || name == "content_block_stop" {
+			if index := jsonutil.IntAt(value, "index"); index >= 0 {
+				g.Reset(fmt.Sprint(index))
+			}
+		}
 		delta := jsonutil.MapAt(value, "delta")
 		if jsonutil.StringAt(delta, "type") == "input_json_delta" {
 			return g.Add(fmt.Sprint(value["index"]), jsonutil.StringAt(delta, "partial_json"), true)
 		}
 	case Responses:
 		typ := jsonutil.FirstString(jsonutil.StringAt(value, "type"), name)
+		if typ == "response.output_item.added" || typ == "response.output_item.done" {
+			g.Reset(responseToolKey(value, jsonutil.MapAt(value, "item")))
+		}
 		if typ == "response.custom_tool_call_input.delta" || typ == "response.function_call_arguments.delta" {
 			return g.Add(responseToolKey(value, nil), jsonutil.StringAt(value, "delta"), typ == "response.function_call_arguments.delta")
 		}
@@ -139,7 +191,17 @@ func (g *ToolArgumentGuard) Calls(choice any, calls []any) bool {
 		call, _ := raw.(map[string]any)
 		fn, _ := call["function"].(map[string]any)
 		args, _ := fn["arguments"].(string)
-		if args != "" && g.Add(fmt.Sprint(choice, "/", call["index"]), args, true) {
+		key := fmt.Sprint(choice, "/", call["index"])
+		if id, _ := call["id"].(string); id != "" {
+			if g.ids == nil {
+				g.ids = map[string]string{}
+			}
+			if prior := g.ids[key]; prior != "" && prior != id {
+				g.Reset(key)
+			}
+			g.ids[key] = id
+		}
+		if args != "" && g.Add(key, args, true) {
 			return true
 		}
 	}

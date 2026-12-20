@@ -96,6 +96,34 @@ func TestToolArgumentBlankGuardKeepsCallsIndependent(t *testing.T) {
 	}
 }
 
+func TestToolArgumentGuardRejectsSustainedRepeatedWordsAndResetsCall(t *testing.T) {
+	var guard ToolArgumentGuard
+	chunk := strings.Repeat(`{"path":"same"}`, 1024)
+	for i := 0; i < 4; i++ {
+		if guard.Add("0/0", chunk, true) {
+			if i < 3 {
+				t.Fatalf("rejected repeated arguments too early at cycle %d", i)
+			}
+			break
+		}
+	}
+	guard.Reset("0/0")
+	if guard.Add("0/0", `{"path":"new"}`, true) {
+		t.Fatal("reset call retained repeated-argument state")
+	}
+	var calls ToolArgumentGuard
+	if calls.Add("0/0", strings.Repeat("x", 4<<10), true) {
+		t.Fatal("single non-repeated argument rejected")
+	}
+	if calls.Add("0/0", strings.Repeat("x", 4<<10), true) ||
+		calls.Add("0/0", strings.Repeat("x", 4<<10), true) {
+		t.Fatal("repeated word-bearing argument rejected too early")
+	}
+	if !calls.Add("0/0", strings.Repeat("x", 4<<10), true) {
+		t.Fatal("repeated word-bearing argument was not rejected")
+	}
+}
+
 func TestResponsesContinuationCannotLoseHistoryDuringConversion(t *testing.T) {
 	for _, previous := range []any{"resp_previous", " ", 7, map[string]any{"id": "resp_previous"}} {
 		body := map[string]any{"model": "test", "previous_response_id": previous, "input": "next", "store": false}
