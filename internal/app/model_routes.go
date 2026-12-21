@@ -120,7 +120,7 @@ func routeCatalogEntry(route store.ModelRoute, members []string, catalog map[str
 		}
 		known++
 		vision = vision || modelHasVision(m)
-		c := firstInt(m, "context_length", "context_window")
+		c := modelWindow(m)
 		o := firstInt(m, "max_output_tokens", "max_output")
 		contextKnown = contextKnown && c > 0
 		outputKnown = outputKnown && o > 0

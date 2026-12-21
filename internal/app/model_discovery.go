@@ -2,8 +2,26 @@ package app
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 )
+
+func modelWindow(item map[string]any) int {
+	for _, key := range []string{"context_length", "context_window", "max_input_tokens"} {
+		v := item[key]
+		switch n := v.(type) {
+		case int:
+			if n > 0 {
+				return n
+			}
+		case float64:
+			if n > 0 && n < 1<<(strconv.IntSize-1) && float64(int(n)) == n {
+				return int(n)
+			}
+		}
+	}
+	return 0
+}
 
 // Project only the public response; provider catalogs keep their native metadata.
 func publicModelEntry(item map[string]any) map[string]any {
@@ -68,8 +86,12 @@ func publicModelEntry(item map[string]any) map[string]any {
 		}
 	}
 	out["modalities"] = map[string]any{"input": input, "output": output}
-	if window := firstInt(item, "context_window", "context_length"); window > 0 {
+	if window := modelWindow(item); window > 0 {
+		out["context_length"] = window
 		out["context_window"] = window
+	} else {
+		delete(out, "context_window")
+		delete(out, "context_length")
 	}
 	if slices.Contains(endpoints, "/messages") {
 		out["api_capabilities"] = map[string]any{"anthropic_messages": map[string]any{}}

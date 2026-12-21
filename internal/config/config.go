@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 )
@@ -185,7 +186,7 @@ func Load(args []string) *Config {
 		QueryConcurrency:          positiveEnvInt("QUERY_CONCURRENCY", 4),
 		BodyReadConcurrency:       positiveEnvInt("BODY_READ_CONCURRENCY", 4),
 		RequestBodyBudget:         int64(max(0, envInt("REQUEST_BODY_BUDGET", int(bodyBudget)))),
-		ResponseHistoryBytes:      int64(max(0, envInt("RESPONSE_HISTORY_BYTES", 256<<20))),
+		ResponseHistoryBytes:      ResponseHistoryBudget(),
 		ResponseHistoryTTLSeconds: max(0, envInt("RESPONSE_HISTORY_TTL_SECONDS", 21600)),
 		MaxResponseBytes:          responseLimit,
 		MaxJSONItems:              max(0, envInt("MAX_JSON_ITEMS", DefaultMaxJSONItems)),
@@ -309,6 +310,15 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+func ResponseHistoryBudget() int64 {
+	limit := debug.SetMemoryLimit(-1)
+	budget := 256 << 20
+	if limit > 0 {
+		budget = int(max(1<<20, min(limit/4, 256<<20)))
+	}
+	return int64(max(0, envInt("RESPONSE_HISTORY_BYTES", budget)))
 }
 
 func envInt(k string, def int) int {

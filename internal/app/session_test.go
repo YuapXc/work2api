@@ -182,7 +182,7 @@ func TestPublicModelDiscoveryScopesAliasesAndGroups(t *testing.T) {
 		if i == 1 {
 			levels, def, native = []string{"high", "max"}, "max", "responses"
 		}
-		err := o.runtimes.Register(&discoveryCatalogProbe{routeProtocolProbe: routeProtocolProbe{registryProbe: registryProbe{name: name, prefix: name + "/"}}, entries: []provider.CatalogModel{{ID: name + "/model", Name: name, Context: 200000 - i*100000, Modalities: []string{"text"}, Extra: map[string]any{"account_uids": []string{"private"}, "reasoning": map[string]any{"supportsReasoning": true, "onlyReasoning": true, "supportedEfforts": levels, "defaultEffort": def}, "native_protocol": native}}}})
+		err := o.runtimes.Register(&discoveryCatalogProbe{routeProtocolProbe: routeProtocolProbe{registryProbe: registryProbe{name: name, prefix: name + "/"}}, entries: []provider.CatalogModel{{ID: name + "/model", Name: name, Modalities: []string{"text"}, Extra: map[string]any{"max_input_tokens": 200000 - i*100000, "account_uids": []string{"private"}, "reasoning": map[string]any{"supportsReasoning": true, "onlyReasoning": true, "supportedEfforts": levels, "defaultEffort": def}, "native_protocol": native}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -228,6 +228,13 @@ func TestPublicModelDiscoveryScopesAliasesAndGroups(t *testing.T) {
 			}
 		}
 		alias, group := byID["friendly"], byID["group/test"]
+		expected := 100000.0
+		if key == "limited" {
+			expected = 200000
+		}
+		if alias["context_window"] != 200000.0 || group["context_length"] != expected || group["context_window"] != expected {
+			t.Fatal("incorrect scoped window", alias, group)
+		}
 		if alias == nil || group == nil || alias["modalities"] == nil {
 			t.Fatal("alias/group metadata missing", byID)
 		}
@@ -1792,7 +1799,8 @@ func TestLiveDomesticResponsesCacheContinuation(t *testing.T) {
 	o.wb.Catalog = models.New(o.wb.Pool, o.db)
 	o.wb.Catalog.Refresh()
 	o.wb.UpstreamClient = upstream.Shared()
-	o.cfg.ResponseHistoryBytes = 256 << 20
+	o.cfg.ResponseHistoryBytes = config.ResponseHistoryBudget()
+	t.Logf("history budget=%d", o.cfg.ResponseHistoryBytes)
 	o.cfg.ResponseHistoryTTLSeconds = 21600
 	if _, err := o.db.CreateApp("live-cache", o.hashKey("live-cache-key"), "", "", "", "", 0); err != nil {
 		t.Fatal(err)
@@ -1824,7 +1832,7 @@ func TestLiveDomesticResponsesCacheContinuation(t *testing.T) {
 		t.Logf("responses stream=%t completed=true checks=%d elapsed_ms=%d", body["stream"] == true, checks, time.Since(start).Milliseconds())
 		return w
 	}
-	first := invoke(map[string]any{"model": "workbuddy/deepseek-v4.1-flash", "stream": true, "max_output_tokens": 128, "reasoning": map[string]any{"effort": "off"}, "input": "For a transport check, output exactly this plain text without quotes or Markdown: event: response.completed"})
+	first := invoke(map[string]any{"model": "workbuddy/deepseek-v4.1-flash", "stream": true, "max_output_tokens": 128, "reasoning": map[string]any{"effort": "off"}, "input": "Copy the following literal line exactly including the word event, colon and space. Do not add commentary.\nevent: response.completed"})
 	id, firstOutput, ok := readResponseHistoryResult(bytes.NewReader(first.Body.Bytes()), first.Header().Get("Content-Type"))
 	if !ok || id == "" {
 		t.Fatal("live SSE did not complete")
@@ -1941,5 +1949,34 @@ func TestHistorySpoolBoundaries(t *testing.T) {
 			t.Fatal("spilled response unavailable", size)
 		}
 		w.close()
+	}
+}
+
+func BenchmarkDiscoveryWindow(b *testing.B) {
+	for _, key := range []string{"context_length", "max_input_tokens"} {
+		b.Run(key, func(b *testing.B) {
+			item := map[string]any{"id": "opencode/m", key: 128000, "max_output_tokens": 4096, "vision": true}
+			for b.Loop() {
+				publicModelEntry(item)
+			}
+		})
+	}
+}
+func TestDiscoveryWindowFallback(t *testing.T) {
+	item := map[string]any{"context_length": 100, "context_window": 90, "max_input_tokens": 80, "max_output_length": 999}
+	if got := publicModelEntry(item); got["context_window"] != 100 || got["max_input_tokens"] != 80 || got["max_output_tokens"] != nil {
+		t.Fatal(got)
+	}
+	item["context_length"] = 1.5
+	if modelWindow(item) != 90 {
+		t.Fatal("valid window ignored")
+	}
+	item["context_window"] = 0
+	for _, invalid := range []any{-1, 1.1, "100", 1e30, nil} {
+		item["max_input_tokens"] = invalid
+		got := publicModelEntry(item)
+		if got["context_window"] != nil || got["context_length"] != nil {
+			t.Fatal(got)
+		}
 	}
 }
