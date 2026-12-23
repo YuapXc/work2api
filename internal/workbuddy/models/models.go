@@ -165,6 +165,24 @@ func (r *Registry) ListCached() []map[string]any {
 	return r.catalogViewLocked()
 }
 
+// SelectedCached applies the same per-site offline filtering as ListCached.
+func (r *Registry) SelectedCached(requested map[string]bool) []map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now().Unix()
+	accounts := make(map[string]*pool.Account)
+	out := make([]map[string]any, 0, len(requested))
+	for member, enabled := range requested {
+		if !enabled || !strings.HasPrefix(member, "workbuddy/") {
+			continue
+		}
+		entry := r.modelLocked(strings.TrimPrefix(member, "workbuddy/"))
+		if visible := r.visibleEntryLocked(entry, now, accounts); visible != nil {
+			out = append(out, withStandardFields(visible))
+		}
+	}
+	return out
+}
 func (r *Registry) AccessModels() []map[string]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()

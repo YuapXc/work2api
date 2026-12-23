@@ -56,10 +56,20 @@ func (r *Runtime) PortalModels(_ context.Context, models map[string]bool, discov
 	return out
 }
 func (r *Runtime) Models(ctx context.Context) []provider.CatalogModel {
-	var out []provider.CatalogModel
-	for _, m := range r.Catalog.ListCached() {
-		m["catalog_source"] = r.Catalog.Source()
-		m["catalog_stale"] = r.Catalog.Stale()
+	return r.SelectedModels(ctx, nil)
+}
+func (r *Runtime) SelectedModels(_ context.Context, requested map[string]bool) []provider.CatalogModel {
+	var entries []map[string]any
+	if requested == nil {
+		entries = r.Catalog.ListCached()
+	} else {
+		entries = r.Catalog.SelectedCached(requested)
+	}
+	source, stale := r.Catalog.Source(), r.Catalog.Stale()
+	out := make([]provider.CatalogModel, 0, len(entries))
+	for _, m := range entries {
+		m["catalog_source"] = source
+		m["catalog_stale"] = stale
 		out = append(out, provider.CatalogModel{ID: ToStr(m["id"]), Name: ToStr(m["name"]), Extra: m})
 	}
 	return out

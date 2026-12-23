@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"time"
 )
 
 type responseLimitKey struct{}
@@ -62,9 +63,27 @@ func LimitReader(ctx context.Context, r io.Reader) io.Reader {
 	return &responseReader{r: r, left: limit}
 }
 
-// ReadBody always bounds buffered JSON/error bodies, even in an unbounded SSE
-// context. A smaller diagnostic limit may be supplied by callers.
-func ReadBody(ctx context.Context, body io.ReadCloser, limit int64) ([]byte, error) {
+// ReadAndCloseErrorBody limits diagnostic reads separately from long-lived generation streams.
+func ReadAndCloseErrorBody(ctx context.Context, body io.ReadCloser) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { _ = body.Close() })
+	defer func() {
+		if stop() {
+			_ = body.Close()
+		}
+	}()
+	data, err := io.ReadAll(LimitReader(bufferedContext(ctx, 1<<20), body))
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func bufferedContext(ctx context.Context, limit int64) context.Context {
 	current := ResponseLimit(ctx)
 	if current == 0 {
 		current, _ = ctx.Value(bufferedResponseLimitKey{}).(int64)
@@ -75,7 +94,12 @@ func ReadBody(ctx context.Context, body io.ReadCloser, limit int64) ([]byte, err
 	if limit > 0 && limit < current {
 		current = limit
 	}
-	ctx = WithResponseLimit(ctx, current)
+	return WithResponseLimit(ctx, current)
+}
+
+// ReadBody bounds buffered responses even in an unbounded SSE context.
+func ReadBody(ctx context.Context, body io.ReadCloser, limit int64) ([]byte, error) {
+	ctx = bufferedContext(ctx, limit)
 	watch := NewWatch(body, ctx, 0, 0)
 	defer watch.Close()
 	data, err := io.ReadAll(watch.Reader(body))
@@ -85,7 +109,10 @@ func ReadBody(ctx context.Context, body io.ReadCloser, limit int64) ([]byte, err
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return data, err
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 type responseReader struct {

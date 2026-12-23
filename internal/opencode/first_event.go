@@ -160,7 +160,8 @@ func doCompatibleInferenceAttempt(client *http.Client, req *http.Request, from p
 // then disarm it atomically. A timer must never kill an established stream.
 func doInferenceAttempt(client *http.Client, req *http.Request, from protocol.Protocol, timeout ...time.Duration) (*http.Response, error) {
 	if len(timeout) == 0 || timeout[0] <= 0 {
-		return readInferenceAttempt(client, req, from)
+		resp, err := readInferenceAttempt(client, req, from)
+		return finishInferenceAttempt(req.Context(), resp, err)
 	}
 	ctx, cancel := context.WithCancel(req.Context())
 	var connected, written, answered atomic.Bool
@@ -204,6 +205,18 @@ func doInferenceAttempt(client *http.Client, req *http.Request, from protocol.Pr
 		return nil, &attemptError{err, phase}
 	}
 	resp.Body = &attemptBody{ReadCloser: resp.Body, cancel: cancel}
+	return finishInferenceAttempt(req.Context(), resp, nil)
+}
+
+func finishInferenceAttempt(ctx context.Context, resp *http.Response, err error) (*http.Response, error) {
+	if err != nil || resp.StatusCode/100 == 2 {
+		return resp, err
+	}
+	// Preserve the rejection status even if its diagnostic body stalls or is cut short.
+	data, _ := streamwatch.ReadAndCloseErrorBody(ctx, resp.Body)
+	resp.Body = &bufferedErrorBody{bytes.NewReader(data)}
+	resp.ContentLength = int64(len(data))
+	resp.Header.Del("Content-Length")
 	return resp, nil
 }
 

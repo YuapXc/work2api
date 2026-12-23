@@ -366,6 +366,11 @@ func (r *Runtime) ResolveCatalogName(_ provider.Protocol, model string, visible 
 	return model, false, nil
 }
 
+func (r *Runtime) SelectedModels(_ context.Context, requested map[string]bool) []provider.CatalogModel {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.modelsLocked(requested)
+}
 func (r *Runtime) modelsLocked(requested map[string]bool) []provider.CatalogModel {
 	maxMode := r.maxModeEnabled()
 	merged := map[string]provider.CatalogModel{}
@@ -375,6 +380,10 @@ func (r *Runtime) modelsLocked(requested map[string]bool) []provider.CatalogMode
 		}
 		now := time.Now()
 		for _, m := range a.Models {
+			name := "trae/" + strings.ToLower(m.ID)
+			if requested != nil && !requested[name] {
+				continue
+			}
 			if len(a.ModelCooldowns) > 0 {
 				key := strings.ToLower(m.ID)
 				identity, _ := a.modelIdentityFor(m.ID, false, func(identity *auth.Auth) bool {
@@ -387,10 +396,6 @@ func (r *Runtime) modelsLocked(requested map[string]bool) []provider.CatalogMode
 			}
 			m = m.WithMaxMode(maxMode)
 			m.ContextWindow = m.EffectiveContextWindow()
-			name := "trae/" + strings.ToLower(m.ID)
-			if requested != nil && !requested[name] {
-				continue
-			}
 			m = displayPricing(a, m)
 			entry := merged[name]
 			if entry.ID == "" {

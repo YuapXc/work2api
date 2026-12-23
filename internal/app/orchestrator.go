@@ -455,7 +455,7 @@ func (s *Server) prepareModel(principal *Principal, payload map[string]any, prot
 		return errBody(503, "统一模型配置暂不可用", "server_error")
 	} else if route != nil {
 		facts := inspectRouteRequest(payload)
-		members, aerr := s.routeCandidatesWithFacts(principal, *route, facts, s.physicalCatalogForMembers(route.Members))
+		members, aerr := s.routeCandidatesWithFacts(principal, *route, facts, s.physicalCatalogForMembers(context.Background(), route.Members))
 		if aerr != nil {
 			return aerr
 		}

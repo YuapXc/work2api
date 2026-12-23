@@ -781,6 +781,17 @@ func (w *responseHistoryWriter) captureEvents(p []byte) bool {
 }
 
 func keepHistoryFrame(frame []byte) bool {
+	// Match only the compact, single-data-line form also skipped by the final decoder.
+	data := frame
+	if bytes.HasPrefix(data, []byte("event:")) {
+		_, data, _ = bytes.Cut(data, []byte{'\n'})
+	}
+	if payload, ok := bytes.CutPrefix(data, []byte("data:")); ok {
+		line, rest, _ := bytes.Cut(payload, []byte{'\n'})
+		if (bytes.Equal(rest, []byte("\n")) || bytes.Equal(rest, []byte("\r\n"))) && responseHistoryIgnorableEvent(bytes.TrimSpace(line)) {
+			return false
+		}
+	}
 	for _, kind := range [...]string{"response.output_item.done", "response.completed", "response.incomplete", "response.failed", "error"} {
 		if bytes.Contains(frame, []byte(kind)) {
 			return true

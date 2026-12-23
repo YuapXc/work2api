@@ -29,6 +29,11 @@ type CatalogModel struct {
 	Extra      map[string]any // merged verbatim into the exposed catalog entry
 }
 
+// SelectedCatalog projects requested physical IDs with the same visibility as Models.
+type SelectedCatalog interface {
+	SelectedModels(context.Context, map[string]bool) []CatalogModel
+}
+
 type QueueDiagnostics struct {
 	Waits          int      `json:"waits"`
 	WaitMS         int64    `json:"wait_ms"`

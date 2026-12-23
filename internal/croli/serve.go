@@ -100,9 +100,11 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report
 	if err != nil {
 		return report, apiErrorFor(err)
 	}
-	defer response.Body.Close()
 	if response.StatusCode/100 != 2 {
-		raw, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+		raw, readErr := streamwatch.ReadAndCloseErrorBody(ctx, response.Body)
+		if readErr != nil {
+			return report, apiErrorFor(readErr)
+		}
 		failure := decodeCloudError(response.StatusCode, raw)
 		mapped := apiErrorFor(failure)
 		if api, ok := mapped.(*provider.APIError); ok {
@@ -112,6 +114,7 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report
 		}
 		return provider.UsageReport{Status: "error", AccountUID: report.AccountUID, Error: failure.Message}, mapped
 	}
+	defer response.Body.Close()
 	w := req.Writer
 	contentType := strings.ToLower(response.Header.Get("Content-Type"))
 	sse := stream || strings.Contains(contentType, "text/event-stream")
@@ -238,6 +241,12 @@ func apiErrorFor(err error) error {
 			apiErr.RetryAfter = 30
 		}
 		return apiErr
+	}
+	if errors.Is(err, streamwatch.ErrResponseTooLarge) {
+		return provider.NewAPIError(502, "Croli 上游错误响应过大", "response_limit")
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return provider.NewAPIError(502, "Croli 上游错误响应中断", "upstream_error")
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return provider.NewAPIError(http.StatusGatewayTimeout, "Croli 上游请求超时", "upstream_timeout")

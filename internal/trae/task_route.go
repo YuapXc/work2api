@@ -22,6 +22,7 @@ type taskRoute struct {
 }
 
 type taskAttempt struct {
+	before    taskRoute
 	attempted bool
 	preferred bool
 	refusal   error
@@ -86,14 +87,15 @@ func (t *taskAttempt) open(ctx context.Context, r *Runtime, request *http.Reques
 	streamwatch.AttemptHeaders(ctx, status, resp.Header)
 	streamwatch.AttemptResult(ctx, status)
 	if status < 200 || status >= 300 || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
-		defer resp.Body.Close()
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		t.rejectHTTP(status, raw)
+		raw, readErr := streamwatch.ReadAndCloseErrorBody(ctx, resp.Body)
+		if readErr == nil {
+			t.rejectHTTP(status, raw)
+		}
 		return
 	}
 	watch := streamwatch.NewWatch(resp.Body, ctx, 300*time.Second, 0)
 	events := newEvents(watch.Reader(resp.Body))
-	events.task = &taskStream{tools: tools}
+	events.task = &taskStream{tools: tools, body: resp.Body, ctx: ctx}
 	for {
 		e, err := events.next()
 		if err != nil {
@@ -140,7 +142,7 @@ func (t *taskAttempt) try(ctx context.Context, r *Runtime, ref provider.AccountR
 	}
 	r.mu.Lock()
 	current := r.accounts[ref.LocalID] == a && a.Enabled && a.Identities[identity.Variant] == identity
-	before := a.task
+	t.before = a.task
 	r.mu.Unlock()
 	if !current {
 		if t.preferred {
@@ -163,12 +165,8 @@ func (t *taskAttempt) try(ctx context.Context, r *Runtime, ref provider.AccountR
 		return ctx.Err()
 	}
 	r.mu.Lock()
-	if r.accounts[ref.LocalID] == a && a.Identities[identity.Variant] == identity && a.task == before {
-		if t.stream != nil && !t.preferred {
-			a.task = taskRoute{identity, time.Now().Add(time.Hour)}
-		} else if t.preferred && t.stream == nil && t.refusal == nil {
-			a.task = taskRoute{}
-		}
+	if t.preferred && t.stream == nil && t.refusal == nil && r.accounts[ref.LocalID] == a && a.Identities[identity.Variant] == identity && a.task == t.before {
+		a.task = taskRoute{}
 	}
 	r.mu.Unlock()
 	if t.preferred && t.stream == nil {

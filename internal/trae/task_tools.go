@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"work2api/internal/jsonutil"
 )
 
 type taskTools []map[string]any
@@ -19,7 +21,7 @@ func taskJSON(v any) string {
 	if s, ok := v.(string); ok {
 		return s
 	}
-	b, _ := json.Marshal(v)
+	b, _ := jsonutil.MarshalWire(v)
 	return string(b)
 }
 func taskObject(v any) map[string]any {

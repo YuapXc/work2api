@@ -6,8 +6,22 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
+func TestErrorBodyDeadlineAndLimit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if data, err := ReadAndCloseErrorBody(ctx, newFakeBody()); !errors.Is(err, context.DeadlineExceeded) || data != nil {
+		t.Fatal("deadline", err)
+	}
+	for _, n := range []int{1 << 20, 1<<20 + 1} {
+		data, err := ReadAndCloseErrorBody(t.Context(), io.NopCloser(strings.NewReader(strings.Repeat("x", n))))
+		if n == 1<<20 && (err != nil || len(data) != n) || n > 1<<20 && (!errors.Is(err, ErrResponseTooLarge) || data != nil) {
+			t.Fatal(n, len(data), err)
+		}
+	}
+}
 func TestResponseLimitRejectsOverflowWithoutSilentTruncation(t *testing.T) {
 	ctx := WithResponseLimit(context.Background(), 4)
 	for _, tc := range []struct {

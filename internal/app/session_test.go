@@ -1721,6 +1721,17 @@ func TestResponseHistoryStructuredTerminalPublication(t *testing.T) {
 		}
 	}
 }
+func TestHistoryFrameMarkerInsideDelta(t *testing.T) {
+	for _, kind := range []string{"response.completed", "response.incomplete", "error", "response.output_item.done"} {
+		frame := "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"" + kind + "\"}\r\n\r\n"
+		if keepHistoryFrame([]byte(frame)) {
+			t.Fatal("kept ordinary delta", kind)
+		}
+		if !keepHistoryFrame([]byte("data: {\"type\":\"" + kind + "\"}\n\n")) {
+			t.Fatal("lost terminal", kind)
+		}
+	}
+}
 func BenchmarkResponseHistoryCapture(b *testing.B) {
 	for _, marked := range []bool{false, true} {
 		b.Run(fmt.Sprint(marked), func(b *testing.B) {

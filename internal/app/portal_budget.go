@@ -54,7 +54,7 @@ func (s *Server) refreshPortalRequest(w http.ResponseWriter, r *http.Request, p 
 			}
 		}
 		if route != nil {
-			members, aerr := s.routeCandidatesWithFacts(fresh, *route, routeFacts, s.physicalCatalogForMembers(route.Members))
+			members, aerr := s.routeCandidatesWithFacts(fresh, *route, routeFacts, s.physicalCatalogForMembers(r.Context(), route.Members))
 			if aerr != nil {
 				return aerr
 			}

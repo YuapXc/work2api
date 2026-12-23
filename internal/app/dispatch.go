@@ -123,14 +123,14 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 			writer.Header().Del("Content-Length")
 		}
 	}
-	if err != nil {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		report.Status, report.Error = "incomplete", "client canceled"
+	} else if err != nil {
 		if report.Status != "incomplete" {
 			report.Status = "error"
 		}
 		report.Error = err.Error()
-		if errors.Is(ctx.Err(), context.Canceled) {
-			report.Status, report.Error = "incomplete", "client canceled"
-		} else if writer.committed {
+		if writer.committed {
 			if route, ok := w.(*routeWriter); ok && route.discardHeartbeat() {
 				writer.committed = false
 			}
@@ -151,7 +151,7 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 	}
 	if !report.Recorded {
 		report.RequestedLimits = requestedLimits
-		s.o.logRuntimeUsageDiagnostic(report, string(proto), resolved, t0, principal.AppName, principal.UserID, principal.AppID, requestdiag.UsageDiagnostics(r.Context()), r.Context())
+		s.o.logRuntimeUsageDiagnostic(report, string(proto), resolved, t0, principal.AppName, principal.UserID, principal.AppID, requestdiag.UsageDiagnostics(ctx), ctx)
 	}
 	if !report.Recorded {
 		streamwatch.Outcome(r.Context(), report.Status)
@@ -246,19 +246,25 @@ func (o *Orchestrator) runtimeModels(ctx context.Context) []map[string]any {
 	return runtimeModelsFrom(ctx, o.runtimes.Runtimes(), nil)
 }
 
-func runtimeModelsFrom(ctx context.Context, runtimes []provider.Runtime, include func(string) bool) []map[string]any {
+func runtimeModelsFrom(ctx context.Context, runtimes []provider.Runtime, selected map[string]bool) []map[string]any {
 	var out []map[string]any
 	for _, rt := range runtimes {
 		if !rt.Ready() && rt.Prefix() != "" {
 			continue
 		}
-		for _, m := range rt.Models(ctx) {
-			if include != nil {
+		var models []provider.CatalogModel
+		if subset, ok := rt.(provider.SelectedCatalog); ok && selected != nil {
+			models = subset.SelectedModels(ctx, selected)
+		} else {
+			models = rt.Models(ctx)
+		}
+		for _, m := range models {
+			if selected != nil {
 				id := m.ID
 				if extraID, ok := m.Extra["id"]; ok {
 					id = str2(extraID)
 				}
-				if !include(id) {
+				if !selected[physicalModel(id)] {
 					continue
 				}
 			}

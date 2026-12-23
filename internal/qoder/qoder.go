@@ -336,6 +336,9 @@ func (r *Runtime) Models(context.Context) []provider.CatalogModel {
 	return r.catalogModels(nil, nil)
 }
 
+func (r *Runtime) SelectedModels(_ context.Context, requested map[string]bool) []provider.CatalogModel {
+	return r.catalogModels(requested, nil)
+}
 func (r *Runtime) catalogModels(requested map[string]bool, byAccount map[string]map[string]provider.CatalogModel) []provider.CatalogModel {
 	if !r.Ready() {
 		return nil

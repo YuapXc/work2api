@@ -415,6 +415,13 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 					report.UpstreamRoute = "agent_task"
 					report.EffectiveLimits = map[string]int{}
 					out, err := deliver(task.stream, task.events, task.first, nil)
+					if err == nil && ctx.Err() == nil && !task.preferred {
+						r.mu.Lock()
+						if r.accounts[ref.LocalID] == a && a.Identities[identity.Variant] == identity && a.task == task.before {
+							a.task = taskRoute{identity, time.Now().Add(time.Hour)}
+						}
+						r.mu.Unlock()
+					}
 					return out, err, true
 				}
 			}

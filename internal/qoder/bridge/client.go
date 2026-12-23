@@ -274,8 +274,7 @@ func (c *BearerClient) openStreamLines(ctx context.Context, fullURL string, json
 			return &streamOpenError{WrapTransportError(err)}
 		}
 		if resp.StatusCode != 200 {
-			body, readErr := streamwatch.ReadBody(ctx, resp.Body, 1<<20)
-			resp.Body.Close()
+			body, readErr := streamwatch.ReadAndCloseErrorBody(ctx, resp.Body)
 			if readErr != nil {
 				return readErr
 			}

@@ -9,13 +9,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math/big"
 	"net/http"
 	"strings"
 	"time"
 
+	"work2api/internal/jsonutil"
 	"work2api/internal/trae/auth"
 	"work2api/internal/trae/upstream"
 )
@@ -43,7 +43,7 @@ func taskVariables(device, model, prompt, system string, now time.Time) (string,
 		instruction = system
 	}
 	now = now.In(time.FixedZone("Asia/Shanghai", 8*3600))
-	raw, err := json.Marshal(map[string]any{
+	raw, err := jsonutil.MarshalWire(map[string]any{
 		"agent_name": "Agent", "agent_type": "solo_agent", "is_solo_mode": true, "is_in_chat_mode": false, "is_in_plan_v2": true,
 		"finish_tool_name": "finish", "response_can_be_text": true, "native_function_call": true, "is_auto_mode": false,
 		"powered_by": model, "date": now.Format("2006-01-02"), "current_time": now.Format("20060102 00:00:00, Monday"), "user_timezone": "Asia/Shanghai",
@@ -75,10 +75,11 @@ func taskRequest(a *auth.Auth, model, conv, effort, prompt, system string, tools
 	if err != nil {
 		return nil, err
 	}
-	query, err := json.Marshal([]any{map[string]any{"type": "text", "data": map[string]string{"content": prompt}}})
+	queryBytes, err := jsonutil.MarshalWire([]any{map[string]any{"type": "text", "data": map[string]string{"content": prompt}}})
 	if err != nil {
 		return nil, err
 	}
+	query := string(queryBytes)
 	rules := []any{}
 	if system != "" {
 		rules = append(rules, map[string]string{"file_path": "SYSTEM_INSTRUCTIONS.md", "content": system, "rule_type": "always_apply"})
@@ -90,7 +91,7 @@ func taskRequest(a *auth.Auth, model, conv, effort, prompt, system string, tools
 		"ide_version": taskVersion, "plugin_channel": "stable_cn", "agent_type": "solo_agent", "function": "solo_agent",
 		"config_name": model, "model_name": model, "config_source": 1, "agent_version": "v3", "mode_type": 2, "is_solo_mode": true,
 		"session_type": "side_chat", "permission_profile_id": "auto_approval", "extra": map[string]string{"auth_token": token, "user_scope": "marscode"},
-		"query": string(query), "user_input": map[string]any{"id": randomID()[:24], "messages": []any{map[string]string{"type": "text", "text_content": prompt}}, "query": string(query)},
+		"query": query, "user_input": map[string]any{"id": randomID()[:24], "messages": []any{map[string]string{"type": "text", "text_content": prompt}}, "query": query},
 		"history_id_list": []any{}, "missing_history": nil, "available_tool_list": []any{}, "mcp_tool_list": list, "mcp_tool_name": names,
 		"render_context": map[string]any{"variables": variables, "references": map[string]any{}},
 		"request_seq":    1, "queue_id": nil, "custom_agent_list": []any{}, "custom_subagent_info": map[string]any{},
@@ -103,7 +104,7 @@ func taskRequest(a *auth.Auth, model, conv, effort, prompt, system string, tools
 	if effort != "" {
 		body["reasoning_effort_level"] = effort
 	}
-	plain, err := json.Marshal(body)
+	plain, err := jsonutil.MarshalWire(body)
 	if err != nil {
 		return nil, err
 	}
@@ -151,10 +152,13 @@ func sealTask(plain, pin []byte, at string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	nonce := make([]byte, gcm.NonceSize(), gcm.NonceSize()+len(plain)+gcm.Overhead())
+	nonce := make([]byte, gcm.NonceSize())
 	rand.Read(nonce)
-	b := gcm.Seal(nonce, nonce, plain, []byte(at))
-	encoded := make([]byte, base64.StdEncoding.EncodedLen(len(b)))
-	base64.StdEncoding.Encode(encoded, b)
+	ciphertext := gcm.Seal(plain[:0], nonce, plain, []byte(at))
+	// The protocol's 12-byte nonce ends at a base64 block boundary.
+	offset := base64.StdEncoding.EncodedLen(len(nonce))
+	encoded := make([]byte, offset+base64.StdEncoding.EncodedLen(len(ciphertext)))
+	base64.StdEncoding.Encode(encoded[:offset], nonce)
+	base64.StdEncoding.Encode(encoded[offset:], ciphertext)
 	return encoded, nil
 }

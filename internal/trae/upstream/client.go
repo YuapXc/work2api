@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"work2api/internal/jsonutil"
+	"work2api/internal/streamwatch"
 	"work2api/internal/trae/auth"
 )
 
@@ -383,8 +384,14 @@ func (c *Client) ChatPreparedStreamWithHeaders(a *auth.Auth, prepared []byte, co
 		return nil, 0, nil, nil, err
 	}
 	if resp.StatusCode >= 400 || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
+		readCtx := req.Context()
+		if resp.Request != nil {
+			readCtx = resp.Request.Context()
+		}
+		raw, readErr := streamwatch.ReadAndCloseErrorBody(readCtx, resp.Body)
+		if readErr != nil {
+			return nil, resp.StatusCode, nil, resp.Header.Clone(), readErr
+		}
 		kind := Classify(resp.StatusCode, string(raw))
 		log.Printf("Trae upstream status=%d kind=%s", resp.StatusCode, kind)
 		return nil, resp.StatusCode, raw, resp.Header.Clone(), nil

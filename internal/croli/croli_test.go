@@ -285,6 +285,36 @@ func TestSwitchDiscardsLateCatalog(t *testing.T) {
 	}
 }
 
+func TestBrokenForbiddenKeepsRegistration(t *testing.T) {
+	rt := testRuntime(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/relay":
+			io.WriteString(w, `{"resources":[{"url":"http://`+r.Host+`/v1","sk":"csk_test","models":["m"]}]}`)
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Length", "128")
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"error":{"code":"access_denied"}}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	rt.relayURL = server.URL + "/relay"
+	rt.cloudBaseURL = server.URL + "/v1"
+	a := testAuth(time.Now().Add(time.Hour))
+	a.DeviceRegistered = true
+	if err := rt.addAccount(a); err != nil {
+		t.Fatal(err)
+	}
+	acct := rt.accounts[a.UID]
+	_, err := rt.signedDo(t.Context(), acct, http.MethodPost, "/v1/chat/completions", []byte("{}"), "m")
+	if err != io.ErrUnexpectedEOF || !acct.auth.DeviceRegistered {
+		t.Fatal(err, acct.auth.DeviceRegistered)
+	}
+}
+
 func TestServeRelaysChatAndVerifiesSignature(t *testing.T) {
 	rt := testRuntime(t)
 	var mu sync.Mutex

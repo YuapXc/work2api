@@ -142,7 +142,7 @@ func TestTaskRefusalAndBudget(t *testing.T) {
 					t.Fatal(err, n.Load())
 				}
 			case "partial":
-				if report.Status != "incomplete" || n.Load() != 2 {
+				if report.Status != "incomplete" || n.Load() != 2 || a.task.identity != nil {
 					t.Fatal(report, err, n.Load())
 				}
 			case "enterprise", "revoked":
@@ -180,6 +180,89 @@ func TestTaskHTTPRefusal(t *testing.T) {
 		}
 	}
 }
+func BenchmarkTaskRequestLong(b *testing.B) {
+	for _, n := range []int{65536, 1048576} {
+		for _, style := range []string{"text", "code"} {
+			b.Run(fmt.Sprint(n, style), func(b *testing.B) {
+				pattern := "abcdefg "
+				if style == "code" {
+					pattern = "a<b && c>d;\n"
+				}
+				content := strings.Repeat(pattern, n/len(pattern))
+				body := taskInput("m", true).Payload
+				body["messages"] = []any{map[string]any{"role": "user", "content": content}}
+				a := &auth.Auth{UID: "test", AccessToken: "fake"}
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					prompt, sys, tools := taskPrompt(body)
+					req, err := taskRequest(a, "m", conversationID(""), "", prompt, sys, tools)
+					if err != nil {
+						b.Fatal(err)
+					}
+					b.ReportMetric(float64(req.ContentLength), "wire-B")
+				}
+			})
+		}
+	}
+}
+func TestTaskIntermediateCompletion(t *testing.T) {
+	s := &taskStream{}
+	if _, err := s.parse("turn_completion", `{"task_completion":false}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.parse("output", `{"response":"more"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.end(); err != io.ErrUnexpectedEOF {
+		t.Fatal(err)
+	}
+}
+
+func TestTaskTailCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name, tail string
+		wantErr    bool
+	}{
+		{"late usage", "event: token_usage\ndata: {\"prompt_tokens\":4,\"completion_tokens\":2}\n\n", false},
+		{"late error", "event: error\ndata: {\"code\":4011}\n\n", true},
+		{"new unfinished turn", "event: output\ndata: {\"response\":\"more\"}\n\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, writer := io.Pipe()
+			defer body.Close()
+			fallback := time.AfterFunc(4*time.Second, func() { body.Close() })
+			defer fallback.Stop()
+			defer writer.Close()
+			events := newEvents(body)
+			events.task = &taskStream{ctx: t.Context(), body: body}
+			defer events.task.stopTail()
+			go func() {
+				defer writer.Close()
+				io.WriteString(writer, "event: output\ndata: {\"response\":\"ok\"}\n\nevent: turn_completion\ndata: {\"task_completion\":true}\n\n")
+				io.WriteString(writer, tc.tail)
+				if !tc.wantErr {
+					<-t.Context().Done()
+				}
+			}()
+			first, err := events.next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf strings.Builder
+			err = normalizeStream(&buf, events, first, "m", nil)
+			if !tc.wantErr && !events.task.tailExpired.Load() {
+				t.Fatal("tail did not terminate")
+			}
+			if tc.wantErr != (err != nil) {
+				t.Fatal(err)
+			}
+			if !tc.wantErr && (!strings.Contains(buf.String(), `"completion_tokens":2`) || strings.Count(buf.String(), "[DONE]") != 1) {
+				t.Fatal(buf.String())
+			}
+		})
+	}
+}
+
 func TestTaskImagesAndTools(t *testing.T) {
 	img := map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_image", "image_url": "private"}}}
 	body := map[string]any{"messages": []any{img}}

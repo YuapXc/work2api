@@ -942,6 +942,30 @@ func TestEveryModelProtocolUsesAdmission(t *testing.T) {
 	}
 }
 
+type canceledRouteRuntime struct{ routeProtocolProbe }
+
+func (*canceledRouteRuntime) Serve(_ context.Context, req provider.ServeRequest) (provider.UsageReport, error) {
+	_, err := req.Writer.Write([]byte("data: test\n\n"))
+	return provider.UsageReport{AccountUID: "test-user", InputTokens: 23}, err
+}
+func TestClientCancelKeepsUsageWithoutHealthPenalty(t *testing.T) {
+	o, _ := newDNSFailoverOrch(t, &failingUpstream{})
+	p := &canceledRouteRuntime{routeProtocolProbe{registryProbe: registryProbe{name: "review", prefix: "review/"}}}
+	if err := o.runtimes.Register(p); err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(o)
+	r := httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	rows := &usageTimingRows{}
+	r = r.WithContext(context.WithValue(r.Context(), usageTimingKey{}, rows))
+	s.dispatchRuntimeTo(brokenWriter{header: make(http.Header)}, r, provider.ProtocolChat, map[string]any{"model": "review/model"}, &Principal{AppName: "review", EffectiveModel: "review/model"})
+	if _, ok := o.accountHealth.snapshot("review", "test-user"); ok {
+		t.Fatal("canceled write affected health")
+	}
+	if len(rows.pending) != 1 || rows.pending[0].Status != "incomplete" || rows.pending[0].Error != "client canceled" || rows.pending[0].InputTokens != 23 {
+		t.Fatal("missing canceled usage", rows.pending)
+	}
+}
 func TestRuntimeDownstreamFailurePropagatesCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -2561,7 +2585,7 @@ func TestStep5RouteKeepsLegacyGrantAndRealCatalog(t *testing.T) {
 	s := NewServer(o)
 	legacy, live := "workbuddy/step-5-preview", "workbuddy/step-5"
 	route := store.ModelRoute{Model: "combined", Name: "Combined", Enabled: true, Members: []string{legacy, live}}
-	catalog := s.physicalCatalogForMembers(route.Members)
+	catalog := s.physicalCatalogForMembers(t.Context(), route.Members)
 	app, err := o.db.CreateApp("legacy-step", "hash-legacy-step", "", "", "", `["workbuddy/step-5-preview"]`, 0)
 	if err != nil {
 		t.Fatal(err)

@@ -1,10 +1,13 @@
 package trae
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"work2api/internal/streamwatch"
 	"work2api/internal/trae/upstream"
@@ -16,6 +19,10 @@ type taskCall struct {
 	pieces   map[string]*strings.Builder
 }
 type taskStream struct {
+	ctx                                context.Context
+	body                               io.Closer
+	tail                               *time.Timer
+	tailExpired                        atomic.Bool
 	tools                              taskTools
 	calls                              map[string]*taskCall
 	order                              []*taskCall
@@ -148,6 +155,9 @@ func (s *taskStream) call(d map[string]any, size int) error {
 
 func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
 	e := &upstream.SOLOEvent{}
+	if data == "[DONE]" && s.done {
+		return e, s.end()
+	}
 	if data == "[DONE]" {
 		return e, nil
 	}
@@ -187,6 +197,14 @@ func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
 		if name == "thought" {
 			e.Response = text(d["thought"])
 		}
+		if s.done && (e.Response != "" || e.Reasoning != "") {
+			s.done = false
+			s.finish = ""
+			if s.tail != nil && !s.tail.Stop() {
+				return nil, io.ErrUnexpectedEOF
+			}
+			s.tail = nil
+		}
 		s.said = s.said || e.Response != ""
 	case "tool_call":
 		return e, s.call(d, len(data))
@@ -194,6 +212,10 @@ func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
 		s.recordUsage(d)
 	case "turn_completion", "done", "chat_done":
 		s.done = true
+		// Drain late usage/tool frames until EOF, but bound a completed turn kept open by heartbeats.
+		if s.body != nil && s.tail == nil && (d["task_completion"] != false || len(s.order) > 0 || name != "turn_completion") {
+			s.tail = time.AfterFunc(time.Second, func() { s.tailExpired.Store(true); s.body.Close() })
+		}
 		switch f := strings.ToLower(taskField(d, "finish_reason", "stop_reason")); f {
 		case "end_turn", "stop":
 			s.finish = "stop"
@@ -208,7 +230,14 @@ func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
 	return e, nil
 }
 
+func (s *taskStream) stopTail() {
+	if s.tail != nil {
+		s.tail.Stop()
+		s.tail = nil
+	}
+}
 func (s *taskStream) end() error {
+	s.stopTail()
 	if !s.done {
 		return io.ErrUnexpectedEOF
 	}
@@ -252,13 +281,23 @@ func (r *eventReader) next() (*upstream.SOLOEvent, error) {
 	}
 	for len(r.task.pending) == 0 {
 		e, err := r.readEvent()
-		if errors.Is(err, io.ErrUnexpectedEOF) && r.scanner.Err() == nil {
+		if err != nil && r.task.ctx != nil && r.task.ctx.Err() != nil {
+			r.task.stopTail()
+			return nil, r.task.ctx.Err()
+		}
+		eof := errors.Is(err, io.ErrUnexpectedEOF) && r.scanner.Err() == nil
+		tailClosed := err != nil && r.task.tailExpired.Load() && r.scanner.Err() != nil && len(r.data) == 0 && r.event == ""
+		if eof || tailClosed {
 			if err = r.task.end(); err != nil {
 				return nil, err
 			}
 			break
 		}
-		if err != nil || e.Event != "" {
+		if err != nil || e.Event == "error" {
+			r.task.stopTail()
+			return e, err
+		}
+		if e.Event != "" {
 			return e, err
 		}
 	}

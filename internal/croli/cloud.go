@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"work2api/internal/core/provider"
+	"work2api/internal/streamwatch"
 )
 
 const (
@@ -247,8 +248,10 @@ func (rt *Runtime) signedDo(ctx context.Context, acct *account, method, path str
 	}
 	// 401/403 有两类原因：池 Key 过期（换一次即可），或本机设备还没被该账号
 	// 认可（补一次登记）。两种情况都只重试一次，避免放大失败。
-	raw, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-	response.Body.Close()
+	raw, readErr := streamwatch.ReadAndCloseErrorBody(ctx, response.Body)
+	if readErr != nil {
+		return nil, readErr
+	}
 	failure := decodeCloudError(response.StatusCode, raw)
 	if response.StatusCode == http.StatusForbidden && failure.Code != "" && failure.Code != "access_denied" {
 		return nil, failure

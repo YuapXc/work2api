@@ -197,6 +197,10 @@ func TestOfflineModelDirectoryIsScopedAndRestored(t *testing.T) {
 	check := func(r *Registry) {
 		t.Helper()
 		list := r.ListCached()
+		selected := r.SelectedCached(map[string]bool{"workbuddy/m": true, "workbuddy/missing": true, "trae/m": true})
+		if len(selected) != 1 || fmt.Sprint(selected[0]["account_uids"]) != "[domestic]" {
+			t.Fatal("subset exposed offline site", selected)
+		}
 		raw, _ := r.CachedModel("m")
 		if len(list) != 1 || fmt.Sprint(list[0]["account_uids"]) != "[domestic]" ||
 			!r.ModelOfflineInScope("m", map[string]bool{"international": true}) ||
@@ -209,7 +213,7 @@ func TestOfflineModelDirectoryIsScopedAndRestored(t *testing.T) {
 	r = makeRegistry()
 	check(r)
 	r.SetModelOffline("domestic", "m", true)
-	if len(r.ListCached()) != 0 {
+	if len(r.ListCached()) != 0 || len(r.SelectedCached(map[string]bool{"workbuddy/m": true})) != 0 {
 		t.Fatal("fully offline model still advertised")
 	}
 	r.SetModelOffline("international", "m", false)
@@ -259,6 +263,14 @@ func BenchmarkCatalogLookup(b *testing.B) {
 				if entry["id"] == "model-299" {
 					break
 				}
+			}
+		}
+	})
+	b.Run("visible_member", func(b *testing.B) {
+		requested := map[string]bool{"workbuddy/model-299": true}
+		for b.Loop() {
+			if len(r.SelectedCached(requested)) != 1 {
+				b.Fatal("missing member")
 			}
 		}
 	})

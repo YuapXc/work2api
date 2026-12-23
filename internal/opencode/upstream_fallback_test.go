@@ -23,6 +23,26 @@ type fallbackTransport func(*http.Request) (*http.Response, error)
 
 func (f fallbackTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestInferencePreservesRejectionOnBrokenBody(t *testing.T) {
+	for _, timeout := range []time.Duration{0, time.Second} {
+		body, writer := io.Pipe()
+		client := &http.Client{Transport: fallbackTransport(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 401, Header: http.Header{"Retry-After": {"12"}}, Body: body}, nil
+		})}
+		go func() { io.WriteString(writer, "partial"); writer.CloseWithError(io.ErrUnexpectedEOF) }()
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://example.test", nil)
+		resp, err := doInferenceAttempt(client, req, protocol.Chat, timeout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 401 || resp.Header.Get("Retry-After") != "12" || len(raw) != 0 {
+			t.Fatal(resp.StatusCode, string(raw), err)
+		}
+	}
+}
+
 func TestInferenceRecordsHeadersBeforeReadingOutput(t *testing.T) {
 	ctx, timing := streamwatch.WithTiming(t.Context())
 	body, release := io.Pipe()

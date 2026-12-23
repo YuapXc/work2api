@@ -66,7 +66,7 @@ func (s *Server) physicalCatalog() map[string]map[string]any {
 	return out
 }
 
-func (s *Server) physicalCatalogForMembers(members []string) map[string]map[string]any {
+func (s *Server) physicalCatalogForMembers(ctx context.Context, members []string) map[string]map[string]any {
 	selected := make(map[string]bool, len(members))
 	channels := make(map[string]bool, len(members))
 	var runtimes []provider.Runtime
@@ -81,7 +81,7 @@ func (s *Server) physicalCatalogForMembers(members []string) map[string]map[stri
 		}
 	}
 	out := make(map[string]map[string]any, len(members))
-	for _, entry := range runtimeModelsFrom(context.Background(), runtimes, func(id string) bool { return selected[physicalModel(id)] }) {
+	for _, entry := range runtimeModelsFrom(ctx, runtimes, selected) {
 		out[physicalModel(str2(entry["id"]))] = entry
 	}
 	return out
@@ -798,7 +798,7 @@ func (s *Server) dispatchModelRoute(w http.ResponseWriter, r *http.Request, prot
 		return true
 	}
 	facts := p.routeRequestFacts(payload)
-	members, aerr := s.routeCandidatesWithFacts(p, *route, facts, s.physicalCatalogForMembers(route.Members))
+	members, aerr := s.routeCandidatesWithFacts(p, *route, facts, s.physicalCatalogForMembers(r.Context(), route.Members))
 	if aerr != nil {
 		writeAPIErr(w, aerr)
 		return true
@@ -837,7 +837,7 @@ func (s *Server) dispatchModelRoute(w http.ResponseWriter, r *http.Request, prot
 			writeAPIErr(w, errBody(503, "统一模型配置不可用", "model_unavailable"))
 			return true
 		}
-		freshMembers, permissionErr := s.routeCandidatesWithFacts(p, *current, facts, s.physicalCatalogForMembers(current.Members))
+		freshMembers, permissionErr := s.routeCandidatesWithFacts(p, *current, facts, s.physicalCatalogForMembers(r.Context(), current.Members))
 		if permissionErr != nil {
 			writeAPIErr(w, permissionErr)
 			return true

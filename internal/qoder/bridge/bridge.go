@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"math"
 	"net/http"
@@ -77,7 +76,10 @@ func FetchUserInfoWithTokenContext(ctx context.Context, token string, region acc
 		return nil, fmt.Errorf("userinfo HTTP %d", resp.StatusCode)
 	}
 	var result map[string]interface{}
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := streamwatch.ReadBody(ctx, resp.Body, 8<<20)
+	if err != nil {
+		return nil, fmt.Errorf("userinfo read: %w", err)
+	}
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return nil, err
 	}
