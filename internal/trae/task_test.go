@@ -1,0 +1,347 @@
+package trae
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+	"work2api/internal/core/protocol"
+	"work2api/internal/core/provider"
+	"work2api/internal/trae/auth"
+	"work2api/internal/trae/upstream"
+)
+
+func taskAccount(a *auth.Auth, model string) *accountState {
+	return &accountState{Auth: a, Enabled: true, Identities: map[string]*auth.Auth{a.Variant: a}, Catalogs: map[string][]upstream.ModelInfo{a.Variant: {{ID: model, Name: model}}}}
+}
+func taskInput(model string, stream bool) provider.ServeRequest {
+	return provider.ServeRequest{Writer: httptest.NewRecorder(), Protocol: provider.ProtocolChat, Payload: map[string]any{"model": "trae/" + model, "stream": stream, "messages": []any{map[string]any{"role": "user", "content": "Reply with only OK."}}}}
+}
+func TestTaskFallbackAndExpiry(t *testing.T) {
+	var count atomic.Int32
+	r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+		n := count.Add(1)
+		if n == 1 || n == 4 {
+			if req.URL.Path != upstream.EpChat {
+				t.Error(n, req.URL.Path)
+			}
+			if n == 1 {
+				w.WriteHeader(429)
+				io.WriteString(w, `{"code":4011}`)
+				return
+			}
+			io.WriteString(w, "event: output\ndata: {\"response\":\"OK\"}\n\nevent: done\ndata: {}\n\n")
+			return
+		}
+		if "https://"+req.Host+req.URL.Path != taskURL || len(req.Header.Get("X-Request-Pin")) != 16 || req.Header.Get("Authorization") != "Cloud-IDE-JWT fixture" {
+			t.Error("wrong task headers or destination")
+		}
+		io.WriteString(w, `event: task_created
+data: {}
+
+event: thought
+data: {"reasoning_content":"thinking","thought":"OK"}
+
+event: token_usage
+data: {"prompt_tokens":120,"completion_tokens":1}
+
+event: token_usage
+data: {"prompt_tokens":120,"completion_tokens":3,"cached_tokens":30}
+
+event: token_usage
+data: {"usage":{"input_tokens":123,"output_tokens":5,"reasoning_tokens":2,"cached_tokens":80}}
+
+event: turn_completion
+data: {"finish_reason":"end_turn"}
+
+`)
+	})
+	id := accountID("one")
+	a := taskAccount(&auth.Auth{UID: "one", Variant: "cn", AccessToken: "fixture"}, "qwen4-max")
+	r.accounts[id] = a
+	for i, stream := range []bool{true, false, false} {
+		if i == 2 {
+			a.task.until = time.Now().Add(-time.Second)
+		}
+		req := taskInput("qwen4-max", stream)
+		report, err := r.Serve(t.Context(), req)
+		if err != nil || !strings.Contains(req.Writer.(*httptest.ResponseRecorder).Body.String(), "OK") {
+			t.Fatal(i, err)
+		}
+		if i != 2 && (report.UpstreamRoute != "agent_task" || report.InputTokens != 120 || report.OutputTokens != 8 || report.CachedTokens == nil || *report.CachedTokens != 30 || report.ReasoningTokens == nil || *report.ReasoningTokens != 2 || time.Until(a.task.until) < 59*time.Minute) {
+			t.Fatal(i, report)
+		}
+	}
+	if count.Load() != 4 {
+		t.Fatal(count.Load())
+	}
+}
+func TestTaskRefusalAndBudget(t *testing.T) {
+	for _, mode := range []string{"refused", "preferred", "budget", "enterprise", "revoked", "partial", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			var n atomic.Int32
+			r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+				i := n.Add(1)
+				if req.URL.Path == upstream.EpChat {
+					if mode == "budget" && i == 1 {
+						w.WriteHeader(503)
+						return
+					}
+					io.WriteString(w, "event: error\ndata: {\"code\":4011}\n\n")
+					return
+				}
+				if mode == "partial" {
+					io.WriteString(w, "event: message\ndata: {\"content\":\"partial\"}\n\n")
+					return
+				}
+				if mode == "budget" {
+					w.WriteHeader(500)
+					return
+				}
+				w.WriteHeader(400)
+				io.WriteString(w, `{"code":4001,"message":"private"}`)
+			})
+			id := accountID("one")
+			identity := &auth.Auth{UID: "one", Variant: "solo", AccessToken: "fixture", EnterpriseConsole: mode == "enterprise"}
+			a := taskAccount(identity, "m")
+			r.accounts[id] = a
+			if mode == "preferred" {
+				a.task = taskRoute{identity, time.Now().Add(time.Minute)}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if mode == "canceled" {
+				cancel()
+			}
+			if mode == "revoked" {
+				ctx = provider.WithInvocation(ctx, provider.Invocation{Check: func(context.Context, provider.AccountRef, string) error {
+					if n.Load() > 0 {
+						return provider.NewAPIError(403, "revoked", "model_not_allowed")
+					}
+					return nil
+				}})
+			}
+			req := taskInput("m", true)
+			report, err := r.Serve(ctx, req)
+			var api *provider.APIError
+			if err == nil {
+				t.Fatal("expected failure")
+			}
+			switch mode {
+			case "canceled":
+				if n.Load() != 0 || !errors.Is(err, context.Canceled) {
+					t.Fatal(err, n.Load())
+				}
+			case "partial":
+				if report.Status != "incomplete" || n.Load() != 2 {
+					t.Fatal(report, err, n.Load())
+				}
+			case "enterprise", "revoked":
+				if n.Load() != 1 {
+					t.Fatal(n.Load(), err)
+				}
+			case "budget":
+				if n.Load() != 3 || !errors.As(err, &api) || api.Status != 429 {
+					t.Fatal(n.Load(), err)
+				}
+			default:
+				if n.Load() != 2 || !errors.As(err, &api) || api.Status != 400 || !a.Cooldown.IsZero() || strings.Contains(fmt.Sprint(api.Body), "private") {
+					t.Fatal(n.Load(), err)
+				}
+			}
+		})
+	}
+}
+func TestTaskHTTPRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		status  int
+		raw     string
+		refused bool
+	}{
+		{400, `{"error":{"code":"4001"}}`, true},
+		{200, `{"ResponseMetadata":{"Error":{"Code":4026}}}`, true},
+		{403, `{"code":4001,"message":"insufficient credits"}`, false},
+		{429, `{"code":4001}`, false},
+		{400, `{"code":"4011"}`, false},
+	} {
+		var attempt taskAttempt
+		attempt.rejectHTTP(tc.status, []byte(tc.raw))
+		if (attempt.refusal != nil) != tc.refused {
+			t.Fatal(tc)
+		}
+	}
+}
+func TestTaskImagesAndTools(t *testing.T) {
+	img := map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_image", "image_url": "private"}}}
+	body := map[string]any{"messages": []any{img}}
+	if p, _, _ := taskPrompt(body); p != "" {
+		t.Fatal("current image lost")
+	}
+	body["messages"] = []any{img, map[string]any{"role": "assistant", "content": "ok"}, map[string]any{"role": "user", "content": "next"}}
+	if p, _, _ := taskPrompt(body); strings.Contains(p, "private") || !strings.Contains(p, "历史图片") {
+		t.Fatal(p)
+	}
+	tools := taskTools{{"name": "lookup"}, {"name": "spawn_agent", "parameters": map[string]any{"properties": map[string]any{"prompt": map[string]any{"type": "string"}}}}}
+	events := newEvents(strings.NewReader(`event: tool_call
+data: {"toolcall_id":"a","name":"run_mcp","args":{"tool_name":"client_lookup","args":"{\"city\":\""}}
+
+event: tool_call
+data: {"toolcall_id":"a","args":{"args":"Paris\"}"}}
+
+event: tool_call
+data: {"toolcall_id":"b","name":"Task","args":{"query":"check"}}
+
+event: turn_completion
+data: {"finish_reason":"end_turn"}
+
+`))
+	events.task = &taskStream{tools: tools}
+	first, err := events.next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := string(first.ToolCalls)
+	for _, want := range []string{"lookup", "Paris", "spawn_agent", "prompt", "check"} {
+		if !strings.Contains(wire, want) {
+			t.Fatal(wire)
+		}
+	}
+	if end, err := events.next(); err != nil || end.FinishReason != "tool_calls" {
+		t.Fatal(end, err)
+	}
+}
+func TestShortCooldownPreservesLongerReason(t *testing.T) {
+	until := time.Now().Add(time.Hour)
+	a := accountState{Cooldown: until, CooldownKind: upstream.ErrPlanLimit}
+	a.coolLocked(upstream.ErrSoftRate, time.Minute)
+	if a.Cooldown != until || a.CooldownKind != upstream.ErrPlanLimit {
+		t.Fatal(a.Cooldown)
+	}
+}
+func TestPersistedAuthRefusalBeforeFirstSelection(t *testing.T) {
+	r := fixtureRuntime(t, nil)
+	a := &auth.Auth{UID: "one", Variant: "cn", AccessToken: "old"}
+	id := accountID(a.UID)
+	r.accounts[id] = taskAccount(a, "m")
+	r.observeMaintenance(a, "auth", a.MaintenanceIdentity(), &credentialRefreshError{cause: errMaintenanceExpired})
+	next, err := New(filepath.Dir(r.dir), r.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	next.accounts[id] = taskAccount(a, "m")
+	if _, err := next.selectAccountFor(provider.ServeRequest{}, "m", "", nil, nil, false); err == nil {
+		t.Fatal("expired auth was selected after restart")
+	}
+	a.AccessToken = "replacement"
+	if _, err := next.selectAccountFor(provider.ServeRequest{}, "m", "", nil, nil, false); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestSoloLoginOrigins(t *testing.T) {
+	r := fixtureRuntime(t, nil)
+	for typ, want := range map[string]string{"personal": "solo", "enterprise": "trae"} {
+		out, err := r.BeginOwnedLogin(map[string]any{"product": "solo", "account_type": typ}, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.CancelOwnedLogin(text(out["login_id"]), 5)
+		if !strings.Contains(text(out["login_url"]), "auth_from="+want) {
+			t.Fatal(typ)
+		}
+	}
+}
+func TestLiveTraeTask(t *testing.T) {
+	path := os.Getenv("WORK2API_TEST_TRAE_TASK")
+	if path == "" {
+		t.Skip("requires opt-in Trae CN personal credential")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal("credential unavailable")
+	}
+	a, err := auth.Parse(raw)
+	if err != nil || a.EnterpriseConsole || a.EnterpriseID != "" || a.Variant != "cn" && a.Variant != "solo" || a.NeedsRefresh(10*time.Minute) {
+		t.Fatal("valid domestic personal credential required")
+	}
+	a.RefreshToken = ""
+	model := "deepseek-v4.1-flash"
+	r := fixtureRuntime(t, nil)
+	account := taskAccount(a, model)
+	r.accounts[accountID(a.UID)] = account
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	for _, mode := range []string{"chat", "task", "tool"} {
+		if !t.Run(mode, func(t *testing.T) {
+			if mode != "chat" {
+				account.task = taskRoute{a, time.Now().Add(time.Hour)}
+			}
+			req := taskInput(model, mode == "task")
+			req.Payload["max_tokens"] = float64(128)
+			if mode == "tool" {
+				req.Payload["messages"] = []any{map[string]any{"role": "user", "content": "Call lookup with query hello. Do not answer directly."}}
+				req.Payload["tools"] = []any{map[string]any{"type": "function", "function": map[string]any{"name": "lookup", "description": "Look up a test value", "parameters": map[string]any{"type": "object", "properties": map[string]any{"query": map[string]any{"type": "string"}}, "required": []any{"query"}}}}}
+				req.Payload["tool_choice"] = map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}}
+			}
+			start := time.Now()
+			report, err := r.Serve(ctx, req)
+			t.Logf("mode=%s route=%s status=%s duration=%v input=%d output=%d finish=%s", mode, report.UpstreamRoute, report.Status, time.Since(start), report.InputTokens, report.OutputTokens, report.FinishReason)
+			if err != nil || report.Status != "ok" || mode != "chat" && report.UpstreamRoute != "agent_task" {
+				t.Fatalf("route failed %T", err)
+			}
+			w := req.Writer.(*httptest.ResponseRecorder)
+			b := w.Body.Bytes()
+			if mode == "task" {
+				if !strings.Contains(w.Body.String(), "[DONE]") {
+					t.Fatal("missing stream terminal")
+				}
+				b, err = protocol.CollapseStream(w.Body, protocol.Chat, model)
+				if err != nil {
+					t.Fatal("invalid stream")
+				}
+			}
+			var reply struct {
+				Choices []struct {
+					Message struct {
+						Content string
+						Calls   []struct {
+							Function struct{ Name, Arguments string }
+						} `json:"tool_calls"`
+					}
+				}
+			}
+			if json.Unmarshal(b, &reply) != nil || len(reply.Choices) != 1 {
+				t.Fatal("missing choice")
+			}
+			m := reply.Choices[0].Message
+			if mode == "tool" {
+				if len(m.Calls) != 1 || m.Calls[0].Function.Name != "lookup" || taskObject(m.Calls[0].Function.Arguments)["query"] != "hello" {
+					t.Fatal("unexpected tool")
+				}
+			} else if !strings.Contains(m.Content, "OK") {
+				t.Fatal("missing OK")
+			}
+		}) {
+			return
+		}
+	}
+}
+func BenchmarkTaskRequest(b *testing.B) {
+	body := taskInput("m", true).Payload
+	a := &auth.Auth{UID: "one", Variant: "cn", AccessToken: "fixture"}
+	for b.Loop() {
+		prompt, system, tools := taskPrompt(body)
+		if _, err := taskRequest(a, "m", conversationID(""), "", prompt, system, tools); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

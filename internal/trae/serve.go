@@ -20,6 +20,7 @@ import (
 )
 
 type eventReader struct {
+	task          *taskStream
 	settle        func(map[string]any)
 	observeFinish func(string)
 	scanner       *bufio.Scanner
@@ -33,7 +34,7 @@ func newEvents(reader io.Reader) *eventReader {
 	s.Buffer(make([]byte, 4096), streamwatch.DefaultMaxLineBytes)
 	return &eventReader{scanner: s}
 }
-func (r *eventReader) next() (*upstream.SOLOEvent, error) {
+func (r *eventReader) readEvent() (*upstream.SOLOEvent, error) {
 	for r.scanner.Scan() {
 		line := r.scanner.Text()
 		if err := r.budget.AddLine(line); err != nil {
@@ -73,6 +74,9 @@ func (r *eventReader) next() (*upstream.SOLOEvent, error) {
 	return nil, io.ErrUnexpectedEOF
 }
 func (r *eventReader) parse(name, data string) (*upstream.SOLOEvent, error) {
+	if r.task != nil {
+		return r.task.parse(name, data)
+	}
 	event, err := upstream.ParseSOLOLine(name, data)
 	if err == nil && event != nil && event.Event == "done" && r.observeFinish != nil {
 		r.observeFinish(event.FinishReason)
@@ -185,9 +189,14 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 		wireSession = conversationID(session)
 		body["session_id"] = wireSession
 	}
-	encoded, err := json.Marshal(body)
-	if err != nil {
-		return report, err
+	var encoded []byte
+	encodeChat := func() error {
+		if encoded != nil {
+			return nil
+		}
+		var encodeErr error
+		encoded, encodeErr = json.Marshal(body)
+		return encodeErr
 	}
 	tried := map[string]bool{}
 	admittedAffinity := r.affinitySnapshot(session)
@@ -232,6 +241,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 		var identityModel string
 		var identity *auth.Auth
 		var identityInfo upstream.ModelInfo
+		var task taskAttempt
 		if a != nil {
 			identity, identityModel = a.modelIdentityFor(model, image, func(candidate *auth.Auth) bool { return r.modelIdentityAvailableLocked(a, candidate, model) })
 			effort := protocol.ExplicitReasoningEffort(body)
@@ -254,6 +264,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				}
 			}
 			if identity != nil {
+				task.preferred = a.task.identity == identity && time.Now().Before(a.task.until)
 				for _, info := range a.Catalogs[identity.Variant] {
 					if info.ID == identityModel {
 						identityInfo = info
@@ -284,6 +295,9 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 		if ent := identityInfo.Enterprise; consoleRoute && ent != nil && ent.Direct != nil && ent.ModelName != "" {
 			key := ref.LocalID + ":" + identity.Variant + ":" + identityModel
 			if r.directAllowed(key, ent.Direct) {
+				if err := encodeChat(); err != nil {
+					return report, err
+				}
 				report.UpstreamRoute, report.UpstreamModel = "enterprise_direct", ent.ModelName
 				streamwatch.StartAttempt(ctx)
 				report.EffectiveLimits = map[string]int{}
@@ -308,8 +322,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				}
 			}
 		}
-		prepared, limits := upstream.PrepareBodyResolvedWithLimits(encoded, identity.Variant, identityModel, identityInfo)
-		report.EffectiveLimits = limits
+		report.EffectiveLimits = nil
 		report.UpstreamRoute = "consumer"
 		if consoleRoute {
 			report.UpstreamRoute = "enterprise"
@@ -324,6 +337,104 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			settlement = r.beginSettlement(ref.LocalID + "\x00" + identity.Variant + "\x00" + wireSession)
 			defer settlement.close()
 		}
+		deliver := func(stream io.ReadCloser, events *eventReader, first *upstream.SOLOEvent, initialUsage map[string]any) (provider.UsageReport, error) {
+			events.observeFinish = func(reason string) {
+				switch reason {
+				case "stop", "length", "tool_calls", "function_call", "content_filter", "aborted", "insufficient_system_resource", "":
+					report.UpstreamFinishReason = reason
+				default:
+					report.UpstreamFinishReason = "other"
+				}
+			}
+			var err error
+			r.rateAnswered(ref.LocalID, identity)
+			// Cancellation closes both sides and the HTTP body; no detached reader
+			// survives the downstream consumer or service shutdown.
+			pipeReader, pipeWriter := io.Pipe()
+			if settlement != nil && !consoleRoute {
+				clientStream, _ := req.Payload["stream"].(bool)
+				events.settle = func(usage map[string]any) {
+					if clientStream {
+						done := make(chan struct{})
+						timer := time.AfterFunc(2*time.Second, func() { defer close(done); io.WriteString(pipeWriter, ": keepalive\n\n") })
+						defer func() {
+							if !timer.Stop() {
+								<-done
+							}
+						}()
+					}
+					report.Credits = settlement.settle(ctx, identity, wireSession, usage)
+				}
+			}
+			streaming, _ := req.Payload["stream"].(bool)
+			readerDone := make(chan struct{})
+			go func() {
+				defer close(readerDone)
+				defer stream.Close()
+				readErr := normalizeStream(pipeWriter, events, first, "trae/"+model, initialUsage, report.EffectiveLimits["max_tokens"])
+				var rejection *provider.APIError
+				if streaming && ctx.Err() == nil && errors.As(readErr, &rejection) {
+					rejection.Body["error"].(map[string]any)["status"] = rejection.Status
+					raw, _ := json.Marshal(rejection.Body)
+					fmt.Fprintf(pipeWriter, "data: %s\n\n", raw)
+				}
+				pipeWriter.CloseWithError(readErr)
+			}()
+			stop := context.AfterFunc(ctx, func() { stream.Close(); pipeReader.CloseWithError(ctx.Err()) })
+			var usage protocol.Usage
+			var known bool
+			if streaming {
+				req.Writer.Header().Set("Content-Type", "text/event-stream")
+				req.Writer.Header().Set("Cache-Control", "no-cache")
+				usage, known, err = protocol.TranscodeStream(ctx, req.Writer, pipeReader, protocol.Chat, protocol.Protocol(req.Protocol), "trae/"+model)
+			} else {
+				var reply []byte
+				reply, usage, known, err = protocol.CollapseChatStreamAs(ctx, pipeReader, protocol.Protocol(req.Protocol), "trae/"+model, nil)
+				if err == nil {
+					req.Writer.Header().Set("Content-Type", "application/json")
+					_, err = req.Writer.Write(reply)
+				}
+			}
+			stop()
+			pipeReader.Close()
+			stream.Close()
+			<-readerDone
+			return r.finishUsage(report, usage, known, err, a, session, ref.LocalID, admittedAffinity)
+		}
+		tryTask := func() (provider.UsageReport, error, bool) {
+			if !task.attempted {
+				conv := wireSession
+				if conv == "" {
+					conv = conversationID(session)
+				}
+				if err := task.try(ctx, r, ref, a, identity, identityInfo, model, conv, body, &attempt); err != nil {
+					return report, err, true
+				}
+				if task.stream != nil {
+					defer task.watch.Close()
+					report.UpstreamRoute = "agent_task"
+					report.EffectiveLimits = map[string]int{}
+					out, err := deliver(task.stream, task.events, task.first, nil)
+					return out, err, true
+				}
+			}
+			if !task.preferred && task.refusal != nil {
+				report.UpstreamRoute = "agent_task"
+				report.EffectiveLimits = map[string]int{}
+				return report, task.refusal, true
+			}
+			return report, nil, false
+		}
+		if task.preferred {
+			if out, err, done := tryTask(); done {
+				return out, err
+			}
+		}
+		if err := encodeChat(); err != nil {
+			return report, err
+		}
+		prepared, limits := upstream.PrepareBodyResolvedWithLimits(encoded, identity.Variant, identityModel, identityInfo)
+		report.EffectiveLimits = limits
 	retryStream:
 		streamwatch.StartAttempt(ctx)
 		asked := r.rateAsked(ref.LocalID, identity)
@@ -348,6 +459,9 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			goto retryStream
 		}
 		if stream == nil {
+			if ctx.Err() != nil {
+				return report, ctx.Err()
+			}
 			if upstream.BusinessCode(errorBody) == 4245 && identity.UsesEnterpriseConsole() && attempt < 2 && ctx.Err() == nil && r.fallbackEnterprise(ctx, ref.LocalID, identity) {
 				delete(tried, ref.LocalID)
 				continue
@@ -382,6 +496,12 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 					delete(tried, ref.LocalID)
 					continue
 				}
+				if kind == upstream.ErrSoftRate && upstream.BusinessCode(errorBody) == 4011 {
+					task.preferred = false
+					if out, err, done := tryTask(); done {
+						return out, err
+					}
+				}
 				log.Printf("trae rejection stage=http model=%q status=%d kind=%s code=%d", model, status, kind, upstream.BusinessCode(errorBody))
 				lastRejection, lastRetryDelay = r.classifyRejection(ref.LocalID, kind, status, upstream.BusinessCode(errorBody), asked, headers, upstream.RejectionHint(errorBody))
 				r.coolRejection(ref.LocalID, model, identity, kind, lastRetryDelay)
@@ -394,14 +514,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 		watch := streamwatch.NewWatch(stream, ctx, 300*time.Second, 0)
 		defer watch.Close()
 		events := newEvents(watch.Reader(stream))
-		events.observeFinish = func(reason string) {
-			switch reason {
-			case "stop", "length", "tool_calls", "function_call", "content_filter", "aborted", "insufficient_system_resource", "":
-				report.UpstreamFinishReason = reason
-			default:
-				report.UpstreamFinishReason = "other"
-			}
-		}
+
 		var first *upstream.SOLOEvent
 		var initialUsage map[string]any
 		heard := false
@@ -431,6 +544,9 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 		}
 		if err != nil {
 			stream.Close()
+			if ctx.Err() != nil {
+				return report, ctx.Err()
+			}
 			var rejection *upstream.SOLOStreamError
 			if errors.As(err, &rejection) {
 				if rejection.Code == 4245 && identity.UsesEnterpriseConsole() && attempt < 2 && ctx.Err() == nil && r.fallbackEnterprise(ctx, ref.LocalID, identity) {
@@ -439,6 +555,13 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 					continue
 				}
 				kind := rejection.Kind()
+				if kind == upstream.ErrSoftRate && rejection.Code == 4011 {
+					watch.Close()
+					task.preferred = false
+					if out, err, done := tryTask(); done {
+						return out, err
+					}
+				}
 				log.Printf("trae rejection stage=first_event model=%q kind=%s code=%d", model, kind, rejection.Code)
 				lastRejection, lastRetryDelay = r.classifyRejection(ref.LocalID, kind, 0, rejection.Code, asked, headers, rejection.ExtraHint)
 				r.coolRejection(ref.LocalID, model, identity, kind, lastRetryDelay)
@@ -465,59 +588,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			log.Printf("trae rejection stage=first_event model=%q reason=%s error_type=%T", model, firstEventFailure(err), err)
 			return report, err
 		}
-		r.rateAnswered(ref.LocalID, identity)
-		// Cancellation closes both sides and the HTTP body; no detached reader
-		// survives the downstream consumer or service shutdown.
-		pipeReader, pipeWriter := io.Pipe()
-		if settlement != nil && !consoleRoute {
-			clientStream, _ := req.Payload["stream"].(bool)
-			events.settle = func(usage map[string]any) {
-				if clientStream {
-					done := make(chan struct{})
-					timer := time.AfterFunc(2*time.Second, func() { defer close(done); io.WriteString(pipeWriter, ": keepalive\n\n") })
-					defer func() {
-						if !timer.Stop() {
-							<-done
-						}
-					}()
-				}
-				report.Credits = settlement.settle(ctx, identity, wireSession, usage)
-			}
-		}
-		streaming, _ := req.Payload["stream"].(bool)
-		readerDone := make(chan struct{})
-		go func() {
-			defer close(readerDone)
-			defer stream.Close()
-			readErr := normalizeStream(pipeWriter, events, first, "trae/"+model, initialUsage, limits["max_tokens"])
-			var rejection *provider.APIError
-			if streaming && ctx.Err() == nil && errors.As(readErr, &rejection) {
-				rejection.Body["error"].(map[string]any)["status"] = rejection.Status
-				raw, _ := json.Marshal(rejection.Body)
-				fmt.Fprintf(pipeWriter, "data: %s\n\n", raw)
-			}
-			pipeWriter.CloseWithError(readErr)
-		}()
-		stop := context.AfterFunc(ctx, func() { stream.Close(); pipeReader.CloseWithError(ctx.Err()) })
-		var usage protocol.Usage
-		var known bool
-		if streaming {
-			req.Writer.Header().Set("Content-Type", "text/event-stream")
-			req.Writer.Header().Set("Cache-Control", "no-cache")
-			usage, known, err = protocol.TranscodeStream(ctx, req.Writer, pipeReader, protocol.Chat, protocol.Protocol(req.Protocol), "trae/"+model)
-		} else {
-			var reply []byte
-			reply, usage, known, err = protocol.CollapseChatStreamAs(ctx, pipeReader, protocol.Protocol(req.Protocol), "trae/"+model, nil)
-			if err == nil {
-				req.Writer.Header().Set("Content-Type", "application/json")
-				_, err = req.Writer.Write(reply)
-			}
-		}
-		stop()
-		pipeReader.Close()
-		stream.Close()
-		<-readerDone
-		return r.finishUsage(report, usage, known, err, a, session, ref.LocalID, admittedAffinity)
+		return deliver(stream, events, first, initialUsage)
 	}
 	if lastRejection != nil {
 		return returnRejection()
@@ -540,7 +611,11 @@ func (a *accountState) coolLocked(kind upstream.ErrKind, delay time.Duration) {
 	if kind == upstream.ErrSoftRate && delay > 0 {
 		duration = delay
 	}
-	a.Cooldown = time.Now().Add(duration)
+	until := time.Now().Add(duration)
+	if !until.After(a.Cooldown) {
+		return
+	}
+	a.Cooldown = until
 	a.CooldownKind = kind
 }
 

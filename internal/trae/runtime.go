@@ -24,6 +24,7 @@ import (
 )
 
 type accountState struct {
+	task                     taskRoute
 	checkID                  string
 	ModelCooldowns           map[*auth.Auth]map[string]time.Time
 	Auth                     *auth.Auth
@@ -141,6 +142,9 @@ func New(dataDir string, db *store.DB) (*Runtime, error) {
 	}
 	r := &Runtime{dir: dir, db: db, accounts: map[string]*accountState{}, affinities: map[string]string{}, affinityUsed: map[string]time.Time{}, logins: map[string]*loginState{}}
 	r.transport = &http.Transport{Proxy: http.ProxyFromEnvironment, MaxIdleConns: 64, MaxIdleConnsPerHost: 8, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 120 * time.Second}
+	if _, err := os.Stat(filepath.Join(dir, ".maintenance.json")); err == nil {
+		r.authGuard()
+	}
 	accounts, err := auth.LoadDir(dir)
 	if err != nil {
 		return nil, err
@@ -706,7 +710,7 @@ func (r *Runtime) AdminData(context.Context) provider.AdminData {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	data := provider.AdminData{DisplayName: "Trae", Capabilities: []string{"accounts", "models", "credits", "checkin", "add_account", "oauth", "local_import"}, Accounts: []map[string]any{}, Resources: []provider.ResourceSummary{}, Notes: "添加国内 IDE 或 Work/SOLO 账号；产品身份保留，模型调用自动选择符合条件的账号。"}
-	data.Maintenance = []provider.MaintenanceOption{{Key: "trae_settled_usage", Label: "回填已结算用量", Description: "默认关闭；国内个人网关额外查询已结算账单，流式最多等待400毫秒，非流式最多等待2.5秒；企业额度与直连不参与"}, {Key: "trae_max_mode", Label: "Trae Max 大窗口", Description: "实时目录明确支持且窗口更大时启用；关闭后使用默认窗口，更多输入可能增加消费"}, {Key: "trae_auto_quota", Label: "自动刷新 Trae 额度", Description: "启动自动读取一次；开启后每 30 分钟刷新，未知额度保持未知"}, {Key: "trae_auto_checkin", Label: "自动 Trae 签到", Description: "仅使用已授权设备身份，不轮换设备"}, {Key: "trae_long_rate_cooldown", Label: "持续 4011 延长冷却", Description: "默认关闭；国内账号持续限流或闲置后的首个请求被限流时，冷却至少 30 分钟，避免反复尝试"}}
+	data.Maintenance = []provider.MaintenanceOption{{Key: "trae_settled_usage", Label: "回填已结算用量", Description: "默认关闭；国内个人网关额外查询已结算账单，最多等待3秒，结算完成立即返回；企业额度与直连不参与"}, {Key: "trae_max_mode", Label: "Trae Max 大窗口", Description: "实时目录明确支持且窗口更大时启用；关闭后使用默认窗口，更多输入可能增加消费"}, {Key: "trae_auto_quota", Label: "自动刷新 Trae 额度", Description: "启动自动读取一次；开启后每 30 分钟刷新，未知额度保持未知"}, {Key: "trae_auto_checkin", Label: "自动 Trae 签到", Description: "仅使用已授权设备身份，不轮换设备"}, {Key: "trae_long_rate_cooldown", Label: "持续 4011 延长冷却", Description: "默认关闭；国内账号持续限流或闲置后的首个请求被限流时，冷却至少 30 分钟，避免反复尝试"}}
 	for id, a := range r.accounts {
 		label := a.Alias
 		if label == "" {

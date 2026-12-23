@@ -800,12 +800,19 @@ func noteQuery(ctx context.Context, kind string, cause error) {
 	}
 }
 
-// DailyCheckin performs the daily check-in.
+func checkinBlocked(data map[string]any) bool {
+	nested, _ := data["error"].(map[string]any)
+	return strings.Contains(strings.ToLower(str(data["msg"])+" "+str(data["message"])+" "+str(nested["message"])), "blocked for security")
+}
+
 func CheckinStatus(ctx context.Context, mgr Credential) (CheckinResult, error) {
 	var reason string
 	data, status, err := postJSONStatus(ctx, mgr, mgr.Endpoint()+"/v2/billing/meter/checkin-activity-status", map[string]any{}, &reason)
 	if err != nil {
 		return CheckinResult{}, err
+	}
+	if checkinBlocked(data) {
+		return CheckinResult{Outcome: "blocked", Message: "上游安全检查拒绝签到，今日停止自动重试"}, nil
 	}
 	code := knownCredit(data["code"])
 	activity, ok := data["data"].(map[string]any)
@@ -853,6 +860,9 @@ func DailyCheckin(ctx context.Context, mgr Credential) (CheckinResult, error) {
 			return CheckinResult{}, &QueryError{Kind: kind, cause: err}
 		}
 		return CheckinResult{}, err
+	}
+	if checkinBlocked(data) {
+		return CheckinResult{Outcome: "blocked", Message: "上游安全检查拒绝签到，今日停止自动重试"}, nil
 	}
 	// 必须存在明确的 code 字段才判成功——否则非 JSON / 网关 404 / WAF 拦截等
 	// 会被 num(nil)==0 误判为「签到成功」。

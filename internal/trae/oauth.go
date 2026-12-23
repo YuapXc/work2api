@@ -101,7 +101,7 @@ func (r *Runtime) beginLogin(opts map[string]any, ownerID int64) (map[string]any
 	state := &loginState{Product: product, Verifier: verifier, Machine: randomID(), Device: randomID(), Callback: callback, Expires: time.Now().Add(10 * time.Minute), Listener: listener, OwnerID: ownerID}
 	state.Context, state.Cancel = context.WithDeadline(context.Background(), state.Expires)
 	state.EnterpriseLogin = loginOrigin == "https://console.enterprise.trae.cn"
-	params := url.Values{"auth_from": {map[bool]string{true: "solo", false: "trae"}[product == "solo"]}, "client_id": {upstream.ClientIDFor(product)}, "login_trace_id": {id}, "auth_callback_url": {callback}, "code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}, "code_challenge_method": {"S256"}, "machine_id": {state.Machine}, "device_id": {state.Device}, "app_version": {upstream.IdeVersion}, "plugin_version": {"1.0.0"}, "device_brand": {upstream.DeviceBrand}, "device_type": {"windows"}, "os_version": {upstream.OSVersion}, "env": {"prod"}, "app_type": {"desktop"}}
+	params := url.Values{"auth_from": {map[bool]string{true: "solo", false: "trae"}[product == "solo" && !state.EnterpriseLogin]}, "client_id": {upstream.ClientIDFor(product)}, "login_trace_id": {id}, "auth_callback_url": {callback}, "code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}, "code_challenge_method": {"S256"}, "machine_id": {state.Machine}, "device_id": {state.Device}, "app_version": {upstream.IdeVersion}, "plugin_version": {"1.0.0"}, "device_brand": {upstream.DeviceBrand}, "device_type": {"windows"}, "os_version": {upstream.OSVersion}, "env": {"prod"}, "app_type": {"desktop"}}
 	if product == "solo" || state.EnterpriseLogin {
 		params.Set("hide_saas_login", "false")
 	}

@@ -674,6 +674,23 @@ func (w *routeWriter) FlushError() error {
 	w.start()
 	return http.NewResponseController(w.dst).Flush()
 }
+
+// A buffered SSE comment has not committed headers to the client.
+func (w *routeWriter) discardHeartbeat() bool {
+	if w.started || !w.fallback || !w.stream || w.probe == nil || w.status >= 400 {
+		return false
+	}
+	for line := range bytes.SplitSeq(w.prelude, []byte{'\n'}) {
+		if len(line) > 0 && line[0] != ':' && !(len(line) == 1 && line[0] == '\r') {
+			return false
+		}
+	}
+	w.prelude = nil
+	w.probe = nil
+	w.status = 0
+	w.header = make(http.Header)
+	return true
+}
 func (w *routeWriter) emptySuccess() bool {
 	if !w.fallback || w.started || w.status >= 400 {
 		return false
@@ -866,6 +883,9 @@ func (s *Server) dispatchModelRoute(w http.ResponseWriter, r *http.Request, prot
 		req = req.WithContext(context.WithValue(req.Context(), routeAttemptResultKey{}, result))
 		s.dispatchRuntimeTo(proxy, req, proto, body, &attempt)
 		finish()
+		if r.Context().Err() != nil {
+			return true
+		}
 		if result.ok && req.Context().Err() == nil && proxy.emptySuccess() {
 			continue
 		}

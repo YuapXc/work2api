@@ -128,7 +128,14 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 			report.Status = "error"
 		}
 		report.Error = err.Error()
-		if !writer.committed && r.Context().Err() == nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			report.Status, report.Error = "incomplete", "client canceled"
+		} else if writer.committed {
+			if route, ok := w.(*routeWriter); ok && route.discardHeartbeat() {
+				writer.committed = false
+			}
+		}
+		if !writer.committed && ctx.Err() == nil {
 			var apiErr *provider.APIError
 			if errors.As(err, &apiErr) {
 				writeAPIErr(writer, apiErr)

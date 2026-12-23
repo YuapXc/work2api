@@ -155,6 +155,7 @@ func (m *Manager) readRaw() (*Session, error) {
 	}
 	s := &Session{raw: raw}
 	if a, ok := raw["auth"].(map[string]any); ok {
+		normalizeExpiry(a)
 		s.Auth = a
 	} else {
 		s.Auth = map[string]any{}
@@ -266,6 +267,14 @@ func (m *Manager) session() (*Session, error) {
 		return nil, errors.New("无法读取 auth 文件：" + m.path)
 	}
 	return m.cached, nil
+}
+
+func normalizeExpiry(a map[string]any) {
+	for _, key := range []string{"expiresAt", "refreshExpiresAt"} {
+		if v, ok := a[key].(float64); ok && v > 0 && v < 1e11 {
+			a[key] = v * 1000
+		}
+	}
 }
 
 func (m *Manager) isExpired() bool {
@@ -483,6 +492,7 @@ func (m *Manager) refreshContext(ctx context.Context, force bool) error {
 		newAuth["tokenType"] = s.Auth["tokenType"]
 	}
 	now := time.Now().UnixMilli()
+	normalizeExpiry(newAuth)
 	newAuth["lastRefreshTime"] = now
 	if empty(newAuth["expiresAt"]) {
 		if in, ok := newAuth["expiresIn"].(float64); ok {

@@ -111,6 +111,19 @@ type checkinCredential struct{ endpoint string }
 func (c checkinCredential) Endpoint() string                       { return c.endpoint }
 func (c checkinCredential) GetHeaders() (map[string]string, error) { return map[string]string{}, nil }
 
+func TestBlockedCheckinStopsRetry(t *testing.T) {
+	for _, check := range []func(context.Context, Credential) (CheckinResult, error){CheckinStatus, DailyCheckin} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(503)
+			w.Write([]byte(`{"code":10000,"message":"This check-in was blocked for security reasons."}`))
+		}))
+		got, err := check(t.Context(), checkinCredential{endpoint: srv.URL})
+		srv.Close()
+		if err != nil || got.OK || got.Already || got.Outcome != "blocked" {
+			t.Fatal(got, err)
+		}
+	}
+}
 func TestCheckinFailureReason(t *testing.T) {
 	for _, raw := range []string{`{"error":{"message":"busy Bearer sample-hidden"}}`, `{"message":"busy eyJ123456.123456.abcdef"}`, `<html><script>hidden</script><p> busy  </p></html>`} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503); w.Write([]byte(raw)) }))

@@ -2189,6 +2189,13 @@ func (p *routeProtocolProbe) Serve(ctx context.Context, req provider.ServeReques
 	if err := provider.CheckDispatch(ctx, provider.AccountRef{Provider: p.name, LocalID: "fixture"}, p.prefix+"model"); err != nil {
 		return provider.UsageReport{}, err
 	}
+	if p.status == 504 {
+		req.Writer.Header().Set("Content-Type", "text/event-stream")
+		req.Writer.WriteHeader(200)
+		io.WriteString(req.Writer, ": keepalive\n\n")
+		req.Writer.(http.Flusher).Flush()
+		return provider.UsageReport{}, provider.NewAPIError(504, "timeout", "upstream_error")
+	}
 	if p.status >= 400 {
 		detail := p.failure
 		if detail == nil {
@@ -2258,6 +2265,7 @@ func TestUnifiedRouteFallbackAndNoReplayAfterOutput(t *testing.T) {
 		code    int
 	}{
 		{"queued", 429, false, 1, 200},
+		{"heartbeat-only", 504, false, 1, 200},
 		{"retry-before-response", 503, false, 1, 200}, {"request-rejection", 400, false, 0, 400}, {"partial-output", 0, true, 0, 200}, {"empty-success", 0, false, 1, 200}, {"trae-plan-rejection", 403, false, 1, 200},
 		{"trae-model-rejection", 400, false, 1, 200},
 		{"tool-argument-loop", 502, false, 0, 502},

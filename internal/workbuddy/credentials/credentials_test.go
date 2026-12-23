@@ -40,6 +40,22 @@ func writeTestCredential(t *testing.T, path, token string) {
 	}
 }
 
+func TestCredentialSecondsAndMilliseconds(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.info")
+	expiry := time.Now().Add(time.Hour).Unix()
+	for _, value := range []int64{expiry, expiry * 1000} {
+		data := fmt.Sprintf(`{"auth":{"expiresAt":%d,"refreshExpiresAt":%d}}`, value, value)
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		m := NewManager(path)
+		s, err := m.readRaw()
+		if err != nil || s.Auth["refreshExpiresAt"] != float64(expiry*1000) || m.isExpired() {
+			t.Fatal(value, err)
+		}
+	}
+}
+
 func TestChatIdentityPreviewIsOfflineAndRedacted(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "preview.info")
 	writeTestCredential(t, path, "private-access-token")

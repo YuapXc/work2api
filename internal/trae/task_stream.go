@@ -1,0 +1,271 @@
+package trae
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+
+	"work2api/internal/streamwatch"
+	"work2api/internal/trae/upstream"
+)
+
+type taskCall struct {
+	id, name string
+	args     map[string]any
+	pieces   map[string]*strings.Builder
+}
+type taskStream struct {
+	tools                              taskTools
+	calls                              map[string]*taskCall
+	order                              []*taskCall
+	pending                            []*upstream.SOLOEvent
+	size                               int
+	usage                              map[string]any
+	lastInput, lastOutput, lastThought float64
+	output, thought                    float64
+	multiple                           bool
+	done, said                         bool
+	finish                             string
+}
+
+func (s *taskStream) recordUsage(u map[string]any) {
+	if inner := asBillingMap(u["usage"]); inner != nil {
+		u = inner
+	}
+	n := func(keys ...string) float64 {
+		if x := billingField(u, keys...); x != nil {
+			return *x
+		}
+		return 0
+	}
+	p, c := n("prompt_tokens", "input_tokens", "promptTokens", "inputTokens"), n("completion_tokens", "output_tokens", "completionTokens", "outputTokens")
+	if p == 0 && c == 0 {
+		return
+	}
+	if s.usage != nil {
+		if p == s.lastInput {
+			s.output -= s.lastOutput
+			s.thought -= s.lastThought
+		} else {
+			s.multiple = true
+		}
+	}
+	if !s.multiple {
+		s.usage = map[string]any{"prompt_tokens": p}
+		details := asBillingMap(u["prompt_tokens_details"])
+		cached := max(number(details["cached_tokens"]), number(asBillingMap(u["input_tokens_details"])["cached_tokens"]), n("prompt_cache_hit_tokens"), n("cached_tokens"))
+		write := number(details["cache_write_tokens"])
+		if cached != 0 || write != 0 {
+			s.usage["prompt_tokens_details"] = map[string]any{"cached_tokens": cached, "cache_write_tokens": write}
+		} else {
+			if x := n("cache_read_input_tokens", "cacheReadInputTokens"); x > 0 {
+				s.usage["cache_read_input_tokens"] = x
+			}
+			if x := n("cache_creation_input_tokens", "cacheCreationInputTokens"); x > 0 {
+				s.usage["cache_creation_input_tokens"] = x
+			}
+		}
+	}
+	thought := n("reasoning_tokens")
+	if u["reasoning_tokens"] == nil {
+		thought = number(asBillingMap(u["completion_tokens_details"])["reasoning_tokens"])
+	}
+	s.lastInput, s.lastOutput, s.lastThought = p, c, thought
+	s.output += c
+	s.thought += thought
+	s.usage["completion_tokens"] = s.output
+	s.usage["total_tokens"] = number(s.usage["prompt_tokens"]) + s.output
+	if s.thought > 0 {
+		s.usage["completion_tokens_details"] = map[string]any{"reasoning_tokens": s.thought}
+	} else {
+		delete(s.usage, "completion_tokens_details")
+	}
+}
+func taskField(d map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v := text(d[k]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+func (s *taskStream) call(d map[string]any, size int) error {
+	s.size += size
+	if s.size > streamwatch.DefaultMaxEventBytes {
+		return streamwatch.ErrSSEEventTooLarge
+	}
+	id := taskField(d, "toolcall_id", "tool_call_id", "toolCallId")
+	name := taskField(d, "tool_name", "name")
+	key := id
+	if id == "" {
+		if name == "" {
+			return nil
+		}
+		key = "name:" + name
+		id = "call_" + randomID()[:24]
+	}
+	c := s.calls[key]
+	if c == nil {
+		if len(s.calls) >= 1024 {
+			return streamwatch.ErrSSEEventTooLarge
+		}
+		if s.calls == nil {
+			s.calls = map[string]*taskCall{}
+		}
+		c = &taskCall{id: id, args: map[string]any{}, pieces: map[string]*strings.Builder{}}
+		s.calls[key] = c
+		s.order = append(s.order, c)
+	}
+	if name != "" {
+		c.name = name
+	}
+	raw := d["arguments"]
+	if raw == nil {
+		raw = d["args"]
+	}
+	for k, v := range taskObject(raw) {
+		str, ok := v.(string)
+		if !ok {
+			c.args[k] = v
+			continue
+		}
+		if str == "" {
+			continue
+		}
+		b := c.pieces[k]
+		if b == nil {
+			b = &strings.Builder{}
+			c.pieces[k] = b
+		}
+		if strings.HasPrefix(str, b.String()) {
+			str = str[b.Len():]
+		}
+		b.WriteString(str)
+	}
+	return nil
+}
+
+func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
+	e := &upstream.SOLOEvent{}
+	if data == "[DONE]" {
+		return e, nil
+	}
+	var d map[string]any
+	switch name {
+	case "thought", "output", "message", "tool_call", "token_usage", "turn_completion", "done", "chat_done", "error", "":
+	default:
+		return e, nil
+	}
+	if err := json.Unmarshal([]byte(data), &d); err != nil {
+		if name == "error" {
+			return &upstream.SOLOEvent{Event: "error"}, nil
+		}
+		return nil, err
+	}
+	if name == "error" || name == "" && (d["code"] != nil || d["error"] != nil) {
+		inner := asBillingMap(d["error"])
+		code := billingField(d, "code", "biz_code")
+		if code == nil {
+			code = billingField(inner, "code")
+		}
+		if code != nil {
+			e.ErrorCode = int64(*code)
+		}
+		e.Event = "error"
+		e.ErrorMessage = taskField(d, "message", "msg")
+		if e.ErrorMessage == "" {
+			e.ErrorMessage = text(inner["message"])
+		}
+		return e, nil
+	}
+	switch name {
+	case "thought", "output", "message":
+		e.Event = "output"
+		e.Reasoning = text(d["reasoning_content"])
+		e.Response = taskField(d, "response", "content")
+		if name == "thought" {
+			e.Response = text(d["thought"])
+		}
+		s.said = s.said || e.Response != ""
+	case "tool_call":
+		return e, s.call(d, len(data))
+	case "token_usage":
+		s.recordUsage(d)
+	case "turn_completion", "done", "chat_done":
+		s.done = true
+		switch f := strings.ToLower(taskField(d, "finish_reason", "stop_reason")); f {
+		case "end_turn", "stop":
+			s.finish = "stop"
+		case "max_tokens", "length":
+			s.finish = "length"
+		case "tool_use", "tool_calls":
+			s.finish = "tool_calls"
+		case "content_filter":
+			s.finish = f
+		}
+	}
+	return e, nil
+}
+
+func (s *taskStream) end() error {
+	if !s.done {
+		return io.ErrUnexpectedEOF
+	}
+	var calls []any
+	for _, c := range s.order {
+		for k, v := range c.pieces {
+			c.args[k] = v.String()
+		}
+		name, args := s.tools.resolve(c.name, c.args)
+		if name == "" {
+			continue
+		}
+		calls = append(calls, map[string]any{"id": c.id, "type": "function", "function": map[string]any{"name": name, "arguments": taskJSON(args)}})
+	}
+	if len(calls) > 0 {
+		raw, err := json.Marshal(calls)
+		if err != nil {
+			return err
+		}
+		s.pending = append(s.pending, &upstream.SOLOEvent{Event: "output", ToolCalls: raw})
+		if s.finish != "length" {
+			s.finish = "tool_calls"
+		}
+	} else if !s.said {
+		return errTraeEmptyReply
+	}
+	if s.usage != nil {
+		s.pending = append(s.pending, &upstream.SOLOEvent{Event: "token_usage", Usage: s.usage})
+	}
+	if s.finish == "" {
+		s.finish = "stop"
+	}
+	s.pending = append(s.pending, &upstream.SOLOEvent{Event: "done", FinishReason: s.finish})
+	s.done = false
+	return nil
+}
+
+func (r *eventReader) next() (*upstream.SOLOEvent, error) {
+	if r.task == nil {
+		return r.readEvent()
+	}
+	for len(r.task.pending) == 0 {
+		e, err := r.readEvent()
+		if errors.Is(err, io.ErrUnexpectedEOF) && r.scanner.Err() == nil {
+			if err = r.task.end(); err != nil {
+				return nil, err
+			}
+			break
+		}
+		if err != nil || e.Event != "" {
+			return e, err
+		}
+	}
+	e := r.task.pending[0]
+	r.task.pending = r.task.pending[1:]
+	if e.Event == "done" && r.observeFinish != nil {
+		r.observeFinish(e.FinishReason)
+	}
+	return e, nil
+}

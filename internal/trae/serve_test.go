@@ -964,7 +964,11 @@ func TestServeRejectionBoundaries(t *testing.T) {
 					t.Fatal(msg)
 				}
 			case "http-rate", "sse-rate":
-				if err == nil || calls.Load() != 1 || writer.Header().Get("Retry-After") != "120" || r.accounts[accountID("one")].CooldownKind != upstream.ErrSoftRate {
+				want := int32(1)
+				if scenario == "sse-rate" {
+					want = 2
+				}
+				if err == nil || calls.Load() != want || writer.Header().Get("Retry-After") != "120" || r.accounts[accountID("one")].CooldownKind != upstream.ErrSoftRate {
 					t.Fatalf("rate boundary failed: %v", err)
 				}
 			case "auth-with-rate-code":
