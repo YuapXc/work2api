@@ -896,7 +896,7 @@ func (s *Server) dispatchModelRoute(w http.ResponseWriter, r *http.Request, prot
 			}
 			return true
 		}
-		if i == len(members)-1 || !proxy.canTryNext(attempt.EffectiveModel) {
+		if i == len(members)-1 || result.noReplay || !proxy.canTryNext(attempt.EffectiveModel) {
 			proxy.finish()
 			return true
 		}
@@ -925,6 +925,9 @@ func (w *routeWriter) canTryNext(model string) bool {
 		return false
 	}
 	if w.status == 400 || w.status == 413 || w.status == 422 {
+		if body.Error.Type == "context_length_exceeded" || string(body.Error.Code) == `"context_length_exceeded"` {
+			return true
+		}
 		msg := strings.ToLower(body.Error.Message)
 		if !strings.Contains(msg, "context") && !strings.Contains(msg, "token") && imageCountRefusal.MatchString(msg) {
 			return true
@@ -941,4 +944,4 @@ func (w *routeWriter) canTryNext(model string) bool {
 }
 
 type routeAttemptResultKey struct{}
-type routeAttemptResult struct{ ok, fallback bool }
+type routeAttemptResult struct{ ok, fallback, noReplay bool }

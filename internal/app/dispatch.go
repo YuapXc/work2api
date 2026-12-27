@@ -160,6 +160,8 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 	}
 	if result, ok := r.Context().Value(routeAttemptResultKey{}).(*routeAttemptResult); ok {
 		result.ok = err == nil && (report.Status == "" || report.Status == "ok")
+		result.noReplay = report.NoRouteReplay || report.InputTokens > 0 || report.OutputTokens > 0 ||
+			report.Credits != nil && *report.Credits > 0 || report.ReasoningTokens != nil && *report.ReasoningTokens > 0
 	}
 	if !report.Recorded {
 		report.RequestedLimits = requestedLimits

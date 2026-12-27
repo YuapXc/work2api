@@ -2247,10 +2247,11 @@ type routeProtocolProbe struct {
 	normalized []bool
 	empty      bool
 	registryProbe
-	status  int
-	partial bool
-	calls   int
-	failure map[string]any
+	status   int
+	partial  bool
+	calls    int
+	failure  map[string]any
+	consumed bool
 }
 
 func (*routeProtocolProbe) Ready() bool { return true }
@@ -2277,7 +2278,7 @@ func (p *routeProtocolProbe) Serve(ctx context.Context, req provider.ServeReques
 			detail = map[string]any{"message": "fixture failure"}
 		}
 		writeJSON(req.Writer, p.status, map[string]any{"error": detail})
-		return provider.UsageReport{Status: "error"}, nil
+		return provider.UsageReport{Status: "error", NoRouteReplay: p.consumed}, nil
 	}
 	if p.empty {
 		if req.Payload["stream"] == true {
@@ -2320,6 +2321,11 @@ func TestUnifiedRouteUsesExplicitProviderRejections(t *testing.T) {
 		{"other/test", 400, `{"error":{"message":"at most 16 new images and 64 in total per request"}}`, true},
 		{"other/test", 422, `{"error":{"message":"too many images"}}`, true},
 		{"other/test", 400, `{"error":{"message":"too many images for context length"}}`, false},
+		{"trae/test", 400, `{"error":{"type":"context_length_exceeded"}}`, true},
+		{"other/test", 422, `{"error":{"code":"context_length_exceeded"}}`, true},
+		{"other/test", 400, `{"error":{"message":"context_length_exceeded"}}`, false},
+		{"other/test", 413, `{"error":{"type":"invalid_request_error"}}`, false},
+		{"other/test", 403, `{"error":{"type":"context_length_exceeded"}}`, false},
 		{"other/test", 400, `{"error":{"message":"invalid image format"}}`, false},
 		{"other/test", 400, `{"error":{"code":11133}}`, false},
 	} {
@@ -2343,6 +2349,8 @@ func TestUnifiedRouteFallbackAndNoReplayAfterOutput(t *testing.T) {
 		{"heartbeat-only", 504, false, 1, 200},
 		{"retry-before-response", 503, false, 1, 200}, {"request-rejection", 400, false, 0, 400}, {"partial-output", 0, true, 0, 200}, {"empty-success", 0, false, 1, 200}, {"trae-plan-rejection", 403, false, 1, 200},
 		{"trae-model-rejection", 400, false, 1, 200},
+		{"context-overflow", 400, false, 1, 200},
+		{"context-after-usage", 400, false, 0, 400},
 		{"tool-argument-loop", 502, false, 0, 502},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2350,6 +2358,10 @@ func TestUnifiedRouteFallbackAndNoReplayAfterOutput(t *testing.T) {
 			first := &routeProtocolProbe{registryProbe: registryProbe{name: "first", prefix: "first/"}, status: tc.status, partial: tc.partial, empty: tc.name == "empty-success"}
 			if tc.name == "queued" {
 				first.failure = map[string]any{"type": "upstream_queued"}
+			}
+			if strings.HasPrefix(tc.name, "context-") {
+				first.failure = map[string]any{"type": "context_length_exceeded"}
+				first.consumed = tc.name == "context-after-usage"
 			}
 			if tc.name == "tool-argument-loop" {
 				first.failure = map[string]any{"type": "reply_loop", "code": "reply_loop"}
