@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -189,7 +190,8 @@ func startControl(dir, identity, adminURL string, g *drainGate, stop chan<- stru
 				http.Error(w, "not gated", 403)
 				return
 			}
-			w.WriteHeader(202)
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusAccepted)
 			_ = http.NewResponseController(w).Flush()
 			select {
 			case stop <- struct{}{}:
@@ -245,8 +247,11 @@ func startControl(dir, identity, adminURL string, g *drainGate, stop chan<- stru
 					return
 				}
 			}
-			w.WriteHeader(202)
-			_, _ = w.Write([]byte("drained"))
+			// The process can exit before net/http writes a chunked response's final delimiter.
+			const reply = "drained"
+			w.Header().Set("Content-Length", strconv.Itoa(len(reply)))
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, reply)
 			_ = http.NewResponseController(w).Flush()
 			if r.Header.Get("X-Update-Transaction") != "" && len(update) > 0 && update[0].keepAliveOnUpdateStop {
 				return

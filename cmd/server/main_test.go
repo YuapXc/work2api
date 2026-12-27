@@ -490,6 +490,47 @@ func TestUpdateDownloadChecksumFailureNeverTouchesRunningBinary(t *testing.T) {
 		t.Fatal("source enabled automatic installation")
 	}
 }
+func TestUpdateStopAcknowledgement(t *testing.T) {
+	for _, tc := range []struct{ method, body string }{{"POST", "drained"}, {"DELETE", ""}} {
+		t.Run(tc.method, func(t *testing.T) {
+			dir := t.TempDir()
+			stop := make(chan struct{}, 1)
+			cleanup, err := startControl(dir, "test", "http://127.0.0.1:8787/admin-ui/", &drainGate{}, stop, updateHooks{
+				prepare: func(context.Context, string) error { return nil },
+				abort:   func(string) error { return nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			var info instanceInfo
+			if err := selfupdate.ReadJSON(filepath.Join(dir, ".instance.json"), &info); err != nil {
+				t.Fatal(err)
+			}
+			req, err := http.NewRequestWithContext(t.Context(), tc.method, info.Control, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+info.Token)
+			req.Header.Set("X-Update-Transaction", "transaction")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			select {
+			case <-stop:
+			case <-time.After(time.Second):
+				t.Fatal("stop not signaled")
+			}
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusAccepted || resp.ContentLength != int64(len(tc.body)) || string(body) != tc.body {
+				t.Fatalf("stop acknowledgement: status=%d length=%d body=%q err=%v", resp.StatusCode, resp.ContentLength, body, err)
+			}
+		})
+	}
+}
+
 func TestUpdateControlBackupFailureReopensOldService(t *testing.T) {
 	dir := t.TempDir()
 	gate := &drainGate{}
