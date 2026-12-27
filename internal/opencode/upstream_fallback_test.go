@@ -665,6 +665,38 @@ func TestDeterministicRejectionPreservesBody(t *testing.T) {
 	}
 }
 
+func TestPreserveExplicitContextRejection(t *testing.T) {
+	for _, tc := range []struct {
+		status    int
+		raw, kind string
+	}{
+		{400, `{"error":{"code":"context_length_exceeded"}}`, "context_length_exceeded"},
+		{422, `{"type":"context_length_exceeded"}`, "context_length_exceeded"},
+		{413, `{"message":"context_length_exceeded"}`, "upstream_error"},
+		{403, `{"error":{"type":"context_length_exceeded"}}`, "upstream_error"},
+	} {
+		w := httptest.NewRecorder()
+		copyErrorResponse(w, protocol.Chat, protocol.Chat, &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.raw))}, "")
+		var body map[string]any
+		if w.Code != tc.status || json.Unmarshal(w.Body.Bytes(), &body) != nil || jsonutil.StringAt(body, "error", "type") != tc.kind {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestBufferedRejectionPreservesUsageAndRetryHint(t *testing.T) {
+	const raw = `{"error":{"code":"context_length_exceeded","message":"input too long"},"usage":{"prompt_tokens":17,"completion_tokens":0}}`
+	resp := bufferedErrorResponse(&http.Response{StatusCode: 400, Header: http.Header{"Retry-After": {"8"}}, Body: io.NopCloser(strings.NewReader(raw))})
+	if !deterministicRequestRejection(resp) {
+		t.Fatal("lost rejection")
+	}
+	w := httptest.NewRecorder()
+	report := copyErrorResponse(w, protocol.Anthropic, protocol.Chat, resp, "")
+	if !report.NoRouteReplay || report.InputTokens != 17 || report.Error != "input too long" || w.Header().Get("Retry-After") != "8" {
+		t.Fatal(report, w.Header())
+	}
+}
+
 func TestRequestRejectionStopsAnonymousExitsAndKeyFallback(t *testing.T) {
 	for _, anonymous := range []bool{true, false} {
 		cfg := Config{Retry: RetryConfig{MaxAttempts: 2}}

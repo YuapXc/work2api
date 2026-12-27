@@ -149,18 +149,20 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report
 		if err == nil {
 			var reply map[string]any
 			if err = json.Unmarshal(responseBody, &reply); err == nil {
+				usage, known = protocol.ResponseUsageFromMap(external, reply)
 				if reply == nil || hasReplyError(reply["error"]) || reply["type"] == "error" || reply["status"] == "failed" || reply["success"] == false {
+					report = mergeUsage(report, usage, known, external)
 					report.Status, report.Error = "error", "Croli 上游返回失败"
 					return report, apiErrorFor(decodeCloudError(http.StatusBadGateway, responseBody))
 				}
-				usage, known = protocol.ResponseUsageFromMap(external, reply)
 			}
 		}
 	}
-	if err != nil {
-		return provider.UsageReport{Status: "error", AccountUID: report.AccountUID, Error: "上游返回无法解析"}, provider.NewAPIError(http.StatusBadGateway, "Croli 上游返回无法解析", "upstream_error")
-	}
 	report = mergeUsage(report, usage, known, external)
+	if err != nil {
+		report.Status, report.Error = "error", "上游返回无法解析"
+		return report, provider.NewAPIError(http.StatusBadGateway, "Croli 上游返回无法解析", "upstream_error")
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	if _, err = w.Write(responseBody); err != nil {
@@ -186,22 +188,7 @@ func mergeUsage(report provider.UsageReport, usage protocol.Usage, known bool, e
 		status = "incomplete"
 	}
 	report.Status = status
-	report.FinishReason = usage.FinishReason
-	report.InputTokens = usage.Input
-	report.OutputTokens = usage.Output
-	report.TokensKnown = &known
-	if usage.CachedKnown {
-		cached := usage.Cached
-		report.CachedTokens = &cached
-	}
-	if usage.ReasoningKnown {
-		reasoning := usage.Reasoning
-		report.ReasoningTokens = &reasoning
-	}
-	if usage.CacheCreationKnown {
-		creation := usage.CacheCreation
-		report.CacheCreationTokens = &creation
-	}
+	usage.ApplyTo(&report, known)
 	report.UpstreamRoute = string(external)
 	return report
 }

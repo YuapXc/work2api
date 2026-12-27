@@ -211,8 +211,7 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 
 	w.Header().Set("x-request-id", ids.Request)
 	if resp.StatusCode/100 != 2 {
-		msg := copyErrorResponse(w, external, resp, ids.Request)
-		return provider.UsageReport{Status: "error", Error: msg}, nil
+		return copyErrorResponse(w, external, upstreamRoute.Protocol, resp, ids.Request), nil
 	}
 	heard = rt.reasoningClaim(req, upstreamRoute, model, accountUID)
 
@@ -351,8 +350,7 @@ func (rt *Runtime) serveSystemOne(ctx context.Context, w http.ResponseWriter, ex
 	defer resp.Body.Close()
 	w.Header().Set("x-request-id", ids.Request)
 	if resp.StatusCode/100 != 2 {
-		msg := copyErrorResponse(w, protocol.SystemOne, resp, ids.Request)
-		return provider.UsageReport{Status: "error", Error: msg}, nil
+		return copyErrorResponse(w, protocol.SystemOne, upstreamRoute.Protocol, resp, ids.Request), nil
 	}
 	if ct := resp.Header.Get("Content-Type"); strings.HasPrefix(ct, "text/event-stream") {
 		w.Header().Set("Content-Type", ct)
@@ -500,20 +498,37 @@ func (rt *Runtime) prepareRouteBody(from protocol.Protocol, route Route, input m
 	return encoded, limits, nil
 }
 
-// copyErrorResponse relays an upstream error to the client and returns the
-// extracted message for the usage report.
-func copyErrorResponse(w http.ResponseWriter, proto protocol.Protocol, resp *http.Response, requestID string) string {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+func copyErrorResponse(w http.ResponseWriter, proto, upstream protocol.Protocol, resp *http.Response, requestID string) provider.UsageReport {
+	var body []byte
+	if buffered, ok := resp.Body.(*bufferedErrorBody); ok {
+		body = buffered.Bytes()
+	} else {
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	}
 	if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
 		w.Header().Set("Retry-After", retryAfter)
 	}
 	message := http.StatusText(resp.StatusCode)
+	report := provider.UsageReport{Status: "error"}
+	kind := "upstream_error"
 	var value map[string]any
 	if json.Unmarshal(body, &value) == nil {
+		if usage, known := protocol.ResponseUsageFromMap(upstream, value); known {
+			usage.ApplyTo(&report, known)
+		}
 		message = jsonutil.FirstString(jsonutil.StringAt(value, "error", "message"), jsonutil.StringAt(value, "message"), message)
+		if resp.StatusCode == 400 || resp.StatusCode == 413 || resp.StatusCode == 422 {
+			if detail, ok := value["error"].(map[string]any); ok {
+				value = detail
+			}
+			if value["code"] == "context_length_exceeded" || value["type"] == "context_length_exceeded" {
+				kind = "context_length_exceeded"
+			}
+		}
 	}
-	protocol.WriteError(w, proto, resp.StatusCode, message, "upstream_error", requestID)
-	return message
+	protocol.WriteError(w, proto, resp.StatusCode, message, kind, requestID)
+	report.Error = message
+	return report
 }
 
 func usageReport(usage protocol.Usage, known bool) provider.UsageReport {
@@ -521,26 +536,7 @@ func usageReport(usage protocol.Usage, known bool) provider.UsageReport {
 	if usage.FinishReason == "length" || usage.FinishReason == "content_filter" {
 		status = "incomplete"
 	}
-	var cached *int
-	if usage.CachedKnown {
-		n := usage.Cached
-		cached = &n
-	}
-	return provider.UsageReport{
-		FinishReason:        usage.FinishReason,
-		TokensKnown:         &known,
-		ReasoningTokens:     observedCount(usage.Reasoning, usage.ReasoningKnown),
-		CacheCreationTokens: observedCount(usage.CacheCreation, usage.CacheCreationKnown),
-		CachedTokens:        cached,
-		InputTokens:         usage.Input,
-		OutputTokens:        usage.Output,
-		Status:              status,
-	}
-}
-
-func observedCount(n int, known bool) *int {
-	if !known {
-		return nil
-	}
-	return &n
+	report := provider.UsageReport{Status: status}
+	usage.ApplyTo(&report, known)
+	return report
 }

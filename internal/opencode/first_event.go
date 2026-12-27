@@ -214,7 +214,7 @@ func finishInferenceAttempt(ctx context.Context, resp *http.Response, err error)
 	}
 	// Preserve the rejection status even if its diagnostic body stalls or is cut short.
 	data, _ := streamwatch.ReadAndCloseErrorBody(ctx, resp.Body)
-	resp.Body = &bufferedErrorBody{bytes.NewReader(data)}
+	resp.Body = &bufferedErrorBody{bytes.NewBuffer(data)}
 	resp.ContentLength = int64(len(data))
 	resp.Header.Del("Content-Length")
 	return resp, nil

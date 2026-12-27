@@ -56,6 +56,11 @@ func detail(u map[string]any, key, field string) any {
 	return m[field]
 }
 
+func HasPositiveTotal(u map[string]any) bool {
+	n := number(u["total_tokens"])
+	return n != nil && *n > 0
+}
+
 func Cached(u map[string]any) *int {
 	return cacheCount(u["prompt_cache_hit_tokens"], u["cache_read_input_tokens"], u["cached_tokens"], u["num_cached_tokens"],
 		detail(u, "prompt_tokens_details", "cached_tokens"), detail(u, "input_tokens_details", "cached_tokens"))

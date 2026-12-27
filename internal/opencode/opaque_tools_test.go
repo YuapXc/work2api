@@ -34,7 +34,7 @@ func TestAliasToolSearchResults(t *testing.T) {
 
 func TestAliasFragmentedNumericInput(t *testing.T) {
 	const item = `{"type":"content_block_start","content_block":{"type":"tool_use","name":"tool_alias","input":{"id":1234567890123456789}}}`
-	frame := ": comment\r\n\r\ndata: " + item + "\r\n\r\ndata: [DONE]\n\n"
+	frame := ": comment\r\n\r\ndata: " + strings.Replace(item, ",", ",\r\ndata: ", 1) + "\n\r\ndata: [DONE]\n\n"
 	w := httptest.NewRecorder()
 	w.Header().Set("Content-Type", "text/event-stream")
 	out := &toolAliasWriter{ResponseWriter: w, names: map[string]string{"tool_alias": "lookup"}}

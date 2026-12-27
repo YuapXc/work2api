@@ -2252,6 +2252,8 @@ type routeProtocolProbe struct {
 	calls    int
 	failure  map[string]any
 	consumed bool
+	report   provider.UsageReport
+	observed map[string]any
 }
 
 func (*routeProtocolProbe) Ready() bool { return true }
@@ -2281,12 +2283,15 @@ func (p *routeProtocolProbe) Serve(ctx context.Context, req provider.ServeReques
 		return provider.UsageReport{Status: "error", NoRouteReplay: p.consumed}, nil
 	}
 	if p.empty {
+		if p.observed != nil {
+			provider.CurrentInvocation(ctx).UsageObserver.Observe(p.observed)
+		}
 		if req.Payload["stream"] == true {
-			io.WriteString(req.Writer, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			io.WriteString(req.Writer, "data: {\"model\":\"first/model\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 		} else {
 			writeJSON(req.Writer, 200, map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": ""}, "finish_reason": "stop"}}})
 		}
-		return provider.UsageReport{Status: "ok"}, nil
+		return p.report, nil
 	}
 	req.Writer.Header().Set("Content-Type", "text/event-stream")
 	if req.Payload["stream"] == true {
@@ -2351,11 +2356,27 @@ func TestUnifiedRouteFallbackAndNoReplayAfterOutput(t *testing.T) {
 		{"trae-model-rejection", 400, false, 1, 200},
 		{"context-overflow", 400, false, 1, 200},
 		{"context-after-usage", 400, false, 0, 400},
+		{"empty-consumed", 0, false, 0, 200},
+		{"empty-cache", 0, false, 0, 200},
+		{"empty-recorded", 0, false, 0, 200},
+		{"empty-zero", 0, false, 1, 200},
 		{"tool-argument-loop", 502, false, 0, 502},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, _ := newDNSFailoverOrch(t, &failingUpstream{})
-			first := &routeProtocolProbe{registryProbe: registryProbe{name: "first", prefix: "first/"}, status: tc.status, partial: tc.partial, empty: tc.name == "empty-success"}
+			first := &routeProtocolProbe{registryProbe: registryProbe{name: "first", prefix: "first/"}, status: tc.status, partial: tc.partial, empty: strings.HasPrefix(tc.name, "empty-")}
+			switch tc.name {
+			case "empty-consumed":
+				first.report.OutputTokens = 1
+			case "empty-cache":
+				first.report.CacheCreationTokens = new(3)
+			case "empty-recorded", "empty-zero":
+				first.report.Recorded = true
+				first.observed = map[string]any{"prompt_tokens": 0, "completion_tokens": 0}
+				if tc.name == "empty-recorded" {
+					first.observed["credit"] = 0.5
+				}
+			}
 			if tc.name == "queued" {
 				first.failure = map[string]any{"type": "upstream_queued"}
 			}
@@ -2423,6 +2444,75 @@ func TestUnifiedRouteFallbackAndNoReplayAfterOutput(t *testing.T) {
 		})
 	}
 }
+func BenchmarkRouteStream(b *testing.B) {
+	for _, tc := range []struct {
+		name, body string
+		size       int
+	}{
+		{"chat", `{"model":"physical","choices":[{"delta":{"content":"hello"}}]}`, 256},
+		{"responses", `{"type":"response.output_text.delta","delta":"hello","sequence_number":100}`, 256},
+		{"fragmented", `{"type":"response.output_text.delta","delta":"` + strings.Repeat("x", 128<<10) + `"}`, 256},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			data := []byte("data: " + tc.body + "\n\n")
+			w := &routeWriter{dst: &discardResponse{header: make(http.Header)}, logical: "group", stream: true}
+			b.ReportAllocs()
+			for b.Loop() {
+				for i := 0; i < len(data); i += tc.size {
+					if _, err := w.Write(data[i:min(i+tc.size, len(data))]); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRouteObservedUsagePreservesQuotaAndReplayGuard(t *testing.T) {
+	quota := &portalQuotaReservation{}
+	result := &routeAttemptResult{quota: quota}
+	result.Observe(map[string]any{"total_tokens": float64(8)})
+	result.Observe(map[string]any{"prompt_tokens": 0, "completion_tokens": 0})
+	if !result.noReplay || !quota.known || quota.actualInput != 0 || quota.actualOutput != 0 {
+		t.Fatal("lost prior usage or quota observation")
+	}
+	result.Observe(map[string]any{"prompt_tokens": 7, "completion_tokens": 1})
+	if quota.actualInput != 7 || quota.actualOutput != 1 {
+		t.Fatal("quota observation stopped")
+	}
+}
+
+func TestRouteEventContentAndInterruptedTail(t *testing.T) {
+	dst := httptest.NewRecorder()
+	w := &routeWriter{dst: dst, header: make(http.Header), logical: "group", stream: true}
+	frame := "data: " + `{"m\u006fdel":"private","choices":[{"delta":{"content":"private","tool_calls":[{"input":{"model":"private"}}]}}]}` + "\n\n"
+	tail := "data: " + `{"response":{"model":"private"}}`
+	if _, err := io.WriteString(w, frame+tail); err != nil {
+		t.Fatal(err)
+	}
+	w.finish()
+	got := dst.Body.String()
+	if strings.Count(got, `"model":"group"`) != 2 || !strings.Contains(got, `"input":{"model":"private"}`) || !strings.Contains(got, `"content":"private"`) || strings.Count(got, "\n\n") != 1 {
+		t.Fatal(got)
+	}
+}
+
+func TestRouteModelInMultilineEvent(t *testing.T) {
+	dst := httptest.NewRecorder()
+	w := &routeWriter{dst: dst, header: make(http.Header), logical: "group", stream: true}
+	raw := ": keepalive\n\nid: 9\r\nevent: message_start\ndata: {\"type\":\"message_start\",\r\ndata: \"message\":{\"model\":\"physical\",\"id\":9007199254740993}}\n\r\n"
+	for _, b := range []byte(raw) {
+		if _, err := w.Write([]byte{b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []string{": keepalive", "id: 9", "event: message_start", `"model":"group"`, "9007199254740993"} {
+		if !strings.Contains(dst.Body.String(), want) {
+			t.Fatal(dst.Body.String())
+		}
+	}
+}
+
 func TestRouteWriterSplitFramesAndOpaqueState(t *testing.T) {
 	for _, stream := range []bool{true, false} {
 		dst := httptest.NewRecorder()

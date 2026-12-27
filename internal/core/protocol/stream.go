@@ -464,7 +464,7 @@ func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 			return emitter.Emit(bridgeStreamEvent{Kind: "error", Error: "upstream returned an empty Chat stream without finish_reason", ErrorType: "empty_response"})
 		}
 		if encoded != nil {
-			frame = replaceSSEData(frame, encoded)
+			frame = ReplaceSSEData(frame, encoded)
 			encoded = nil
 		}
 		if observer.loop {
@@ -572,8 +572,33 @@ func (observer *streamUsageObserver) finishChatRelay() error {
 	return err
 }
 
-func replaceSSEData(frame, payload []byte) []byte {
-	out := make([]byte, 0, len(frame)+len(payload))
+// SSEData borrows a single data field and joins only multiline payloads.
+func SSEData(frame []byte) []byte {
+	var first, joined []byte
+	for line := range bytes.SplitSeq(frame, []byte("\n")) {
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			continue
+		}
+		part := bytes.TrimSpace(line[5:])
+		if first == nil {
+			first = part
+			continue
+		}
+		if joined == nil {
+			joined = make([]byte, 0, len(frame))
+			joined = append(joined, first...)
+		}
+		joined = append(joined, '\n')
+		joined = append(joined, part...)
+	}
+	if joined != nil {
+		return bytes.TrimSpace(joined)
+	}
+	return first
+}
+
+func ReplaceSSEData(frame, payload []byte) []byte {
+	out := make([]byte, 0, len(payload)+len("data: \n\n"))
 	for len(frame) > 0 {
 		line, rest, _ := bytes.Cut(frame, []byte("\n"))
 		frame = rest
@@ -588,12 +613,11 @@ func replaceSSEData(frame, payload []byte) []byte {
 }
 
 type streamUsageObserver struct {
-	onFrame  func([]byte) error
-	empty    bool
-	loop     bool
-	parser   *bridgeStreamParser
-	buffer   []byte
-	scan     SSEScan
+	onFrame func([]byte) error
+	empty   bool
+	loop    bool
+	parser  *bridgeStreamParser
+	SSEBuffer
 	usage    Usage
 	reported bool
 	normal   bool
@@ -609,14 +633,44 @@ func newStreamUsageObserver(protocol Protocol) *streamUsageObserver {
 }
 
 func (observer *streamUsageObserver) Write(data []byte) (int, error) {
+	n, err := observer.Feed(data, func(frame []byte) error {
+		observer.consume(frame)
+		if observer.onFrame != nil {
+			if err := observer.onFrame(frame); err != nil {
+				return err
+			}
+		}
+		if observer.normal || observer.error {
+			return errStreamNormalTermination
+		}
+		return nil
+	})
+	if err == errStreamNormalTermination {
+		return n, nil
+	}
+	if err == streamwatch.ErrSSEEventTooLarge {
+		observer.parseErr = err
+	}
+	return n, err
+}
+
+// SSEBuffer passes complete frames synchronously and owns only the unfinished tail.
+type SSEBuffer struct {
+	buffer []byte
+	scan   SSEScan
+}
+
+func (b *SSEBuffer) Pending() []byte { return b.buffer }
+
+func (b *SSEBuffer) Feed(data []byte, emit func([]byte) error) (int, error) {
 	// Bound append overshoot even when a caller supplies a large single write.
 	const fragment = 64 << 10
 	accepted := 0
 	for len(data) > 0 {
 		n := min(len(data), fragment)
-		written, err := observer.writeFragment(data[:n])
+		written, err := b.writeFragment(data[:n], emit)
 		accepted += written
-		if err != nil || written < n || observer.normal || observer.error {
+		if err != nil || written < n {
 			return accepted, err
 		}
 		data = data[n:]
@@ -624,67 +678,53 @@ func (observer *streamUsageObserver) Write(data []byte) (int, error) {
 	return accepted, nil
 }
 
-func (observer *streamUsageObserver) writeFragment(data []byte) (int, error) {
-	previous := len(observer.buffer)
+func (b *SSEBuffer) writeFragment(data []byte, emit func([]byte) error) (int, error) {
+	previous := len(b.buffer)
 	buf := data
 	if previous > 0 {
-		buf = append(observer.buffer, data...)
+		buf = append(b.buffer, data...)
 	}
 	consumed := 0
-	accepted := len(data)
 	for {
-		index, width := observer.scan.Next(buf[consumed:])
+		index, width := b.scan.Next(buf[consumed:])
 		if index < 0 {
 			if len(buf)-consumed > streamwatch.DefaultMaxEventBytes {
-				observer.parseErr = streamwatch.ErrSSEEventTooLarge
-				observer.buffer = nil
-				return max(0, consumed-previous), observer.parseErr
+				b.buffer = nil
+				return max(0, consumed-previous), streamwatch.ErrSSEEventTooLarge
 			}
 			break
 		}
-		// consume is synchronous and does not retain frame bytes; the string
-		// parser owns its copy. Do not clone the same frame before parsing it.
 		end := consumed + index + width
 		if end-consumed > streamwatch.DefaultMaxEventBytes {
-			observer.parseErr = streamwatch.ErrSSEEventTooLarge
-			observer.buffer = nil
-			return max(0, consumed-previous), observer.parseErr
+			b.buffer = nil
+			return max(0, consumed-previous), streamwatch.ErrSSEEventTooLarge
 		}
-		frame := buf[consumed:end]
-		observer.consume(frame)
-		if observer.onFrame != nil {
-			if err := observer.onFrame(frame); err != nil {
-				observer.buffer = nil
-				return max(0, end-previous), err
-			}
+		if err := emit(buf[consumed:end]); err != nil {
+			b.buffer = nil
+			return max(0, end-previous), err
 		}
 		consumed = end
-		if observer.normal || observer.error {
-			accepted = max(0, end-previous)
-			buf = buf[:end]
-			break
-		}
 	}
 	if previous == 0 {
-		observer.buffer = append(observer.buffer[:0], buf[consumed:]...)
+		b.buffer = append(b.buffer[:0], buf[consumed:]...)
 	} else {
 		if consumed > 0 {
 			buf = buf[:copy(buf, buf[consumed:])]
 		}
-		observer.buffer = buf
+		b.buffer = buf
 	}
 	// Retain normal-size working storage, but release a completed oversized
 	// frame without changing how much data the protocol can receive.
-	if cap(observer.buffer) > 128<<10 && len(observer.buffer) <= 64<<10 {
-		if len(observer.buffer) == 0 {
-			observer.buffer = nil
+	if cap(b.buffer) > 128<<10 && len(b.buffer) <= 64<<10 {
+		if len(b.buffer) == 0 {
+			b.buffer = nil
 		} else {
-			buffer := make([]byte, len(observer.buffer), 64<<10)
-			copy(buffer, observer.buffer)
-			observer.buffer = buffer
+			buffer := make([]byte, len(b.buffer), 64<<10)
+			copy(buffer, b.buffer)
+			b.buffer = buffer
 		}
 	}
-	return accepted, nil
+	return len(data), nil
 }
 
 func (observer *streamUsageObserver) Finish() Usage {
@@ -755,13 +795,16 @@ func (scan *SSEScan) Next(data []byte) (int, int) {
 			break
 		}
 		i += pos
-		if i+1 < len(data) && data[i+1] == '\n' {
-			*scan = 0
-			return i, 2
+		end := i + 1
+		if end < len(data) && data[end] == '\r' {
+			end++
 		}
-		if i > 0 && data[i-1] == '\r' && i+2 < len(data) && data[i+1] == '\r' && data[i+2] == '\n' {
+		if end < len(data) && data[end] == '\n' {
 			*scan = 0
-			return i - 1, 4
+			if i > 0 && data[i-1] == '\r' {
+				i--
+			}
+			return i, end + 1 - i
 		}
 		pos = i + 1
 	}

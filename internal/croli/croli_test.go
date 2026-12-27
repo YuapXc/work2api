@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -376,6 +377,29 @@ func TestServeRelaysChatAndVerifiesSignature(t *testing.T) {
 	defer mu.Unlock()
 	if len(paths) != 1 || paths[0] != "/v1/chat/completions" {
 		t.Fatalf("paths = %v", paths)
+	}
+}
+
+func TestCollapseFailureRetainsUsage(t *testing.T) {
+	rt := testRuntime(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/relay" {
+			fmt.Fprintf(w, `{"resources":[{"url":"http://%s/v1","sk":"csk_test","models":["m"]}]}`, r.Host)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n")
+	}))
+	defer server.Close()
+	rt.relayURL, rt.cloudBaseURL = server.URL+"/relay", server.URL+"/v1"
+	a := testAuth(time.Now().Add(time.Hour))
+	a.DeviceRegistered = true
+	if err := rt.addAccount(a); err != nil {
+		t.Fatal(err)
+	}
+	report, err := rt.Serve(t.Context(), provider.ServeRequest{Protocol: provider.ProtocolChat, Writer: httptest.NewRecorder(), Payload: map[string]any{"model": "croli/m", "messages": []any{map[string]any{"role": "user", "content": "hi"}}}})
+	if err == nil || report.Status != "error" || report.InputTokens != 3 || report.OutputTokens != 1 {
+		t.Fatal(report, err)
 	}
 }
 

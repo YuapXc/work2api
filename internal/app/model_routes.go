@@ -15,7 +15,6 @@ import (
 	"sync"
 	"time"
 	"work2api/internal/config"
-	"work2api/internal/streamwatch"
 
 	"work2api/internal/core/protocol"
 	"work2api/internal/core/provider"
@@ -543,6 +542,7 @@ type routeWriter struct {
 	started   bool
 	errorBody bytes.Buffer
 	line      []byte
+	frames    protocol.SSEBuffer
 	logical   string
 	stream    bool
 	limit     int
@@ -571,22 +571,29 @@ func (w *routeWriter) start() {
 	w.started = true
 }
 func rewriteRouteModel(data []byte, logical string) []byte {
-	var obj map[string]any
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	if decoder.Decode(&obj) != nil {
+	if !bytes.Contains(data, []byte(`"model"`)) && !bytes.Contains(data, []byte(`\u`)) {
 		return data
 	}
-	changed := false
-	if _, ok := obj["model"]; ok {
-		obj["model"] = logical
-		changed = true
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(data, &obj) != nil {
+		return data
 	}
-	if response, ok := obj["response"].(map[string]any); ok {
-		if _, ok := response["model"]; ok {
-			response["model"] = logical
-			changed = true
+	name, _ := json.Marshal(logical)
+	_, changed := obj["model"]
+	if changed {
+		obj["model"] = name
+	}
+	for _, key := range []string{"response", "message"} {
+		if obj[key] == nil || key == "message" && string(obj["type"]) != `"message_start"` {
+			continue
 		}
+		var nested map[string]json.RawMessage
+		if json.Unmarshal(obj[key], &nested) != nil || nested["model"] == nil {
+			continue
+		}
+		nested["model"] = name
+		obj[key], _ = json.Marshal(nested)
+		changed = true
 	}
 	if !changed {
 		return data
@@ -625,11 +632,7 @@ func (w *routeWriter) Write(data []byte) (int, error) {
 		_, err := w.Write(held)
 		return len(data), err
 	}
-	limit := w.limit
-	if w.stream {
-		limit = streamwatch.DefaultMaxLineBytes
-	}
-	if !w.stream && limit > 0 && len(w.line)+len(data) > limit {
+	if !w.stream && w.limit > 0 && len(w.line)+len(data) > w.limit {
 		return 0, fmt.Errorf("统一模型响应超过已配置的响应缓冲上限")
 	}
 	if w.stream || !w.fallback {
@@ -639,31 +642,16 @@ func (w *routeWriter) Write(data []byte) (int, error) {
 		w.line = append(w.line, data...)
 		return len(data), nil
 	}
-	w.line = append(w.line, data...)
-	for {
-		i := bytes.IndexByte(w.line, '\n')
-		if i < 0 {
-			if len(w.line) > limit {
-				return 0, fmt.Errorf("SSE单行超过解析上限")
-			}
-			break
-		}
-		if i > limit {
-			return 0, fmt.Errorf("SSE单行超过解析上限")
-		}
-		line := w.line[:i+1]
-		if bytes.HasPrefix(line, []byte("data:")) {
-			raw := bytes.TrimSpace(line[5:])
-			if !bytes.Equal(raw, []byte("[DONE]")) {
-				line = append(append([]byte("data: "), rewriteRouteModel(raw, w.logical)...), '\n')
-			}
-		}
-		if _, err := w.dst.Write(line); err != nil {
-			return 0, err
-		}
-		w.line = w.line[i+1:]
+	return w.frames.Feed(data, w.writeEvent)
+}
+
+func (w *routeWriter) writeEvent(frame []byte) error {
+	raw := protocol.SSEData(frame)
+	if updated := rewriteRouteModel(raw, w.logical); !bytes.Equal(updated, raw) {
+		frame = protocol.ReplaceSSEData(frame, updated)
 	}
-	return len(data), nil
+	_, err := w.dst.Write(frame)
+	return err
 }
 func (w *routeWriter) Flush() { _ = w.FlushError() }
 
@@ -712,12 +700,16 @@ func (w *routeWriter) finish() {
 		w.start()
 		_, _ = w.dst.Write(w.errorBody.Bytes())
 	}
-	if len(w.line) > 0 {
-		data := w.line
-		if !w.stream {
-			data = rewriteRouteModel(data, w.logical)
+	if tail := w.frames.Pending(); len(tail) > 0 {
+		raw := protocol.SSEData(tail)
+		if updated := rewriteRouteModel(raw, w.logical); !bytes.Equal(updated, raw) {
+			// Keep an interrupted event unterminated.
+			tail = bytes.TrimSuffix(protocol.ReplaceSSEData(tail, updated), []byte("\n\n"))
 		}
-		_, _ = w.dst.Write(data)
+		_, _ = w.dst.Write(tail)
+	}
+	if len(w.line) > 0 {
+		_, _ = w.dst.Write(rewriteRouteModel(w.line, w.logical))
 		w.line = nil
 	}
 }
@@ -887,7 +879,11 @@ func (s *Server) dispatchModelRoute(w http.ResponseWriter, r *http.Request, prot
 			return true
 		}
 		if result.ok && req.Context().Err() == nil && proxy.emptySuccess() {
-			continue
+			if !result.noReplay {
+				continue
+			}
+			proxy.finish()
+			return true
 		}
 		if proxy.started || proxy.status < 400 {
 			proxy.finish()
@@ -944,4 +940,7 @@ func (w *routeWriter) canTryNext(model string) bool {
 }
 
 type routeAttemptResultKey struct{}
-type routeAttemptResult struct{ ok, fallback, noReplay bool }
+type routeAttemptResult struct {
+	ok, fallback, noReplay bool
+	quota                  *portalQuotaReservation
+}

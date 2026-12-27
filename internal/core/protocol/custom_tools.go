@@ -200,15 +200,8 @@ func (w *CustomToolWriter) Write(p []byte) (int, error) {
 		}
 		frame := data[:index]
 		var event map[string]any
-		var fields strings.Builder
-		for _, line := range bytes.Split(frame, []byte("\n")) {
-			if bytes.HasPrefix(line, []byte("data:")) {
-				fields.Write(bytes.TrimSpace(line[5:]))
-				fields.WriteByte('\n')
-			}
-		}
-		if payload := strings.TrimSpace(fields.String()); payload != "" && payload != "[DONE]" {
-			if err := jsonutil.UnmarshalPayload([]byte(payload), &event); err != nil {
+		if payload := SSEData(frame); len(payload) > 0 && !bytes.Equal(payload, []byte("[DONE]")) {
+			if err := jsonutil.UnmarshalPayload(payload, &event); err != nil {
 				return 0, w.fail(err)
 			}
 		}

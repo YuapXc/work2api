@@ -255,7 +255,7 @@ func (rt *Runtime) doUpstreamTiers(ctx context.Context, route Route, bodies rout
 // Preserve a real rejection while trying a different tier. A subsequent
 // connection failure must not hide its status, Retry-After or provider body.
 // Only error bodies are buffered; successful generation stays streaming.
-type bufferedErrorBody struct{ *bytes.Reader }
+type bufferedErrorBody struct{ *bytes.Buffer }
 
 func (*bufferedErrorBody) Close() error { return nil }
 
@@ -272,7 +272,7 @@ func bufferedErrorResponse(resp *http.Response) *http.Response {
 	_ = resp.Body.Close()
 	copy := *resp
 	copy.Header = resp.Header.Clone()
-	copy.Body = &bufferedErrorBody{bytes.NewReader(body)}
+	copy.Body = &bufferedErrorBody{bytes.NewBuffer(body)}
 	copy.ContentLength = int64(len(body))
 	copy.Header.Del("Content-Length")
 	return &copy
@@ -800,8 +800,12 @@ func deterministicRequestRejection(resp *http.Response) bool {
 }
 
 func readRejectionPrefix(resp *http.Response, envelope *map[string]any) bool {
+	const limit = 16 << 10
+	if body, ok := resp.Body.(*bufferedErrorBody); ok {
+		return json.Unmarshal(body.Bytes()[:min(body.Len(), limit)], envelope) == nil
+	}
 	original := resp.Body
-	prefix, err := io.ReadAll(io.LimitReader(original, 16<<10))
+	prefix, err := io.ReadAll(io.LimitReader(original, limit))
 	resp.Body = &replayedErrorBody{Reader: io.MultiReader(bytes.NewReader(prefix), original), Closer: original}
 	return err == nil && json.Unmarshal(prefix, envelope) == nil
 }

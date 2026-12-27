@@ -92,7 +92,7 @@ func TestCustomToolFragmentedBoundary(t *testing.T) {
 	w := httptest.NewRecorder()
 	w.Header().Set("Content-Type", "text/event-stream")
 	writer := NewCustomToolWriter(w, map[string]bool{"tool": true}, 0)
-	raw := ": wait\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n"
+	raw := ": wait\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\ndata: \"delta\":\"OK\"}\n\r\n"
 	for i := range raw {
 		if _, err := writer.Write([]byte{raw[i]}); err != nil {
 			t.Fatal(err)

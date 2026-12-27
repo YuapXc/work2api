@@ -323,8 +323,7 @@ type toolAliasWriter struct {
 	http.ResponseWriter
 	names        map[string]string
 	blocked      map[string]bool
-	pending      bytes.Buffer
-	scan         protocol.SSEScan
+	frames       protocol.SSEBuffer
 	failure      error
 	partialTools map[[2]int]*partialToolCall
 	heldBytes    int
@@ -489,42 +488,22 @@ func (w *toolAliasWriter) Write(p []byte) (int, error) {
 		_, err := w.ResponseWriter.Write(rewritten)
 		return len(p), err
 	}
-	w.pending.Write(p)
-	for {
-		raw := w.pending.Bytes()
-		end, width := w.scan.Next(raw)
-		if end < 0 {
-			break
-		}
-		frame := w.pending.Next(end + width)
-		var payload []byte
-		for _, line := range bytes.Split(frame, []byte("\n")) {
-			if bytes.HasPrefix(line, []byte("data:")) {
-				payload = append(payload, bytes.TrimSpace(line[5:])...)
-				payload = append(payload, '\n')
-			}
-		}
+	_, w.failure = w.frames.Feed(p, func(frame []byte) error {
+		payload := protocol.SSEData(frame)
 		if len(payload) > 0 {
-			rewritten := w.rewrite(bytes.TrimSpace(payload))
+			rewritten := w.rewrite(payload)
 			if w.failure != nil {
-				return 0, w.failure
+				return w.failure
 			}
-			if !bytes.Equal(rewritten, bytes.TrimSpace(payload)) {
-				var result bytes.Buffer
-				for _, line := range bytes.Split(frame, []byte("\n")) {
-					if !bytes.HasPrefix(line, []byte("data:")) && len(bytes.TrimSpace(line)) > 0 {
-						result.Write(line)
-						result.WriteByte('\n')
-					}
-				}
-				fmt.Fprintf(&result, "data: %s\n\n", rewritten)
-				frame = result.Bytes()
+			if !bytes.Equal(rewritten, payload) {
+				frame = protocol.ReplaceSSEData(frame, rewritten)
 			}
 		}
-		if _, err := w.ResponseWriter.Write(frame); err != nil {
-			w.failure = err
-			return 0, err
-		}
+		_, err := w.ResponseWriter.Write(frame)
+		return err
+	})
+	if w.failure != nil {
+		return 0, w.failure
 	}
 	return len(p), nil
 }
@@ -532,7 +511,7 @@ func (w *toolAliasWriter) Finish() error {
 	if w.failure != nil {
 		return w.failure
 	}
-	if w.pending.Len() > 0 {
+	if len(w.frames.Pending()) > 0 {
 		return fmt.Errorf("incomplete tool alias response event")
 	}
 	if len(w.partialTools) > 0 {

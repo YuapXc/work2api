@@ -14,7 +14,21 @@ import (
 	"work2api/internal/requestdiag"
 	"work2api/internal/store"
 	"work2api/internal/streamwatch"
+	"work2api/internal/tokenusage"
 )
+
+func (r *routeAttemptResult) Observe(usage map[string]any) {
+	r.quota.Observe(usage)
+	if r.noReplay {
+		return
+	}
+	in, out := tokenusage.Totals(usage)
+	credit, _ := usage["credit"].(float64)
+	r.noReplay = credit > 0 || in > 0 || out > 0 || tokenusage.HasPositiveTotal(usage) || positiveCount(tokenusage.Cached(usage)) ||
+		positiveCount(tokenusage.Created(usage)) || positiveCount(tokenusage.Reasoning(usage))
+}
+
+func positiveCount(n *int) bool { return n != nil && *n > 0 }
 
 // dispatchRuntime executes the registered default or namespaced provider.
 func (s *Server) dispatchRuntime(w http.ResponseWriter, r *http.Request, proto provider.Protocol, payload map[string]any, principal *Principal) bool {
@@ -73,15 +87,19 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 	defer cancel()
 	call := provider.CurrentInvocation(ctx)
 	call.Provider = rt.Name()
+	call.UsageObserver = principal.quota
 	if route, ok := ctx.Value(routeAttemptResultKey{}).(*routeAttemptResult); ok {
 		call.RouteFallback = route.fallback
+		if route.fallback {
+			route.quota = principal.quota
+			call.UsageObserver = route
+		}
 	}
 	if history, _ := r.Context().Value(responseHistoryContextKey{}).(*responseHistoryReplay); history != nil {
 		call.Dispatched = history.dispatched
 		call.PrepareBody = history.prepareBody
 	}
 	call.Caller = principal.SessionCaller()
-	call.UsageObserver = principal.quota
 	call.LogCapture = &provider.LogCapturePolicy{Enabled: principal.UserID == 0, Limit: s.o.cfg.UsageContentMaxBytes}
 	ctx = s.o.invocationContext(provider.WithInvocation(ctx, call))
 	writer := &cancelWriter{ResponseWriter: w, cancel: cancel}
@@ -160,8 +178,9 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 	}
 	if result, ok := r.Context().Value(routeAttemptResultKey{}).(*routeAttemptResult); ok {
 		result.ok = err == nil && (report.Status == "" || report.Status == "ok")
-		result.noReplay = report.NoRouteReplay || report.InputTokens > 0 || report.OutputTokens > 0 ||
-			report.Credits != nil && *report.Credits > 0 || report.ReasoningTokens != nil && *report.ReasoningTokens > 0
+		result.noReplay = result.noReplay || report.NoRouteReplay || report.InputTokens > 0 || report.OutputTokens > 0 ||
+			report.Credits != nil && *report.Credits > 0 || positiveCount(report.ReasoningTokens) ||
+			positiveCount(report.CachedTokens) || positiveCount(report.CacheCreationTokens)
 	}
 	if !report.Recorded {
 		report.RequestedLimits = requestedLimits

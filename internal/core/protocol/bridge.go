@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"work2api/internal/core/provider"
 	"work2api/internal/jsonutil"
 	"work2api/internal/tokenusage"
 )
@@ -107,6 +108,22 @@ type Usage struct {
 	CreationBreakdown  tokenusage.CacheCreationBreakdown
 	Reasoning          int
 	ReasoningKnown     bool
+}
+
+func (u Usage) ApplyTo(report *provider.UsageReport, known bool) {
+	report.InputTokens, report.OutputTokens = u.Input, u.Output
+	report.FinishReason = u.FinishReason
+	report.TokensKnown = &known
+	report.NoRouteReplay = report.NoRouteReplay || u.Total > 0
+	if u.CachedKnown {
+		report.CachedTokens = new(u.Cached)
+	}
+	if u.ReasoningKnown {
+		report.ReasoningTokens = new(u.Reasoning)
+	}
+	if u.CacheCreationKnown {
+		report.CacheCreationTokens = new(u.CacheCreation)
+	}
 }
 
 type bridgeResponse struct {

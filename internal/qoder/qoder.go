@@ -860,6 +860,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (provide
 	report.InputTokens = res.InputTokens
 	report.TokensKnown = &res.UsageKnown
 	report.OutputTokens = res.OutputTokens
+	report.NoRouteReplay = report.NoRouteReplay || tokenusage.HasPositiveTotal(res.Usage)
 	report.FinishReason = res.FinishReason
 	report.Output = res.Output
 	report.Reasoning = res.Reasoning

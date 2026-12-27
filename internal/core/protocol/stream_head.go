@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +24,8 @@ func (e *StreamHeadError) Error() string { return "upstream rejected stream befo
 // terminal event. It imposes no new time limit; the caller owns cancellation.
 func ReadStreamHead(reader *bufio.Reader, from Protocol) ([]byte, error) {
 	parser := &bridgeStreamParser{protocol: from, peekResponseTools: true, tools: map[string]bool{}, toolIDs: map[string]string{}, toolNames: map[string]string{}, responseArgs: map[string]bool{}, responseReasoning: map[string]bool{}}
-	var prefix, line []byte
+	var prefix []byte
+	lineStart := 0
 	var event string
 	var data []string
 	for {
@@ -32,7 +34,6 @@ func ReadStreamHead(reader *bufio.Reader, from Protocol) ([]byte, error) {
 			return nil, fmt.Errorf("upstream SSE prelude exceeds byte protection")
 		}
 		prefix = append(prefix, part...)
-		line = append(line, part...)
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
@@ -42,8 +43,8 @@ func ReadStreamHead(reader *bufio.Reader, from Protocol) ([]byte, error) {
 			}
 			return nil, err
 		}
-		text := strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
-		line = line[:0]
+		text := strings.TrimSuffix(string(prefix[lineStart:len(prefix)-1]), "\r")
+		lineStart = len(prefix)
 		if strings.HasPrefix(text, "event:") {
 			event = strings.TrimSpace(strings.TrimPrefix(text, "event:"))
 		}
@@ -110,7 +111,7 @@ func visibleStreamContent(ev bridgeStreamEvent) bool {
 type EmptyReplyProbe struct {
 	parser             *bridgeStreamParser
 	line               []byte
-	data               string
+	data               strings.Builder
 	event              string
 	stop               string
 	blank              bool
@@ -122,29 +123,31 @@ func NewEmptyReplyProbe(from Protocol) *EmptyReplyProbe {
 }
 func (p *EmptyReplyProbe) Observe(data []byte) {
 	reasoning := false
-	for _, b := range data {
-		if p.Ready {
-			return
+	for len(data) > 0 && !p.Ready {
+		line, rest, complete := bytes.Cut(data, []byte("\n"))
+		if !complete {
+			p.line = append(p.line, line...)
+			break
 		}
-		if b != '\n' {
-			p.line = append(p.line, b)
-			continue
+		data = rest
+		if len(p.line) > 0 {
+			line = append(p.line, line...)
+			p.line = line[:0]
 		}
-		line := strings.TrimSuffix(string(p.line), "\r")
-		p.line = p.line[:0]
-		if strings.HasPrefix(line, "event:") {
-			p.event = strings.TrimSpace(line[6:])
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if bytes.HasPrefix(line, []byte("event:")) {
+			p.event = string(bytes.TrimSpace(line[6:]))
 		}
-		if strings.HasPrefix(line, "data:") {
-			if p.data != "" {
-				p.data += "\n"
+		if bytes.HasPrefix(line, []byte("data:")) {
+			if p.data.Len() != 0 {
+				p.data.WriteByte('\n')
 			}
-			p.data += strings.TrimSpace(line[5:])
+			p.data.Write(bytes.TrimSpace(line[5:]))
 		}
-		if line != "" {
+		if len(line) != 0 {
 			continue
 		}
-		if p.data == "" {
+		if p.data.Len() == 0 {
 			p.event = ""
 			continue
 		}
@@ -153,15 +156,16 @@ func (p *EmptyReplyProbe) Observe(data []byte) {
 				Type     string          `json:"type"`
 				Response json.RawMessage `json:"response"`
 			}
-			if json.Unmarshal([]byte(p.data), &terminal) == nil && terminal.Type == "response.completed" {
+			if json.Unmarshal([]byte(p.data.String()), &terminal) == nil && terminal.Type == "response.completed" {
 				if !CompleteEmptyResponse(Responses, terminal.Response) {
 					p.Ready = true
 					return
 				}
 			}
 		}
-		events, err := p.parser.Parse(p.event, p.data)
-		p.event, p.data = "", ""
+		events, err := p.parser.Parse(p.event, p.data.String())
+		p.event = ""
+		p.data.Reset()
 		if err != nil {
 			p.Ready = true
 			return

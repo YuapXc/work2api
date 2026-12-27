@@ -859,22 +859,7 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 }
 
 func (r *Runtime) finishUsage(report provider.UsageReport, usage protocol.Usage, known bool, err error, a *accountState, session, id string, admitted affinitySnapshot) (provider.UsageReport, error) {
-	report.InputTokens = usage.Input
-	report.FinishReason = usage.FinishReason
-	report.OutputTokens = usage.Output
-	if usage.ReasoningKnown {
-		n := usage.Reasoning
-		report.ReasoningTokens = &n
-	}
-	if usage.CacheCreationKnown {
-		n := usage.CacheCreation
-		report.CacheCreationTokens = &n
-	}
-	report.TokensKnown = &known
-	if usage.CachedKnown {
-		cached := usage.Cached
-		report.CachedTokens = &cached
-	}
+	usage.ApplyTo(&report, known)
 	if err != nil {
 		report.Status = "incomplete"
 		return report, err

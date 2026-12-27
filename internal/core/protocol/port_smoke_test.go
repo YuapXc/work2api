@@ -772,12 +772,24 @@ func (r *terminalOnlyReader) Read(p []byte) (int, error) {
 	return copy(p, r.wire), nil
 }
 
+func TestTotalOnlyUsageBlocksReplayWithoutInventingBreakdown(t *testing.T) {
+	for _, total := range []int{0, 7} {
+		u, known := ResponseUsageFromMap(Chat, map[string]any{"usage": map[string]any{"total_tokens": float64(total)}})
+		report := provider.UsageReport{AccountUID: "fixture"}
+		u.ApplyTo(&report, known)
+		if report.NoRouteReplay != (total > 0) || report.InputTokens != 0 || report.OutputTokens != 0 || report.CachedTokens != nil || report.AccountUID != "fixture" {
+			t.Fatal(report)
+		}
+	}
+}
+
 func TestForwardStreamStopsAtTerminalWithoutEOF(t *testing.T) {
 	for _, tc := range []struct {
 		proto Protocol
 		wire  string
 	}{
 		{Chat, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\ndata: [DONE]\n\n"},
+		{Chat, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\r\n\ndata: [DONE]\n\r\n"},
 		{Anthropic, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"},
 		{Responses, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"},
 	} {
