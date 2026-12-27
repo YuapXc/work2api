@@ -397,7 +397,8 @@ func (r *Runtime) refreshCreditsFor(ctx context.Context, db *store.DB, acc *pool
 	if r.Manager(acc.UID) != mgr {
 		return provider.ErrMaintenancePaused
 	}
-	if _, err := mgr.GetHeadersContext(ctx); err != nil {
+	headers, err := mgr.GetHeadersContext(ctx)
+	if err != nil {
 		r.observeBilling(acc.UID, mgr, err)
 		return err
 	}
@@ -410,12 +411,22 @@ func (r *Runtime) refreshCreditsFor(ctx context.Context, db *store.DB, acc *pool
 	cr, err := query(ctx, mgr)
 	var queryErr *billing.QueryError
 	if errors.As(err, &queryErr) && (queryErr.Kind == "unauthorized" || queryErr.Kind == "login_expired") && ctx.Err() == nil {
-		if refreshErr := mgr.RefreshBillingAuthorization(ctx); refreshErr == nil {
+		if refreshErr := mgr.RecoverChatAuthorization(ctx, headers["Authorization"]); refreshErr == nil {
+			headers, err = mgr.GetHeadersContext(ctx)
+			if err != nil {
+				return err
+			}
 			identity, _ = mgr.MaintenanceIdentity()
 			cr, err = query(ctx, mgr)
+			if errors.As(err, &queryErr) && queryErr.Kind == "login_expired" && ctx.Err() == nil {
+				mgr.ObserveAccess(headers["Authorization"], true)
+			}
 		} else {
 			err = refreshErr
 		}
+	}
+	if err == nil {
+		mgr.ObserveAccess(headers["Authorization"], false)
 	}
 	r.AccountMu.Lock()
 	defer r.AccountMu.Unlock()
@@ -441,7 +452,7 @@ func (r *Runtime) refreshCreditsFor(ctx context.Context, db *store.DB, acc *pool
 	state.CreditRevision = creditRevision
 	state.Failed = err != nil
 	state.Reauthorize = false
-	state.LoginExpired = errors.Is(err, credentials.ErrLoginRequired)
+	state.LoginExpired = errors.Is(err, credentials.ErrLoginRequired) || errors.Is(err, credentials.ErrRenewalPaused)
 	state.Kind = ""
 	queryErr = nil
 	if errors.As(err, &queryErr) {

@@ -3,13 +3,13 @@ package runtime
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"maps"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"work2api/internal/core/protocol"
+	"work2api/internal/jsonutil"
 	"work2api/internal/tokenusage"
 	"work2api/internal/workbuddy/siterouting"
 	"work2api/internal/workbuddy/upstream"
@@ -289,7 +289,7 @@ func (n *nativeMessageResult) observe(event map[string]any) {
 		}
 		if a := n.args[i]; a != nil {
 			var input any
-			if json.Unmarshal([]byte(a.String()), &input) == nil {
+			if jsonutil.UnmarshalPayload([]byte(a.String()), &input) == nil {
 				n.blocks[i]["input"] = input
 			}
 		}

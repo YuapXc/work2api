@@ -319,7 +319,7 @@ func TestWrappedBusinessErrorClassification(t *testing.T) {
 }
 
 func TestConcurrentChat401Recovery(t *testing.T) {
-	for _, mode := range []string{"success", "dead", "still401"} {
+	for _, mode := range []string{"success", "dead", "still401", "token401"} {
 		t.Run(mode, func(t *testing.T) {
 			dead := mode == "dead"
 			var refresh, old, fresh atomic.Int32
@@ -330,7 +330,7 @@ func TestConcurrentChat401Recovery(t *testing.T) {
 					time.Sleep(40 * time.Millisecond)
 					w.Header().Set("Content-Type", "application/json")
 					if dead {
-						io.WriteString(w, `{"code":12153}`)
+						io.WriteString(w, `{"code":12153,"msg":"refresh token revoked"}`)
 					} else {
 						io.WriteString(w, `{"code":0,"data":{"accessToken":"new","expiresIn":3600}}`)
 					}
@@ -346,7 +346,10 @@ func TestConcurrentChat401Recovery(t *testing.T) {
 					return
 				}
 				fresh.Add(1)
-				if mode == "still401" {
+				if mode == "still401" || mode == "token401" {
+					if mode == "token401" {
+						w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+					}
 					w.WriteHeader(401)
 					io.WriteString(w, "private upstream HTML")
 					return
@@ -389,7 +392,7 @@ func TestConcurrentChat401Recovery(t *testing.T) {
 					if !ok || e.StatusCode != 401 || !strings.Contains(string(e.Raw), "重新授权") {
 						t.Fatal("waiter lost login guidance", err)
 					}
-				} else if mode == "still401" {
+				} else if mode == "still401" || mode == "token401" {
 					e, ok := err.(*upstream.UpstreamError)
 					if !ok || e.StatusCode != 401 || !strings.Contains(string(e.Raw), "续期后") {
 						t.Fatal(err)
@@ -400,6 +403,12 @@ func TestConcurrentChat401Recovery(t *testing.T) {
 			}
 			if refresh.Load() != 1 || old.Load() != 8 || (!dead && fresh.Load() != 8) || (dead && fresh.Load() != 0) {
 				t.Fatal(refresh.Load(), old.Load(), fresh.Load())
+			}
+			if mode == "token401" || mode == "still401" {
+				err := mgr.RecoverChatAuthorization(t.Context(), "Bearer new")
+				if (refresh.Load() == 1) != (mode == "token401") || err == nil || mgr.AuthorizationInvalid() {
+					t.Fatal("wrong rejection scope", mode, refresh.Load(), err)
+				}
 			}
 		})
 	}

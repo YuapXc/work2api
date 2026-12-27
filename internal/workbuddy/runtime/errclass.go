@@ -33,6 +33,7 @@ const (
 	ErrServer         ErrKind = "server"       // 上游 5xx
 	ErrModelProvider  ErrKind = "model_provider_fault"
 	ErrModelRate      ErrKind = "model_rate"
+	ErrModelQueue     ErrKind = "model_queue"
 	ErrEmptyText      ErrKind = "empty_text"
 	ErrChannelDenied  ErrKind = "channel_denied"  // 11128 请求风控 → 有限兼容/换授权账号，不施加共享冷却
 	ErrContentBlocked ErrKind = "content_blocked" // 内容策略拦截 → 不罚号，透传
@@ -292,6 +293,30 @@ func ClampFloat(v, lo, hi float64) float64 {
 	return v
 }
 
+func workBuddyQueue(raw []byte) bool {
+	const title = "queue.waiting.title"
+	if strings.TrimSpace(string(raw)) == title {
+		return true
+	}
+	var body struct {
+		Message string
+		Msg     string
+		Error   struct {
+			Message string
+			Msg     string
+		}
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return false
+	}
+	for _, s := range []string{body.Error.Message, body.Error.Msg, body.Message, body.Msg} {
+		if s != "" {
+			return strings.TrimSpace(s) == title
+		}
+	}
+	return false
+}
+
 // ClassifyUpstream 把上游响应分类为 ErrKind。判定顺序即语义优先级，改前先读上游注释。
 func ClassifyUpstream(status int, raw []byte, _ http.Header) ErrKind {
 	status = (&upstream.UpstreamError{StatusCode: status, Raw: raw}).Normalized().StatusCode
@@ -324,6 +349,8 @@ func ClassifyUpstream(status int, raw []byte, _ http.Header) ErrKind {
 		return ErrAccountFault
 	case status == 429 && fault.Code == "14018":
 		return ErrHardCredit
+	case status == 429 && workBuddyQueue(raw):
+		return ErrModelQueue
 	case status == 429:
 		return ErrSoftRate
 	case HitFold(text, lower, HardCreditMarkers):
@@ -361,6 +388,8 @@ func ActionFor(kind ErrKind, raw []byte, headers http.Header, now float64) ErrAc
 		return ErrAction{FailFast: true, Reason: "请求包含上游不接受的空文本片段（11151）"}
 	case ErrHardCredit:
 		return ErrAction{Rotate: true, Cooldown: MaxFloat(60.0, NextDay4am(now)-now), Reason: "余额不足"}
+	case ErrModelQueue:
+		return ErrAction{FailFast: true, Reason: "模型正在排队"}
 	case ErrSoftRate:
 		return ErrAction{Rotate: true, Cooldown: SoftRateCooldown(string(raw), headers, now), Reason: "429 限流"}
 	case ErrWAFBlock:

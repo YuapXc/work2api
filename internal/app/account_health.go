@@ -30,6 +30,9 @@ func accountHealthKey(channel, uid string) string {
 }
 
 func (o *accountHealthObservations) observe(channel string, p store.UsageParams) {
+	if channel == "workbuddy" && p.Diagnostics != nil && p.Diagnostics.ErrorKind == string(wbruntime.ErrModelQueue) {
+		return
+	}
 	if p.AccountUID == "" || (p.Status != "ok" && p.Status != "incomplete" && p.Status != "error") {
 		return
 	}

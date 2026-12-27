@@ -48,6 +48,9 @@ func (m *Manager) AuthorizationInvalid() bool {
 		if encryptedToken(s.Auth) || m.revokedIdentity != "" {
 			return true
 		}
+		if m.refusal.denied && m.refusal.stopped() && m.refusal.identity == maintenanceIdentity(s) {
+			return true
+		}
 		return m.authGuard != nil && m.authGuard.State(m.authKey, maintenanceIdentity(s)).NeedsLogin
 	}
 	if !invalid(s) {

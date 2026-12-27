@@ -1385,6 +1385,31 @@ func TestWorkBuddyPreambleFailover(t *testing.T) {
 		})
 	}
 }
+func TestWorkBuddyQueueDoesNotRotateOrCoolAccount(t *testing.T) {
+	for _, started := range []bool{false, true} {
+		o, account := newDNSFailoverOrch(t, &failingUpstream{})
+		mgr := o.wb.Managers[account.UID]
+		o.wb.Managers["alternate"] = mgr
+		o.wb.Pool = pool.New(map[string]pool.Credential{account.UID: mgr, "alternate": mgr}, "")
+		account = o.wb.Pool.Get(account.UID)
+		o.wb.Catalog = models.NewWithCatalogClient(o.wb.Pool, o.db, &http.Client{Transport: catalogTransport{}})
+		o.wb.Catalog.Refresh()
+		client := &preambleFailureUpstream{content: started, fault: &upstream.UpstreamError{StatusCode: 429, Raw: []byte(`{"message":"queue.waiting.title"}`), Header: http.Header{"Retry-After": {"17"}}}}
+		o.wb.UpstreamClient = client
+		d := &requestDiagnostics{}
+		ctx := context.WithValue(t.Context(), requestDiagnosticsKey{}, d)
+		_, err := o.openUpstream(ctx, account, map[string]any{"model": "test-model"}, "test-model", "", func(string) error { return nil }, nil)
+		api, ok := err.(*provider.APIError)
+		if !ok || api.Status != 429 || api.RetryAfter != 17 || client.calls != 1 || d.ErrorKind != "model_queue" || account.CooldownUntil > nowSec() || o.modelCooldownUntil(account.UID, "test-model") > nowSec() {
+			t.Fatal(started, err, client.calls, d.ErrorKind, account.CooldownUntil)
+		}
+		o.accountHealth.observe("workbuddy", store.UsageParams{AccountUID: account.UID, Status: "error", Diagnostics: usageDiagnostics(ctx)})
+		if _, ok := o.accountHealth.snapshot("workbuddy", account.UID); ok {
+			t.Fatal("queue pollutes account health")
+		}
+	}
+}
+
 func TestWorkBuddyStartedModelFaultDoesNotReplayOrCoolAccount(t *testing.T) {
 	for _, fault := range []*upstream.UpstreamError{
 		{StatusCode: 400, Raw: []byte(`{"code":11102}`)},

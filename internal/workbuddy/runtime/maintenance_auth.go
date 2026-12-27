@@ -135,5 +135,5 @@ func (r *Runtime) checkinAccount(ctx context.Context, acc *pool.Account) (billin
 func maintenancePaused(err error) bool {
 	var query *billing.QueryError
 	authorization := errors.As(err, &query) && (query.Kind == "unauthorized" || query.Kind == "login_expired" || query.Kind == "credential")
-	return authorization || errors.Is(err, provider.ErrMaintenancePaused) || errors.Is(err, provider.ErrMaintenanceLogin) || errors.Is(err, credentials.ErrLoginRequired)
+	return authorization || errors.Is(err, provider.ErrMaintenancePaused) || errors.Is(err, provider.ErrMaintenanceLogin) || errors.Is(err, credentials.ErrLoginRequired) || errors.Is(err, credentials.ErrRenewalPaused)
 }

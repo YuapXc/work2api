@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -99,6 +100,7 @@ type Manager struct {
 	aheadIdentity   [32]byte
 	pendingBase     []byte
 	revokedIdentity string
+	refusal         renewalRefusal
 }
 
 type refreshTask struct {
@@ -354,22 +356,87 @@ func (m *Manager) Endpoint() string {
 	return ep
 }
 
+var errRefreshDeferred = errors.New("授权续期暂未通过，请稍后重试")
+
+var ErrRenewalPaused = errors.New("账号连续续期失败，已暂停续期，请重新授权")
+var renewalID = regexp.MustCompile(`[0-9a-f-]*[0-9][0-9a-f-]*`)
+
+type renewalRejected struct {
+	renewed bool
+	words   [32]byte
+}
+
+func refusalReason(data map[string]any, code string) *renewalRejected {
+	detail, _ := data["error"].(map[string]any)
+	reason := code
+	for _, v := range []any{data["msg"], data["message"], data["error_description"], detail["message"], data["error"]} {
+		if s, ok := v.(string); ok && s != "" {
+			reason = renewalID.ReplaceAllString(strings.ToLower(s), "#")
+			break
+		}
+	}
+	return &renewalRejected{words: sha256.Sum256([]byte(reason))}
+}
+
+func (*renewalRejected) Error() string { return errRefreshDeferred.Error() }
+
+type renewalRefusal struct {
+	identity    string
+	kind        renewalRejected
+	same, total int
+	until       time.Time
+	denied      bool
+}
+
+func (r renewalRefusal) stopped() bool { return r.same >= 6 || r.total >= 12 }
+
+func (r renewalRefusal) active() bool {
+	return r.stopped() || time.Now().Before(r.until)
+}
+func (r *renewalRefusal) fail(identity string, kind renewalRejected) {
+	if r.kind != kind {
+		r.same = 0
+	}
+	r.identity, r.kind = identity, kind
+	r.same++
+	r.total++
+	r.until = time.Now().Add(time.Minute << min(4, r.total-1))
+}
+
+// Only a request using the current access token may affect its renewal backoff.
+func (m *Manager) ObserveAccess(bearer string, renewedRejected bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.retired || m.cached == nil || bearer == "" || m.cached.Auth["accessToken"] != strings.TrimPrefix(bearer, "Bearer ") {
+		return
+	}
+	if !renewedRejected {
+		m.refusal.denied = false
+		if m.refusal.kind.renewed {
+			m.refusal = renewalRefusal{}
+		}
+		return
+	}
+	if !m.refusal.active() {
+		m.refusal.fail(maintenanceIdentity(m.cached), renewalRejected{renewed: true})
+		m.refusal.denied = true
+	}
+}
+
 var errRefreshUnchanged = errors.New("上游未返回新的凭据")
 
 func refreshRevoked(status int, data map[string]any, body []byte) bool {
 	if status == 429 || status >= 500 {
 		return false
 	}
-	if data["code"] == float64(12153) || data["code"] == "12153" {
-		return true
-	}
+	denied := data["code"] == float64(12153) || data["code"] == "12153"
 	if status < 400 && data["data"] != nil && (data["code"] == nil || data["code"] == float64(0)) {
 		return false
 	}
 	matches := func(value any) bool {
 		s, _ := value.(string)
 		s = strings.ToLower(s)
-		return strings.Contains(s, "invalid_grant") || status == 401 && strings.Contains(s, "refresh token revoked")
+		return strings.Contains(s, "invalid_grant") || (status == 401 || denied) && strings.Contains(s, "revoked") && !strings.Contains(s, "not revoked")
 	}
 	if data == nil {
 		return status >= 400 && !json.Valid(body) && matches(string(body))
@@ -454,12 +521,23 @@ func (m *Manager) refreshContext(ctx context.Context, force bool) error {
 	decodeErr := json.Unmarshal(body, &data)
 	code, _ := data["code"].(float64)
 	revoked := refreshRevoked(resp.StatusCode, data, body)
-	if resp.StatusCode == 401 || revoked || code == 11140 {
+	if resp.StatusCode == 401 || revoked || code == 11140 || code == 12153 || data["code"] == "12153" {
 		err := m.reissued(ctx, s)
 		if revoked && errors.Is(err, ErrLoginRequired) {
 			m.rememberRevoked(s)
 		}
-		return err
+		if revoked || code == 11140 || !errors.Is(err, ErrLoginRequired) {
+			return err
+		}
+	}
+	reason, _ := data["code"].(string)
+	if code != 0 {
+		reason = itoa(int(code))
+	}
+	status := resp.StatusCode
+	if reason == "12153" || reason == "10000" || status < 500 && status != 408 && status != 425 && status != 429 &&
+		(status >= 400 || reason != "" && reason != "0") {
+		return refusalReason(data, reason)
 	}
 	if decodeErr != nil {
 		return errors.New("刷新 token 失败（非 JSON 响应）")
@@ -666,6 +744,9 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 		m.mu.Unlock()
 		return ErrLoginRequired
 	}
+	if m.refusal.identity != identity {
+		m.refusal = renewalRefusal{}
+	}
 	task := m.flight
 	var rejectedHash [32]byte
 	if len(rejected) > 0 {
@@ -685,6 +766,20 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 	if task == nil && early && m.pendingBase == nil && !m.refreshAhead(s) {
 		m.mu.Unlock()
 		return nil
+	}
+	if task == nil && m.pendingBase == nil && m.refusal.active() {
+		blocked := m.refusal.stopped()
+		if blocked && !early {
+			m.refusal.denied = true
+		}
+		m.mu.Unlock()
+		if early {
+			return nil
+		}
+		if blocked {
+			return ErrRenewalPaused
+		}
+		return errRefreshDeferred
 	}
 	if task == nil {
 		sharedCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -707,6 +802,21 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 				currentAccess, _ = m.cached.Auth["accessToken"].(string)
 			}
 			sameAccess := currentAccess == oldToken
+			var refused *renewalRejected
+			if m.cached != nil && maintenanceIdentity(m.cached) == identity && errors.As(err, &refused) {
+				m.refusal.fail(identity, *refused)
+				if m.refusal.stopped() && !early {
+					m.refusal.denied = true
+					err = ErrRenewalPaused
+				}
+			} else if err == nil && m.cached != nil {
+				if len(rejected) > 0 && m.refusal.kind.renewed {
+					m.refusal.identity = maintenanceIdentity(m.cached)
+					m.refusal.until = time.Time{}
+				} else {
+					m.refusal = renewalRefusal{}
+				}
+			}
 			if early {
 				if err != nil || sameAccess {
 					m.aheadFailures = min(m.aheadFailures+1, 6)

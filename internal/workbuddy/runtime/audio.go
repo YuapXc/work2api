@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -164,15 +165,22 @@ func (o *Runtime) audioRequest(ctx context.Context, req provider.MediaRequest, m
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				return nil, errBody(401, "语音接口授权失效，请重新授权", "auth_error")
+				if errors.Is(err, credentials.ErrLoginRequired) || errors.Is(err, credentials.ErrRenewalPaused) {
+					return nil, errBody(401, "语音接口授权失效，请重新授权", "auth_error")
+				}
+				return nil, errBody(503, "语音接口授权续期暂未通过，请稍后重试", "upstream_error")
 			}
 			continue
+		}
+		if attempt > 0 && resp.StatusCode == 401 && strings.Contains(strings.ToLower(resp.Header.Get("WWW-Authenticate")), "invalid_token") {
+			mgr.ObserveAccess(headers["Authorization"], true)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			raw, _ := streamwatch.ReadBody(ctx, resp.Body, 1<<20)
 			resp.Body.Close()
 			return nil, speechFailure(resp.StatusCode, raw, "上游语音接口拒绝请求", r.Header)
 		}
+		mgr.ObserveAccess(headers["Authorization"], false)
 		return resp, nil
 	}
 	return nil, errBody(401, "语音接口未通过授权", "auth_error")

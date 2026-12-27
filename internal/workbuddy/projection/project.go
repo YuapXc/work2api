@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"sort"
 	"strings"
+
+	"work2api/internal/jsonutil"
 )
 
 // ---- 识别 ----
@@ -124,7 +126,7 @@ func summarizeToolArguments(name string, arguments string) string {
 		return `{"summary": "Large apply_patch payload omitted; a patch was prepared or applied in a previous step."}`
 	}
 	var parsed any
-	if err := json.Unmarshal([]byte(arguments), &parsed); err != nil {
+	if err := jsonutil.UnmarshalPayload([]byte(arguments), &parsed); err != nil {
 		b, _ := json.Marshal(map[string]any{"summary": truncateText(arguments, 320)})
 		return string(b)
 	}

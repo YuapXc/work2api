@@ -1080,7 +1080,7 @@ func (r *Registry) fetchOneContext(ctx context.Context, account *pool.Account) [
 }
 
 // fetchCatalogURL 拉取单路目录并共享 CLI 白名单/禁用标志/元数据解析。
-// 失败返回 nil（HTTP 错误、业务错误码、畸形响应、无 cli 白名单均算失败）。
+// 失败返回 nil（HTTP 错误、业务错误码、畸形响应、无 cli 白名单且无企业自定义模型均算失败）。
 func (r *Registry) fetchCatalogURL(ctx context.Context, url string, headers map[string]string, account *pool.Account) []fetchedModel {
 	d := r.fetchMaintainedCatalog(ctx, url, headers, account, "cli")
 	if d == nil {
@@ -1100,7 +1100,7 @@ func (r *Registry) fetchCatalogURL(ctx context.Context, url string, headers map[
 		}
 	}
 	if !cliFound {
-		return nil
+		modelsRaw = nil
 	}
 	enterprise := strings.TrimSpace(headers["X-Enterprise-Id"])
 	if (account.Profile == "cn-cli" || account.Profile == "intl-cli") && strings.HasSuffix(url, "/v3/config") && enterprise != "" && enterprise != "." && enterprise != ".." {
@@ -1113,6 +1113,7 @@ func (r *Registry) fetchCatalogURL(ctx context.Context, url string, headers map[
 			known[str(m["id"])] = true
 		}
 		extra, _ := rows.([]any)
+
 		for _, raw := range extra {
 			m, _ := raw.(map[string]any)
 			id := str(m["id"])
@@ -1121,6 +1122,9 @@ func (r *Registry) fetchCatalogURL(ctx context.Context, url string, headers map[
 				known[id] = true
 			}
 		}
+	}
+	if !cliFound && len(modelsRaw) == 0 {
+		return nil
 	}
 	dyn := map[string]map[string]any{}
 	for _, m := range modelsRaw {

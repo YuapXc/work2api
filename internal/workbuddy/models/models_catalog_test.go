@@ -369,6 +369,23 @@ func modelIDs(got []fetchedModel) (map[string]bool, int) {
 	return ids, fresh
 }
 
+func TestEnterpriseModelsWithoutAgent(t *testing.T) {
+	for _, config := range []string{`{"code":0,"data":{"enterpriseId":"test"}}`, catalogBody("base")} {
+		tr := &dualTransport{respond: func(path string) (int, string) {
+			if path == "/v3/config" {
+				return 200, config
+			}
+			return 200, `{"code":0,"data":[{"id":"custom:example","name":"test"}]}`
+		}}
+		p := pool.New(map[string]pool.Credential{"uid1": catalogTestCredential{profile: "cn-cli"}}, "")
+		r := NewWithCatalogClient(p, nil, &http.Client{Transport: tr})
+		m := r.fetchCatalogURL(t.Context(), "https://example.test/v3/config", map[string]string{"X-Enterprise-Id": "test"}, p.Accounts()[0])
+		ids, _ := modelIDs(m)
+		if len(tr.paths) != 2 || !ids["custom:example"] || ids["base"] != strings.Contains(config, "base") {
+			t.Fatal(tr.paths, ids)
+		}
+	}
+}
 func TestFetchOneMergesDualCatalogSources(t *testing.T) {
 	tr := &dualTransport{respond: func(path string) (int, string) {
 		if path == "/v3/config" {

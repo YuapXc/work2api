@@ -537,6 +537,13 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 		if aerr, ok := err.(*apiError); ok && (aerr.Status == 429 || aerr.Status == 401 || aerr.Status == 403) {
 			return acc, err
 		}
+		if upstreamErr && ue.StatusCode == 429 && ClassifyUpstream(ue.StatusCode, ue.Raw, ue.Header) == ErrModelQueue {
+			queued := errBody(429, "WorkBuddy 模型正在排队，请稍后重试或选择其他模型", "upstream_queued")
+			if seconds, ok := ParseRetryAfter(ue.Header, nowSec()); ok && seconds > 0 && seconds < 7*86400 {
+				queued.RetryAfter = int(math.Ceil(seconds))
+			}
+			return acc, queued
+		}
 		if upstreamErr && ue.ToolArgumentsLoop {
 			return acc, err
 		}

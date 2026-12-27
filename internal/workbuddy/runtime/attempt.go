@@ -59,7 +59,7 @@ func (r *Runtime) headers(ctx context.Context, acc *pool.Account, localNetwork f
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if errors.Is(err, credentials.ErrLoginRequired) {
+		if errors.Is(err, credentials.ErrLoginRequired) || errors.Is(err, credentials.ErrRenewalPaused) {
 			return nil, &upstream.UpstreamError{StatusCode: 401, Raw: []byte(`{"error":{"message":"账号凭据失效，请重新授权","type":"auth_error"}}`)}
 		}
 		if localNetwork != nil && localNetwork(err) {
@@ -263,6 +263,12 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 			rejected = rejected.Normalized()
 			err = rejected
 		}
+		if err == nil || (authorizationRetried && rejected != nil && rejected.StatusCode == 401 && ctx.Err() == nil &&
+			strings.Contains(strings.ToLower(rejected.Header.Get("WWW-Authenticate")), "invalid_token")) {
+			if manager := r.Manager(acc.UID); manager != nil {
+				manager.ObserveAccess(headers["Authorization"], err != nil)
+			}
+		}
 		if err == nil && signatureTap != nil {
 			r.chatSignatures.keep(signatureScope, signatureTap)
 		}
@@ -359,7 +365,7 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 			return started, err
 		}
 		if authorizationRetried {
-			return started, chatAuthorizationError("凭据续期后仍未通过调用鉴权，请重新授权或核实账号权限")
+			return started, chatAuthorizationError("凭据续期后仍未通过调用鉴权，请稍后重试或核实账号权限")
 		}
 
 		if !recoveryAvailable(ctx) {
@@ -375,7 +381,7 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 			if ctx.Err() != nil {
 				return started, ctx.Err()
 			}
-			if errors.Is(refreshErr, credentials.ErrLoginRequired) {
+			if errors.Is(refreshErr, credentials.ErrLoginRequired) || errors.Is(refreshErr, credentials.ErrRenewalPaused) {
 				return started, chatAuthorizationError("账号登录态失效，请重新授权")
 			}
 			return started, chatAuthorizationError("凭据暂时续期失败，请稍后重试")
