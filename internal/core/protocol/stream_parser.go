@@ -354,7 +354,7 @@ func (parser *bridgeStreamParser) parseAnthropicEvent(eventName string, value ma
 				events = append(events, bridgeStreamEvent{Kind: "error", Error: "upstream Anthropic stream failed", ErrorType: "upstream_error"})
 				return events, nil
 			}
-			events = append(events, bridgeStreamEvent{Kind: "finish", Stop: stop})
+			events = append(events, bridgeStreamEvent{Kind: "finish", Stop: canonicalAnthropicStop(stop)})
 		}
 		return events, nil
 	case "message_stop":

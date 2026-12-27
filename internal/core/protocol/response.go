@@ -464,9 +464,9 @@ func canonicalAnthropicStop(stop string) string {
 		return "tool_calls"
 	case "max_tokens":
 		return "length"
-	case "content_filter", "content-filter":
+	case "content_filter", "content-filter", "refusal":
 		return "content_filter"
-	case "stop_sequence", "pause_turn", "refusal":
+	case "stop_sequence", "pause_turn":
 		return stop
 	case "error", "failed", "failure", "network_error", "server_error":
 		return "error"

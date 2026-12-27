@@ -173,22 +173,32 @@ func aliasClientTools(input map[string]any, proto protocol.Protocol, anonymous, 
 	}
 	for _, field := range []string{"messages", "input"} {
 		items, ok := input[field].([]any)
-		if !ok {
+		if !ok || len(forward) == 0 {
 			continue
 		}
-		items = append([]any(nil), items...)
-		out[field] = items
+		var updated []any
 		for i, raw := range items {
 			item, _ := raw.(map[string]any)
 			if item == nil {
 				continue
 			}
+			content := aliasToolContent(jsonutil.SliceAt(item, "content"), forward, proto)
+			calls := jsonutil.SliceAt(item, "tool_calls")
+			if content == nil && len(calls) == 0 && item["type"] != "function_call" {
+				continue
+			}
+			if updated == nil {
+				updated = append([]any(nil), items...)
+				out[field] = updated
+			}
 			item = copyAliasMap(item)
-			items[i] = item
+			updated[i] = item
+			if content != nil {
+				item["content"] = content
+			}
 			if item["type"] == "function_call" {
 				rename(item)
 			}
-			calls := jsonutil.SliceAt(item, "tool_calls")
 			if calls != nil {
 				calls = append([]any(nil), calls...)
 				item["tool_calls"] = calls
@@ -202,22 +212,63 @@ func aliasClientTools(input map[string]any, proto protocol.Protocol, anonymous, 
 				}
 				rename(jsonutil.MapAt(call, "function"))
 			}
-			content := jsonutil.SliceAt(item, "content")
-			if content != nil {
-				content = append([]any(nil), content...)
-				item["content"] = content
-			}
-			for j, raw := range content {
-				block, _ := raw.(map[string]any)
-				if block["type"] == "tool_use" {
-					block = copyAliasMap(block)
-					content[j] = block
-					rename(block)
-				}
-			}
 		}
 	}
 	return out, reverse
+}
+
+func aliasToolContent(content []any, names map[string]string, proto protocol.Protocol) []any {
+	var updated []any
+	for i, raw := range content {
+		block, _ := raw.(map[string]any)
+		switch block["type"] {
+		case "tool_use":
+			alias := names[jsonutil.StringAt(block, "name")]
+			if alias == "" {
+				continue
+			}
+			block = copyAliasMap(block)
+			block["name"] = alias
+		case "tool_result":
+			if proto != protocol.Anthropic {
+				continue
+			}
+			refs := aliasToolReferences(jsonutil.SliceAt(block, "content"), names)
+			if refs == nil {
+				continue
+			}
+			block = copyAliasMap(block)
+			block["content"] = refs
+		default:
+			continue
+		}
+		if updated == nil {
+			updated = append([]any(nil), content...)
+		}
+		updated[i] = block
+	}
+	return updated
+}
+
+func aliasToolReferences(parts []any, names map[string]string) []any {
+	var updated []any
+	for i, raw := range parts {
+		part, _ := raw.(map[string]any)
+		if part["type"] != "tool_reference" {
+			continue
+		}
+		alias := names[jsonutil.StringAt(part, "tool_name")]
+		if alias == "" {
+			continue
+		}
+		if updated == nil {
+			updated = append([]any(nil), parts...)
+		}
+		ref := copyAliasMap(part)
+		ref["tool_name"] = alias
+		updated[i] = ref
+	}
+	return updated
 }
 
 // Visit only protocol-defined tool names, never text, schemas or arguments.

@@ -10,6 +10,28 @@ import (
 	"work2api/internal/core/protocol"
 )
 
+func TestAliasToolSearchResults(t *testing.T) {
+	const raw = `{"tools":[{"name":"bash","input_schema":{"type":"object"}}],"messages":[
+		{"role":"assistant","content":[{"type":"tool_use","name":"bash","id":"c","input":{"tool_name":"bash"}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[
+			{"type":"tool_reference","tool_name":"bash"},{"type":"text","text":"bash"},
+			{"type":"tool_reference","tool_name":"other"},{"type":"tool_reference","tool_name":"bash"}]}]}]}`
+	var input map[string]any
+	if err := json.Unmarshal([]byte(raw), &input); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := json.Marshal(input)
+	out, reverse := aliasClientTools(input, protocol.Anthropic, false, false)
+	alias := out["tools"].([]any)[0].(map[string]any)["name"].(string)
+	sent, _ := json.Marshal(out)
+	after, _ := json.Marshal(input)
+	if reverse[alias] != "bash" || bytes.Count(sent, []byte(`"tool_name":"`+alias+`"`)) != 2 ||
+		!bytes.Contains(sent, []byte(`"input":{"tool_name":"bash"}`)) || !bytes.Contains(sent, []byte(`"text":"bash"`)) ||
+		!bytes.Contains(sent, []byte(`"tool_name":"other"`)) || !bytes.Equal(before, after) {
+		t.Fatal(string(sent))
+	}
+}
+
 func TestAliasFragmentedNumericInput(t *testing.T) {
 	const item = `{"type":"content_block_start","content_block":{"type":"tool_use","name":"tool_alias","input":{"id":1234567890123456789}}}`
 	frame := ": comment\r\n\r\ndata: " + item + "\r\n\r\ndata: [DONE]\n\n"

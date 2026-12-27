@@ -7,6 +7,41 @@ import (
 	"testing"
 )
 
+func TestAnthropicRefusalStop(t *testing.T) {
+	const body = `{"type":"message","role":"assistant","content":[{"type":"text","text":"declined"}],"stop_reason":"refusal"}`
+	const stream = `data: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[]}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"declined"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"message_delta","delta":{"stop_reason":"refusal"}}
+
+data: {"type":"message_stop"}
+
+`
+	for _, to := range []Protocol{Chat, Responses} {
+		raw, err := ConvertResponse(Anthropic, to, []byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		_, _, err = TranscodeStream(t.Context(), w, strings.NewReader(stream), Anthropic, to, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []string{string(raw), w.Body.String()} {
+			if !strings.Contains(s, "declined") ||
+				to == Chat && !strings.Contains(s, `"finish_reason":"content_filter"`) ||
+				to == Responses && (!strings.Contains(s, `"status":"incomplete"`) || !strings.Contains(s, `"reason":"content_filter"`) || strings.Contains(s, "response.completed")) {
+				t.Fatal(to, s)
+			}
+		}
+	}
+}
+
 func TestResponsesTerminalTextOnce(t *testing.T) {
 	for _, to := range []Protocol{Chat, Anthropic} {
 		for _, kind := range []string{"item", "complete", "delta"} {
