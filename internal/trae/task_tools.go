@@ -27,13 +27,13 @@ func taskJSON(v any) string {
 func taskObject(v any) map[string]any {
 	if s, ok := v.(string); ok {
 		var m map[string]any
-		if json.Unmarshal([]byte(s), &m) == nil {
+		if jsonutil.UnmarshalPayload([]byte(s), &m) == nil {
 			return m
 		}
 	}
 	return asBillingMap(v)
 }
-func taskContent(content any, current bool) (string, bool) {
+func taskContent(content any, current bool, images *[]string) (string, bool) {
 	if s, ok := content.(string); ok {
 		return strings.TrimSpace(s), true
 	}
@@ -48,9 +48,18 @@ func taskContent(content any, current bool) (string, bool) {
 		switch text(m["type"]) {
 		case "image", "image_url", "input_image":
 			if current {
-				return "", false
+				if images == nil {
+					return "", false
+				}
+				url := taskField(m, "image_url", "url")
+				if url == "" {
+					url = text(asBillingMap(m["image_url"])["url"])
+				}
+				*images = append(*images, url)
+				t = fmt.Sprintf("[Image #%d]", len(*images))
+			} else {
+				t = "[历史图片（早前轮次已发过，本轮未重新附上）]"
 			}
-			t = "[历史图片（早前轮次已发过，本轮未重新附上）]"
 		case "", "text", "input_text", "output_text":
 			if m["image_url"] != nil {
 				if current {
@@ -74,16 +83,31 @@ func taskContent(content any, current bool) (string, bool) {
 }
 
 func taskPrompt(body map[string]any) (string, string, taskTools) {
+	return agentPrompt(body, nil)
+}
+func agentPrompt(body map[string]any, images *[]string) (string, string, taskTools) {
 	messages := taskList(body["messages"])
-	turn := len(messages)
-	for turn > 0 && asBillingMap(messages[turn-1])["role"] == "user" {
+	end := len(messages)
+	for end > 0 && asBillingMap(messages[end-1])["role"] == "assistant" {
+		end--
+	}
+	turn := end
+	for turn > 0 && asBillingMap(messages[turn-1])["role"] != "assistant" {
 		turn--
+	}
+	userEnd := end
+	for userEnd > 0 && asBillingMap(messages[userEnd-1])["role"] != "user" {
+		userEnd--
+	}
+	userFrom := userEnd
+	for userFrom > 0 && asBillingMap(messages[userFrom-1])["role"] == "user" {
+		userFrom--
 	}
 	var blocks, system []string
 	names := map[string]string{}
 	for i, item := range messages {
 		m := asBillingMap(item)
-		t, ok := taskContent(m["content"], i >= turn)
+		t, ok := taskContent(m["content"], i >= turn || i >= userFrom && i < userEnd, images)
 		if !ok {
 			return "", "", nil
 		}
@@ -126,7 +150,7 @@ func taskPrompt(body map[string]any) (string, string, taskTools) {
 		return "", "", nil
 	}
 	var tools taskTools
-	var offered []string
+
 	only := text(asBillingMap(asBillingMap(body["tool_choice"])["function"])["name"])
 	if body["tool_choice"] != "none" {
 		seen := map[string]bool{}
@@ -138,12 +162,9 @@ func taskPrompt(body map[string]any) (string, string, taskTools) {
 			}
 			seen[name] = true
 			tools = append(tools, fn)
-			offered = append(offered, name)
 		}
 	}
-	if len(offered) > 0 {
-		blocks = append(blocks, "Available tools: "+strings.Join(offered, ", ")+".\nOnly these can be run in this conversation. Call one through run_mcp, with server_name \"client\" and tool_name exactly as written here. A call to any other name fails, even if an earlier turn made one.")
-	}
+
 	return strings.Join(blocks, "\n\n"), strings.Join(system, "\n\n"), tools
 }
 
@@ -160,7 +181,7 @@ func (tools taskTools) wire() ([]any, map[string][]string) {
 		if schema == "" {
 			schema = `{"type":"object","properties":{}}`
 		}
-		entries = append(entries, map[string]string{"name": name, "full_label": "client_" + name, "description": text(fn["description"]), "input_schema": schema})
+		entries = append(entries, map[string]string{"name": name, "full_label": tools.label(name), "description": text(fn["description"]), "input_schema": schema})
 		names["client"] = append(names["client"], name)
 	}
 	return append(list, map[string]any{"server_name": "client", "defer_loading_server_name": "client", "tools": entries}), names
@@ -218,31 +239,66 @@ func taskFits(args, schema map[string]any) bool {
 	return true
 }
 
+func taskInternal(name string) bool {
+	switch name {
+	case "Agent", "ToolSearch", "DeferExecuteTool", "SendMessage", "new_context", "run_mcp":
+		return true
+	}
+	return false
+}
+func (tools taskTools) declared(name string) bool {
+	return slices.ContainsFunc(tools, func(fn map[string]any) bool { return fn["name"] == name })
+}
+func (tools taskTools) label(name string) string {
+	if taskInternal(name) {
+		for tools.declared(name) {
+			name = "client_" + name
+		}
+	}
+	return name
+}
+
 func (tools taskTools) resolve(name string, args map[string]any) (string, map[string]any) {
-	declared := func(s string) bool {
-		return slices.ContainsFunc(tools, func(fn map[string]any) bool { return fn["name"] == s })
+	declared := tools.declared
+	if taskInternal(name) && name != "run_mcp" {
+		if (name == "Agent" || name == "SendMessage") && len(args) > 0 && declared(name) {
+			for _, fn := range tools {
+				if fn["name"] == name && taskFits(args, taskObject(fn["parameters"])) {
+					return name, args
+				}
+			}
+		}
+		return "", nil
 	}
 	if name == "run_mcp" {
 		inner := text(args["tool_name"])
 		if inner == "" {
 			inner = text(args["name"])
 		}
-		if inner != "" {
-			name = inner
-			if !declared(name) && declared(strings.TrimPrefix(name, "client_")) {
-				name = strings.TrimPrefix(name, "client_")
+		if server := text(args["server_name"]); inner == "" || server != "" && server != "client" {
+			return "", nil
+		}
+		name = inner
+		raw := args["args"]
+		if raw == nil {
+			raw = args["arguments"]
+		}
+		args = taskObject(raw)
+		if args == nil {
+			args = map[string]any{}
+			if s, ok := raw.(string); ok && !json.Valid([]byte(s)) {
+				args["arguments"] = s
 			}
-			raw := args["args"]
-			if raw == nil {
-				raw = args["arguments"]
+		}
+	}
+	if !declared(name) && strings.HasPrefix(name, "client_") {
+		for _, fn := range tools {
+			if original := text(fn["name"]); taskInternal(original) && tools.label(original) == name {
+				return original, args
 			}
-			args = taskObject(raw)
-			if args == nil {
-				args = map[string]any{}
-				if s, ok := raw.(string); ok && !json.Valid([]byte(s)) {
-					args["arguments"] = s
-				}
-			}
+		}
+		if base := strings.TrimPrefix(name, "client_"); declared(base) {
+			name = base
 		}
 	}
 	if declared(name) {

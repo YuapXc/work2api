@@ -58,18 +58,23 @@ func CurrentInvocation(ctx context.Context) Invocation {
 	return call
 }
 
-func CheckDispatch(ctx context.Context, account AccountRef, model string) error {
+func (call Invocation) ValidateDispatch(ctx context.Context, account AccountRef, model string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	call := CurrentInvocation(ctx)
 	if target := call.Caller.TestAccount; target != "" && (account.LocalID != target || account.Provider != call.Provider) {
 		return &DispatchError{Status: 403, Message: "诊断请求不得切换到其他账号", Type: "diagnostic_target_mismatch"}
 	}
-	if check := call.Check; check != nil {
-		if err := check(ctx, account, model); err != nil {
-			return err
-		}
+	if call.Check != nil {
+		return call.Check(ctx, account, model)
+	}
+	return nil
+}
+
+func CheckDispatch(ctx context.Context, account AccountRef, model string) error {
+	call := CurrentInvocation(ctx)
+	if err := call.ValidateDispatch(ctx, account, model); err != nil {
+		return err
 	}
 	if call.Dispatched != nil {
 		call.Dispatched(account, model)

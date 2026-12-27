@@ -68,7 +68,10 @@ func taskVariables(device, model, prompt, system string, now time.Time) (string,
 }
 
 func taskRequest(a *auth.Auth, model, conv, effort, prompt, system string, tools taskTools) (*http.Request, error) {
-	device, machine := taskDevice(a)
+	if system != "" {
+		prompt = system + "\n\n" + prompt
+	}
+	device, _ := taskDevice(a)
 	now := time.Now()
 	token := a.JWT()
 	variables, err := taskVariables(device, model, prompt, system, now)
@@ -104,6 +107,11 @@ func taskRequest(a *auth.Auth, model, conv, effort, prompt, system string, tools
 	if effort != "" {
 		body["reasoning_effort_level"] = effort
 	}
+	return agentRequest(a, taskURL, body, now)
+}
+func agentRequest(a *auth.Auth, endpoint string, body map[string]any, now time.Time) (*http.Request, error) {
+	device, machine := taskDevice(a)
+	token := a.JWT()
 	plain, err := jsonutil.MarshalWire(body)
 	if err != nil {
 		return nil, err
@@ -115,7 +123,7 @@ func taskRequest(a *auth.Auth, model, conv, effort, prompt, system string, tools
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest(http.MethodPost, taskURL, bytes.NewReader(sealed))
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(sealed))
 	if err != nil {
 		return nil, err
 	}
@@ -132,6 +140,18 @@ func taskRequest(a *auth.Auth, model, conv, effort, prompt, system string, tools
 		"X-Requested-At": at, "X-Requested-At-Ms": fmt.Sprint(now.UnixMilli()),
 	} {
 		req.Header.Set(k, v)
+	}
+	if endpoint != taskURL {
+		for _, k := range []string{"X-Cloudide-Token", "X-Uid", "X-Plugin-Channel", "Request-Traffic-Type"} {
+			req.Header.Del(k)
+		}
+		for k, v := range map[string]string{
+			"Accept": "*/*", "App-Version": "3.4.44", "X-App-Version": "3.4.44", "X-Ide-Version": "3.4.44", "X-App-Version-Code": "20261222", "X-Ide-Version-Code": "20261222",
+			"X-Trae-Exec-Review-Capability": "exec_review_v1", "X-Trae-Request-Id": "req_" + randomID()[:24], "X-Lscbd-Aid": "787976", "X-Ss-Dp": "787976", "X-Lscbd-Platform": "windows", "X-Ahanet-Timeout": "86400",
+			"X-Tt-Trace-Id": "00-" + trace + span + "-" + trace + span[:6] + "-01", "Referer": upstream.AgentHost + "/api/agent/v5/generate",
+		} {
+			req.Header.Set(k, v)
+		}
 	}
 	return req, nil
 }

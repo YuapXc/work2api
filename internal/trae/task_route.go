@@ -63,6 +63,10 @@ func (t *taskAttempt) rejectHTTP(status int, raw []byte) {
 	t.reject(status, int64(*code), kind)
 }
 func (t *taskAttempt) reject(status int, code int64, kind upstream.ErrKind) {
+	if kind == upstream.ErrChannelRejected {
+		t.refusal = rejectionError(kind, status, code)
+		return
+	}
 	switch code {
 	case 0, 200, 401, 1001, 4011, 429, 1005, 4008:
 		return

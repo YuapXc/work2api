@@ -4,6 +4,8 @@ package upstream
 import (
 	"encoding/json"
 	"strings"
+
+	"work2api/internal/jsonutil"
 )
 
 func PrepareBody(src []byte, variant string) []byte {
@@ -21,7 +23,7 @@ func PrepareBodyResolvedWithLimits(src []byte, variant, resolvedModel string, mo
 		return src, nil
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(src, &obj); err != nil {
+	if err := jsonutil.UnmarshalPayload(src, &obj); err != nil {
 		return src, nil
 	}
 	obj["stream"] = true

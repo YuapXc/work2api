@@ -1,0 +1,122 @@
+// Trae CN v5 wire format adapted from magpie-community/plugins (MIT).
+package trae
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"strings"
+	"sync"
+	"time"
+
+	"work2api/internal/core/protocol"
+	"work2api/internal/core/provider"
+	"work2api/internal/jsonutil"
+	"work2api/internal/trae/auth"
+	"work2api/internal/trae/upstream"
+)
+
+const agentHost = "https://api5-normal.mchost.guru"
+const v5URL = agentHost + "/api/agent/v5/generate"
+
+//go:embed v5_template.json
+var v5Template []byte
+
+var v5Defaults = sync.OnceValues(func() (map[string]any, error) {
+	var defaults map[string]any
+	err := json.Unmarshal(v5Template, &defaults)
+	return defaults, err
+})
+
+func v5Eligible(a *auth.Auth, m upstream.ModelInfo) bool {
+	return (a.Variant == "cn" || a.Variant == "solo") && a.EnterpriseID == "" && !a.EnterpriseConsole && m.Enterprise == nil && m.ConfigName != ""
+}
+
+func v5Body(a *auth.Auth, info upstream.ModelInfo, body map[string]any, images *[]string) (map[string]any, taskTools, error) {
+	prompt, system, tools := agentPrompt(body, images)
+	if prompt == "" {
+		return nil, nil, provider.NewAPIError(400, "当前消息无法转换为 Trae 请求", "invalid_request_error")
+	}
+	if system != "" {
+		prompt = system + "\n\n" + prompt
+	}
+	defaults, err := v5Defaults()
+	if err != nil {
+		return nil, nil, err
+	}
+	payload := jsonutil.CloneMap(defaults)
+	messageID := randomID()[:24]
+	payload["turn"] = map[string]string{"user_message_id": messageID, "conversation_id": strings.ReplaceAll(conversationID(""), "-", ""), "agent_run_id": "arun_" + randomID()[:20]}
+	run := asBillingMap(payload["run_context"])
+	agent := asBillingMap(run["agent"])
+	model := info.ConfigName
+	if model == "Doubao_1_6" || model == "doubao-for-auto" {
+		model = "Doubao-Seed-Code"
+	}
+	agent["model_name"], agent["config_name"] = model, model
+	if info.UseMaxMode {
+		agent["mode_type"] = 2
+	}
+	if !info.SoloAgent && info.Function != "" {
+		v5Function(agent, info.Function)
+	}
+	effort, _ := info.NativeEffort(protocol.ExplicitReasoningEffort(body))
+	switch effort {
+	case "max", "xhigh", "extra_high":
+		asBillingMap(payload["options"])["reasoning_effort_level"] = "extra_high"
+	case "light", "low", "minimal":
+		asBillingMap(payload["options"])["reasoning_effort_level"] = "light"
+	}
+	msg := asBillingMap(asBillingMap(payload["input"])["user_message"])
+	msg["messages"] = []any{map[string]string{"type": "text", "text_content": prompt}}
+	rc := asBillingMap(asBillingMap(run["base_render_context"])["render_context"])
+	vars := asBillingMap(rc["variables"])
+	now := time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600))
+	vars["date"], vars["current_time"] = now.Format("2006-01-02"), now.Format("20060102 15:04:05, Monday")
+	device, _ := taskDevice(a)
+	vars["input"], vars["raw_input"], vars["unique_user_id"] = prompt, prompt, device
+	vars["external_memory_context"] = taskJSON(map[string]any{"schemaVersion": 1, "requestId": messageID, "settingsRevision": 0, "enabled": false, "status": "disabled", "text": ""})
+	rc["variables"] = taskJSON(vars)
+	if len(tools) > 0 {
+		cap := asBillingMap(run["capabilities"])
+		cap["available_tool_list"] = []string{"ToolSearch", "DeferExecuteTool"}
+		list, names := tools.wire()
+		server := asBillingMap(list[0])
+		server["server_label"], server["description"] = nil, nil
+		for _, item := range taskList(server["tools"]) {
+			entry := item.(map[string]string)
+			entry["full_label"] = entry["name"]
+		}
+		cap["mcp_tools"], cap["mcp_tool_names"] = list, names
+	}
+	return payload, tools, nil
+}
+
+func v5Function(agent map[string]any, fn string) {
+	agent["agent_type"], agent["agent_id"], agent["function"], agent["agent_name"] = fn, fn, fn, fn
+	if fn == "solo_agent" {
+		agent["agent_name"] = "Agent"
+	}
+}
+
+func (r *Runtime) prepareV5(ctx context.Context, a *auth.Auth, info upstream.ModelInfo, body map[string]any) (map[string]any, taskTools, error) {
+	var images []string
+	payload, tools, err := v5Body(a, info, body, &images)
+	if err != nil || len(images) == 0 {
+		return payload, tools, err
+	}
+	msg := asBillingMap(asBillingMap(payload["input"])["user_message"])
+	ids := map[string]string{}
+	for _, image := range images {
+		id := ids[image]
+		if id == "" {
+			id, err = r.uploadAgentImage(ctx, a, image)
+			if err != nil {
+				return nil, nil, err
+			}
+			ids[image] = id
+		}
+		msg["messages"] = append(taskList(msg["messages"]), map[string]string{"type": "image", "image_id": id})
+	}
+	return payload, tools, nil
+}

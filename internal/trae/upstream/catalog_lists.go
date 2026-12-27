@@ -236,8 +236,12 @@ func mergeFunctionModels(models []ModelInfo) []ModelInfo {
 	index := map[string]int{}
 	maxEntries := map[string]ModelInfo{}
 	maxWindows := map[string]int64{}
+	soloAgent := map[string]bool{}
 	out := make([]ModelInfo, 0, len(names))
 	for _, m := range models {
+		if m.Function == "solo_agent" {
+			soloAgent[m.ID] = true
+		}
 		if m.MaxContextWindow > 0 && maxWindows[m.ID] == 0 {
 			maxWindows[m.ID] = m.MaxContextWindow
 		}
@@ -256,6 +260,7 @@ func mergeFunctionModels(models []ModelInfo) []ModelInfo {
 	}
 	for i := range out {
 		m := &out[i]
+		m.SoloAgent = soloAgent[m.ID]
 		candidate := maxEntries[m.ID]
 		window := candidate.MaxContextWindow
 		if window == 0 {

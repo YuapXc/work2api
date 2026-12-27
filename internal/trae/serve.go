@@ -13,6 +13,7 @@ import (
 
 	"work2api/internal/core/protocol"
 	"work2api/internal/core/provider"
+	"work2api/internal/jsonutil"
 	"work2api/internal/streamwatch"
 	"work2api/internal/tokenusage"
 	"work2api/internal/trae/auth"
@@ -21,6 +22,7 @@ import (
 
 type eventReader struct {
 	task          *taskStream
+	v5            *v5Turn
 	settle        func(map[string]any)
 	observeFinish func(string)
 	scanner       *bufio.Scanner
@@ -74,6 +76,9 @@ func (r *eventReader) readEvent() (*upstream.SOLOEvent, error) {
 	return nil, io.ErrUnexpectedEOF
 }
 func (r *eventReader) parse(name, data string) (*upstream.SOLOEvent, error) {
+	if r.v5 != nil {
+		return r.v5.parse(name, data)
+	}
 	if r.task != nil {
 		return r.task.parse(name, data)
 	}
@@ -289,7 +294,13 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			}
 			return report, err
 		}
-		if err = provider.CheckDispatch(ctx, ref, "trae/"+model); err != nil {
+		useV5 := v5Eligible(identity, identityInfo)
+		if !useV5 {
+			err = provider.CheckDispatch(ctx, ref, "trae/"+model)
+		} else if image {
+			err = provider.CurrentInvocation(ctx).ValidateDispatch(ctx, ref, "trae/"+model)
+		}
+		if err != nil {
 			return report, err
 		}
 		if ent := identityInfo.Enterprise; consoleRoute && ent != nil && ent.Direct != nil && ent.ModelName != "" {
@@ -333,11 +344,11 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 		}
 		report.UpstreamFinishReason = ""
 		var settlement *settlementLease
-		if settledUsage && !consoleRoute {
+		if settledUsage && !consoleRoute && !useV5 {
 			settlement = r.beginSettlement(ref.LocalID + "\x00" + identity.Variant + "\x00" + wireSession)
 			defer settlement.close()
 		}
-		deliver := func(stream io.ReadCloser, events *eventReader, first *upstream.SOLOEvent, initialUsage map[string]any) (provider.UsageReport, error) {
+		deliver := func(stream io.Closer, events *eventReader, first *upstream.SOLOEvent, initialUsage map[string]any) (provider.UsageReport, error) {
 			events.observeFinish = func(reason string) {
 				switch reason {
 				case "stop", "length", "tool_calls", "function_call", "content_filter", "aborted", "insufficient_system_resource", "":
@@ -351,7 +362,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			// Cancellation closes both sides and the HTTP body; no detached reader
 			// survives the downstream consumer or service shutdown.
 			pipeReader, pipeWriter := io.Pipe()
-			if settlement != nil && !consoleRoute {
+			if settlement != nil && !consoleRoute && events.v5 == nil {
 				clientStream, _ := req.Payload["stream"].(bool)
 				events.settle = func(usage map[string]any) {
 					if clientStream {
@@ -431,6 +442,39 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				return report, task.refusal, true
 			}
 			return report, nil, false
+		}
+		if useV5 {
+			report.UpstreamRoute = "agent_v5"
+			report.EffectiveLimits = map[string]int{}
+			asked := r.rateAsked(ref.LocalID, identity)
+			turn, first, fail, openErr := r.startV5(ctx, identity, identityInfo, body, ref, model, &attempt)
+			if openErr != nil {
+				return report, openErr
+			}
+			if turn != nil {
+				defer turn.closeBody()
+				return deliver(turn, &eventReader{v5: turn}, first, nil)
+			}
+			if fail != nil {
+				if fail.canReplay && fail.kind == upstream.ErrSessionDead && !refreshed[identity] && identity.RefreshTokenValue() != "" && attempt < 2 {
+					refreshed[identity] = true
+					if r.forceRefresh(ctx, ref.LocalID, identity) == nil {
+						delete(tried, ref.LocalID)
+						continue
+					}
+				}
+				lastRejection, lastRetryDelay = r.classifyRejection(ref.LocalID, fail.kind, fail.status, fail.code, asked, fail.header, fail.hint)
+				r.coolRejection(ref.LocalID, model, identity, fail.kind, lastRetryDelay)
+				if fail.canReplay && fail.kind != upstream.ErrContextWindow && retryable(fail.kind) && attempt < 2 {
+					continue
+				}
+				return returnRejection()
+			}
+			report.UpstreamRoute = "consumer"
+			if settledUsage {
+				settlement = r.beginSettlement(ref.LocalID + "\x00" + identity.Variant + "\x00" + wireSession)
+				defer settlement.close()
+			}
 		}
 		if task.preferred {
 			if out, err, done := tryTask(); done {
@@ -697,7 +741,7 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 			}
 			if len(e.ToolCalls) > 0 && string(e.ToolCalls) != "null" {
 				var tools any
-				if err := json.Unmarshal(e.ToolCalls, &tools); err != nil {
+				if err := jsonutil.UnmarshalPayload(e.ToolCalls, &tools); err != nil {
 					return err
 				}
 				if single, ok := tools.(map[string]any); ok {

@@ -85,6 +85,8 @@ func rejectionError(kind upstream.ErrKind, status int, code int64, hint ...strin
 		status, message, errorType = 400, "该模型不在当前 Trae 产品聊天通道可用，请刷新模型目录并选择可用模型", "model_unavailable"
 	case upstream.ErrPlanLimit:
 		status, message, errorType = 429, "Trae 账号的积分或模型配额不足，请等待额度恢复或使用其他有权账号", "quota_exceeded"
+	case upstream.ErrChannelRejected:
+		status, message, errorType = 429, "Trae 拒绝了当前调用入口（U002），无法据此判断账号额度，请稍后重试或更换渠道", "channel_rejected"
 	case upstream.ErrSoftRate:
 		status, message, errorType = 429, "Trae 上游限流，请稍后重试", "rate_limit_exceeded"
 		if code == 4011 {
@@ -105,7 +107,7 @@ func rejectionError(kind upstream.ErrKind, status int, code int64, hint ...strin
 		message += "（" + hint[0] + "）"
 	}
 	e := provider.NewAPIError(status, message, errorType)
-	if kind == upstream.ErrModelPlan || kind == upstream.ErrModelUnavailable || kind == upstream.ErrSoftRate && code == 4011 {
+	if kind == upstream.ErrModelPlan || kind == upstream.ErrModelUnavailable || kind == upstream.ErrChannelRejected || kind == upstream.ErrSoftRate && code == 4011 {
 		e.Body["error"].(map[string]any)["code"] = code
 	}
 	return e

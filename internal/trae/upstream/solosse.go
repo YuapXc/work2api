@@ -42,7 +42,13 @@ func IsModelMismatchCode(code int64) bool {
 	_, ok := soloModelMismatchCodes[code]
 	return ok
 }
+func channelRefusal(message string) bool {
+	return strings.Contains(strings.ToLower(message), "access_rejected [u002]")
+}
 func (e *SOLOStreamError) Kind() ErrKind {
+	if e.Code == 4011 && channelRefusal(e.Msg) {
+		return ErrChannelRejected
+	}
 	if e.Code == 429 || e.Code == 4011 {
 		return ErrSoftRate
 	}

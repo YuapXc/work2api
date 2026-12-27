@@ -38,12 +38,15 @@ const (
 	ErrModelUnavailable
 	ErrModelPlan
 	ErrContextWindow
+	ErrChannelRejected
 )
 
 func (k ErrKind) String() string {
 	switch k {
 	case ErrPlanLimit:
 		return "plan_limit"
+	case ErrChannelRejected:
+		return "channel_rejected"
 	case ErrSoftRate:
 		return "soft_rate"
 	case ErrSessionDead:
@@ -126,6 +129,15 @@ func Classify(status int, body string) ErrKind {
 	}
 	if status < 400 && (code == 401 || code == 1001) {
 		return ErrSessionDead
+	}
+	if code == 4011 {
+		var detail struct {
+			Message, Msg string
+			Error        struct{ Message, Msg string }
+		}
+		if json.Unmarshal([]byte(body), &detail) == nil && (channelRefusal(detail.Message) || channelRefusal(detail.Msg) || channelRefusal(detail.Error.Message) || channelRefusal(detail.Error.Msg)) {
+			return ErrChannelRejected
+		}
 	}
 	if status == http.StatusTooManyRequests || code == 4011 {
 		return ErrSoftRate
@@ -402,6 +414,7 @@ func (c *Client) ChatPreparedStreamWithHeaders(a *auth.Auth, prepared []byte, co
 type ModelInfo struct {
 	Desktop                bool             `json:"desktop,omitempty"`
 	Function               string           `json:"function,omitempty"`
+	SoloAgent              bool             `json:"solo_agent,omitempty"`
 	NativeModel            string           `json:"native_model,omitempty"`
 	MaxFunction            string           `json:"max_function,omitempty"`
 	MaxNativeModel         string           `json:"max_native_model,omitempty"`

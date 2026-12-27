@@ -8,7 +8,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
+	"work2api/internal/jsonutil"
 	"work2api/internal/streamwatch"
 	"work2api/internal/trae/upstream"
 )
@@ -34,6 +36,10 @@ type taskStream struct {
 	multiple                           bool
 	done, said                         bool
 	finish                             string
+	hold                               bool
+	preamble                           []*upstream.SOLOEvent
+	shown, reasoning                   int
+	holdingSince                       time.Time
 }
 
 func (s *taskStream) recordUsage(u map[string]any) {
@@ -163,11 +169,11 @@ func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
 	}
 	var d map[string]any
 	switch name {
-	case "thought", "output", "message", "tool_call", "token_usage", "turn_completion", "done", "chat_done", "error", "":
+	case "history", "thought", "output", "message", "tool_call", "token_usage", "turn_completion", "done", "chat_done", "error", "":
 	default:
 		return e, nil
 	}
-	if err := json.Unmarshal([]byte(data), &d); err != nil {
+	if err := jsonutil.UnmarshalPayload([]byte(data), &d); err != nil {
 		if name == "error" {
 			return &upstream.SOLOEvent{Event: "error"}, nil
 		}
@@ -189,7 +195,14 @@ func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
 		}
 		return e, nil
 	}
+	if text(d["parent_agent_run_id"]) != "" && (name == "history" || name == "thought" || name == "output" || name == "message" || name == "tool_call") {
+		return e, nil
+	}
 	switch name {
+	case "history":
+		if len(s.tools) > 0 {
+			s.history(d)
+		}
 	case "thought", "output", "message":
 		e.Event = "output"
 		e.Reasoning = text(d["reasoning_content"])
@@ -205,12 +218,33 @@ func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
 			}
 			s.tail = nil
 		}
+		if name == "thought" && s.hold {
+			if len(s.preamble) == 0 {
+				s.holdingSince = time.Now()
+			}
+			s.preamble = append(s.preamble, e)
+			s.shown += utf8.RuneCountInString(e.Response)
+			s.reasoning += utf8.RuneCountInString(e.Reasoning)
+			if s.shown >= 160 || s.reasoning >= 4096 || len(s.preamble) >= 1024 || time.Since(s.holdingSince) >= 2*time.Second {
+				s.flushPreamble(false, false)
+			}
+			return &upstream.SOLOEvent{}, nil
+		}
+		s.flushPreamble(false, false)
 		s.said = s.said || e.Response != ""
+		if len(s.pending) > 0 {
+			s.pending = append(s.pending, e)
+			return &upstream.SOLOEvent{}, nil
+		}
 	case "tool_call":
+		if d["require_local_execution"] == false {
+			return e, nil
+		}
 		return e, s.call(d, len(data))
 	case "token_usage":
 		s.recordUsage(d)
 	case "turn_completion", "done", "chat_done":
+		s.flushPreamble(false, false)
 		s.done = true
 		// Drain late usage/tool frames until EOF, but bound a completed turn kept open by heartbeats.
 		if s.body != nil && s.tail == nil && (d["task_completion"] != false || len(s.order) > 0 || name != "turn_completion") {
@@ -230,6 +264,43 @@ func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
 	return e, nil
 }
 
+func (s *taskStream) history(data map[string]any) {
+	h := taskObject(data["history_data"])
+	msgs := taskList(taskObject(h["messages"])["raw_messages"])
+	var m map[string]any
+	if len(msgs) > 0 {
+		m = asBillingMap(msgs[0])
+	}
+	role := text(m["role"])
+	calls := taskList(m["tool_calls"])
+	search, deferTool := role == "assistant" && len(calls) > 0, false
+	for _, call := range calls {
+		name := text(asBillingMap(asBillingMap(call)["function_call"])["name"])
+		search = search && name == "ToolSearch"
+		deferTool = deferTool || role == "assistant" && name == "DeferExecuteTool"
+	}
+	s.flushPreamble(search, deferTool)
+	s.hold = role == "user" || role == "tool"
+}
+func (s *taskStream) flushPreamble(drop, hideReason bool) {
+	if !s.hold {
+		return
+	}
+	if !drop {
+		for _, ev := range s.preamble {
+			if hideReason {
+				ev.Reasoning = ""
+			}
+			if ev.Response != "" || ev.Reasoning != "" {
+				s.pending = append(s.pending, ev)
+				s.said = s.said || ev.Response != ""
+			}
+		}
+	}
+	s.hold = false
+	s.preamble = nil
+	s.shown, s.reasoning = 0, 0
+}
 func (s *taskStream) stopTail() {
 	if s.tail != nil {
 		s.tail.Stop()
@@ -241,7 +312,7 @@ func (s *taskStream) end() error {
 	if !s.done {
 		return io.ErrUnexpectedEOF
 	}
-	var calls []any
+	var calls, bare []any
 	for _, c := range s.order {
 		for k, v := range c.pieces {
 			c.args[k] = v.String()
@@ -250,7 +321,15 @@ func (s *taskStream) end() error {
 		if name == "" {
 			continue
 		}
-		calls = append(calls, map[string]any{"id": c.id, "type": "function", "function": map[string]any{"name": name, "arguments": taskJSON(args)}})
+		call := map[string]any{"id": c.id, "type": "function", "function": map[string]any{"name": name, "arguments": taskJSON(args)}}
+		if c.name == "Agent" || c.name == "SendMessage" {
+			bare = append(bare, call)
+		} else {
+			calls = append(calls, call)
+		}
+	}
+	if len(calls) == 0 {
+		calls = bare
 	}
 	if len(calls) > 0 {
 		raw, err := json.Marshal(calls)
@@ -276,6 +355,13 @@ func (s *taskStream) end() error {
 }
 
 func (r *eventReader) next() (*upstream.SOLOEvent, error) {
+	if r.v5 != nil {
+		e, err := r.v5.next()
+		if e != nil && e.Event == "done" && r.observeFinish != nil {
+			r.observeFinish(e.FinishReason)
+		}
+		return e, err
+	}
 	if r.task == nil {
 		return r.readEvent()
 	}
