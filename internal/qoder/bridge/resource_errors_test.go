@@ -17,6 +17,106 @@ import (
 	"work2api/internal/qoder/cosy"
 )
 
+func TestRejectedRefRepair(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		encoded, _ := io.ReadAll(r.Body)
+		raw, err := cosy.Decode(string(encoded))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		n := calls.Add(1)
+		if n == 1 || r.Header.Get("x-model-key") == "other" {
+			if !strings.Contains(string(raw), `"$ref":{"type":"string"}`) {
+				t.Error("schema changed before refusal")
+			}
+			w.WriteHeader(400)
+			io.WriteString(w, `{"message":"illegal ref, {"}`)
+			return
+		}
+		if !strings.Contains(string(raw), "Must have the key") || strings.Contains(string(raw), `"$ref":{"type":"string"}`) {
+			t.Error("missing repair")
+		}
+		frame, _ := json.Marshal(map[string]any{"statusCodeValue": 200, "body": `{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`})
+		fmt.Fprintf(w, "data: %s\n\n", frame)
+	}))
+	defer srv.Close()
+	sess, err := cosy.NewSession(cosy.AuthIdentity{Uid: "fixture", UserType: "personal_standard"}, "fixture", "fixture", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Bridge{sess: sess, client: NewBearerClient(sess), templateBase: map[string]any{}, chatStreamURL: srv.URL}
+	var tools []any
+	json.Unmarshal([]byte(`[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","required":["$ref"],"properties":{"$ref":{"type":"string"}}}}}]`), &tools)
+	for range 2 {
+		if err := b.CallQoderWithOpts(t.Context(), "", []any{map[string]any{"role": "user", "content": "hi"}}, "qmodel", tools, CallOpts{}, func(Delta) {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.CallQoderWithOpts(provider.WithInvocation(t.Context(), provider.Invocation{Diagnostic: true}), "", []any{map[string]any{"role": "user", "content": "hi"}}, "other", tools, CallOpts{}, func(Delta) {}); err == nil {
+		t.Fatal("diagnostic retried")
+	}
+	orig, _ := json.Marshal(tools)
+	if calls.Load() != 4 || !strings.Contains(string(orig), `"$ref":{"type":"string"}`) {
+		t.Fatal(calls.Load(), string(orig))
+	}
+}
+
+func TestRejectedRefBoundaries(t *testing.T) {
+	for _, mode := range []string{"local", "unrelated", "partial", "external"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				if mode == "partial" || n > 1 {
+					frame, _ := json.Marshal(map[string]any{"statusCodeValue": 200, "body": `{"choices":[{"delta":{"content":"first"}}]}`})
+					fmt.Fprintf(w, "data: %s\n\n", frame)
+					if mode == "partial" {
+						frame, _ = json.Marshal(map[string]any{"statusCodeValue": 400, "body": `{"message":"illegal ref, {"}`})
+						fmt.Fprintf(w, "data: %s\n\n", frame)
+					} else {
+						encoded, _ := io.ReadAll(r.Body)
+						raw, err := cosy.Decode(string(encoded))
+						if err != nil || strings.Contains(string(raw), `"$ref"`) || !strings.Contains(string(raw), `"name":{"allOf":[{"type":"string"}]}`) {
+							t.Error("missing local expansion", err)
+						}
+					}
+					return
+				}
+				w.WriteHeader(400)
+				if mode == "unrelated" {
+					io.WriteString(w, `{"message":"illegal reference name"}`)
+					return
+				}
+				io.WriteString(w, `{"message":"illegal REF, {"}`)
+			}))
+			defer srv.Close()
+			sess, err := cosy.NewSession(cosy.AuthIdentity{Uid: "fixture", UserType: "personal_standard"}, "fixture", "fixture", "fixture")
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := &Bridge{sess: sess, client: NewBearerClient(sess), templateBase: map[string]any{}, chatStreamURL: srv.URL}
+			src := `[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","$defs":{"key":{"type":"string"}},"properties":{"name":{"$ref":"#/$defs/key"}}}}}]`
+			if mode == "external" {
+				src = strings.ReplaceAll(src, "#/$defs/key", "https://example.invalid/schema")
+			}
+			var tools []any
+			if err := json.Unmarshal([]byte(src), &tools); err != nil {
+				t.Fatal(err)
+			}
+			err = b.CallQoderWithOpts(t.Context(), "", []any{map[string]any{"role": "user", "content": "hi"}}, "m", tools, CallOpts{}, func(Delta) {})
+			if mode == "local" {
+				if err != nil || calls.Load() != 2 {
+					t.Fatal(calls.Load(), err)
+				}
+			} else if err == nil || calls.Load() != 1 {
+				t.Fatal(calls.Load(), err)
+			}
+		})
+	}
+}
+
 func queueErrorFixture() (string, string, string) {
 	ticket := `{"isQueued":true,"modelKey":"qfmodel","queueType":"p3","retryAfterSeconds":30,"serviceAvailable":false,"subCode":"RESOURCE_LIMIT"}`
 	business := fmt.Sprintf(`{"code":"10605","subCode":"RESOURCE_LIMIT","message":%q}`, ticket)

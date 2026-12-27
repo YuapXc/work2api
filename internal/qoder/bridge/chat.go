@@ -9,6 +9,7 @@ import (
 	"time"
 	"work2api/internal/core/provider"
 
+	"work2api/internal/jsonutil"
 	"work2api/internal/qoder/cosy"
 	"work2api/internal/qoder/logger"
 	"work2api/internal/tokenusage"
@@ -97,7 +98,7 @@ func (b *Bridge) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req map[string]interface{}
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := jsonutil.UnmarshalPayload(body, &req); err != nil {
 		WriteErr(w, err)
 		return
 	}

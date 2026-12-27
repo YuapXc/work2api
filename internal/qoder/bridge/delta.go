@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"work2api/internal/jsonutil"
 	"work2api/internal/qoder/logger"
 	"work2api/internal/tokenusage"
 )
@@ -64,7 +65,7 @@ func ExtractDelta(dataLine string) Delta {
 		return Delta{}
 	}
 	var innerJSON map[string]interface{}
-	if err := json.Unmarshal([]byte(inner), &innerJSON); err != nil {
+	if err := jsonutil.UnmarshalPayload([]byte(inner), &innerJSON); err != nil {
 		logger.Debug("[delta] unmarshal inner failed: %v", err)
 		return Delta{}
 	}

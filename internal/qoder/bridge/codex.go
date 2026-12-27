@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"work2api/internal/core/protocol/chatstream"
+	"work2api/internal/jsonutil"
 )
 
 func (b *Bridge) HandleCodexResponses(w http.ResponseWriter, r *http.Request) {
@@ -20,7 +21,7 @@ func (b *Bridge) HandleCodexResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req map[string]interface{}
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := jsonutil.UnmarshalPayload(body, &req); err != nil {
 		WriteCodexErr(w, err)
 		return
 	}

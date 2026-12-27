@@ -268,6 +268,13 @@ func TestDisabledModelCatalogDoesNotFallThrough(t *testing.T) {
 
 // 退役模型从目录摘除（buddy-proxy #119 对齐）：gm51model/kmodel/mmodel 上游已下线，
 // 展示但点名可调的语义由 retiredModelKeys 承载，其余模型不受影响。
+func TestReusedModelKeys(t *testing.T) {
+	models := dropRetiredModels([]QoderModel{{Key: "kmodel", DisplayName: "Kimi-K3.2-Flash", Enable: true}, {Key: "mmodel", DisplayName: "MiniMax-M3.1-Flash", Enable: true}, {Key: "kmodel", DisplayName: "Kimi-K3.2-Flash", Enable: false}})
+	if len(models) != 2 || BuiltinModelAlias(models[0].DisplayName) != "kmodel" || models[1].Key != "mmodel" {
+		t.Fatal(models)
+	}
+}
+
 func TestRetiredModelCatalogHidden(t *testing.T) {
 	models := dropRetiredModels([]QoderModel{
 		{Key: "qmodel_38max", DisplayName: "Qwen3.8-Max", Enable: true},

@@ -10,6 +10,7 @@ import (
 	"time"
 	"work2api/internal/core/protocol"
 	"work2api/internal/core/provider"
+	"work2api/internal/jsonutil"
 
 	"work2api/internal/qoder/cosy"
 	"work2api/internal/qoder/logger"
@@ -26,7 +27,7 @@ func (b *Bridge) HandleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req map[string]interface{}
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := jsonutil.UnmarshalPayload(body, &req); err != nil {
 		WriteClaudeErr(w, err)
 		return
 	}
@@ -226,7 +227,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 			name, _ := fn["name"].(string)
 			argsStr, _ := fn["arguments"].(string)
 			var input interface{}
-			json.Unmarshal([]byte(argsStr), &input)
+			jsonutil.UnmarshalPayload([]byte(argsStr), &input)
 			if input == nil {
 				input = map[string]interface{}{}
 			}
@@ -307,7 +308,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 			name, _ := fn["name"].(string)
 			argsStr, _ := fn["arguments"].(string)
 			var input interface{}
-			json.Unmarshal([]byte(argsStr), &input)
+			jsonutil.UnmarshalPayload([]byte(argsStr), &input)
 			if input == nil {
 				input = map[string]interface{}{}
 			}

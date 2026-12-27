@@ -11,10 +11,12 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"work2api/internal/core/protocol"
 	"work2api/internal/core/provider"
+	"work2api/internal/jsonutil"
 	"work2api/internal/qoder/cosy"
 
 	"work2api/internal/qoder/account"
@@ -95,6 +97,7 @@ type Bridge struct {
 	region          account.Region
 	templateBase    map[string]interface{}
 	thinkingCatalog atomic.Pointer[map[string]qoderThinking]
+	refModes        sync.Map
 	// chatStreamURL 测试注入用：非空时覆盖 region 对应的上游 chat 流地址
 	chatStreamURL string
 }
@@ -319,7 +322,7 @@ func (b *Bridge) ListAvailableModelsContext(ctx context.Context) ([]QoderModel, 
 			lastErr = read.err
 			continue
 		}
-		for _, model := range read.models {
+		for _, model := range dropRetiredModels(read.models) {
 			if !seen[model.Key] {
 				seen[model.Key] = true
 				models = append(models, model)
@@ -329,7 +332,6 @@ func (b *Bridge) ListAvailableModelsContext(ctx context.Context) ([]QoderModel, 
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	models = dropRetiredModels(models)
 	if len(models) == 0 && lastErr != nil {
 		return nil, fmt.Errorf("%s -> %w", modelListURL, lastErr)
 	}
@@ -348,7 +350,8 @@ func (b *Bridge) ListAvailableModelsContext(ctx context.Context) ([]QoderModel, 
 func dropRetiredModels(models []QoderModel) []QoderModel {
 	filtered := models[:0]
 	for _, m := range models {
-		if !retiredModelKeys[m.Key] {
+		current := m.Enable && (m.Key == "kmodel" && DisplayNameKey(m.DisplayName) == "kimik3.2flash" || m.Key == "mmodel" && DisplayNameKey(m.DisplayName) == "minimaxm3.1flash")
+		if !retiredModelKeys[m.Key] || current {
 			filtered = append(filtered, m)
 		}
 	}
@@ -485,7 +488,7 @@ func extractModels(rawList []interface{}) []QoderModel {
 func DeepCopyMap(m map[string]interface{}) map[string]interface{} {
 	data, _ := json.Marshal(m)
 	var out map[string]interface{}
-	json.Unmarshal(data, &out)
+	jsonutil.UnmarshalPayload(data, &out)
 	return out
 }
 
@@ -766,8 +769,14 @@ func (b *Bridge) callQoderWithOpts(ctx context.Context, messages []interface{}, 
 	}
 
 	body["messages"] = messages
+	var refMode, learned toolschema.RefRepair
 	if tools != nil {
 		body["tools"] = toolschema.Tools(tools)
+		if mode, ok := b.refModes.Load(model); ok {
+			refMode = mode.(toolschema.RefRepair)
+			learned = refMode
+			body["tools"] = refMode.Apply(body["tools"])
+		}
 	}
 
 	mcSource := "system"
@@ -849,6 +858,9 @@ func (b *Bridge) callQoderWithOpts(ctx context.Context, messages []interface{}, 
 			if !emitted {
 				return ErrEmptyStream
 			}
+			if refMode != learned && model != "" {
+				b.refModes.Store(model, refMode)
+			}
 			return nil
 		}
 		if upstreamErr != nil {
@@ -856,8 +868,8 @@ func (b *Bridge) callQoderWithOpts(ctx context.Context, messages []interface{}, 
 		} else {
 			lastErr = streamErr
 		}
-		var allowance *UpstreamError
-		if errors.As(lastErr, &allowance) && allowance.allowanceCode != "" {
+		var rejection *UpstreamError
+		if errors.As(lastErr, &rejection) && rejection.allowanceCode != "" {
 			if upstreamErr == nil {
 				streamwatch.AttemptResult(ctx, 429)
 			}
@@ -869,9 +881,16 @@ func (b *Bridge) callQoderWithOpts(ctx context.Context, messages []interface{}, 
 					paid, resume = true, true
 					continue
 				}
-				allowance.Message += "。如需消耗 Credits 继续，请由管理员开启对应设置"
+				rejection.Message += "。如需消耗 Credits 继续，请由管理员开启对应设置"
 			}
 			return lastErr
+		}
+		if !emitted && !paid && !leased && attempt < TransientMaxRetries && ctx.Err() == nil &&
+			!provider.CurrentInvocation(ctx).Diagnostic && rejection.rejectsToolRef() {
+			if next, mode := refMode.Next(body["tools"]); mode != refMode {
+				body["tools"], refMode, resume = next, mode, true
+				continue
+			}
 		}
 		if _, queued := queuedFailure(lastErr); queued {
 			leased = true
@@ -1039,6 +1058,7 @@ var upstreamDisplayAliases = map[string]string{
 	"step5preview": "jmodel", "step5": "jmodel", "hungerg": "jmodel",
 	"deepseekv4pro": "dmodel", "deepseekflash": "dfmodel",
 	"glm5.4": "gmodel_latest", "glm5.3": "gmodel", "glm5.3flash": "gfmodel",
+	"kimik3.2flash": "kmodel", "mimov2.6pro": "xmodel",
 	"kimik3.1pro": "kmodel_latest", "kimik2.8preview": "kmodel", "minimaxm3.1flash": "mmodel",
 	"ultimate": "ultimate", "efficient": "efficient",
 }

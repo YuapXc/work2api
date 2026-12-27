@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -186,6 +187,12 @@ type UpstreamError struct {
 	RetryAfter    time.Duration
 	allowanceCode string
 	cause         error
+}
+
+var illegalToolRef = regexp.MustCompile(`(?i)\billegal ref\b`)
+
+func (e *UpstreamError) rejectsToolRef() bool {
+	return e != nil && (e.Status == 400 || e.Status == 0) && illegalToolRef.MatchString(e.Detail)
 }
 
 func (e *UpstreamError) Error() string { return e.Message }

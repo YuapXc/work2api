@@ -10,7 +10,9 @@ import (
 // ObjectUnions adds only a redundant object type to an untyped oneOf whose
 // every branch proves object-only. It preserves the caller's schema and data.
 // Adapted from CPA workbuddy 0.9.76 / qoder 0.8.69; no external refs are fetched.
-func ObjectUnions(schema any) any {
+func ObjectUnions(schema any) any { return mapSchema(schema, false) }
+
+func mapSchema(schema any, refNames bool) any {
 	root, ok := schema.(map[string]any)
 	if !ok {
 		return schema
@@ -34,7 +36,7 @@ func ObjectUnions(schema any) any {
 			}
 			out[k] = v
 		}
-		if _, typed := s["type"]; !typed {
+		if _, typed := s["type"]; !typed && !refNames {
 			if branches, ok := s["oneOf"].([]any); ok && len(branches) > 0 {
 				all := true
 				for _, b := range branches {
@@ -93,6 +95,9 @@ func ObjectUnions(schema any) any {
 					set(k, next)
 				}
 			}
+		}
+		if refNames {
+			return describeRefProperty(out)
 		}
 		return out
 	}
