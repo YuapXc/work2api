@@ -273,6 +273,7 @@ type toolAliasWriter struct {
 	names        map[string]string
 	blocked      map[string]bool
 	pending      bytes.Buffer
+	scan         protocol.SSEScan
 	failure      error
 	partialTools map[[2]int]*partialToolCall
 	heldBytes    int
@@ -414,7 +415,7 @@ func (w *toolAliasWriter) rewrite(raw []byte) []byte {
 		return raw
 	}
 	var obj map[string]any
-	if json.Unmarshal(raw, &obj) != nil || !w.rewriteObject(obj) {
+	if jsonutil.UnmarshalPayload(raw, &obj) != nil || !w.rewriteObject(obj) {
 		return raw
 	}
 	encoded, err := json.Marshal(obj)
@@ -440,16 +441,11 @@ func (w *toolAliasWriter) Write(p []byte) (int, error) {
 	w.pending.Write(p)
 	for {
 		raw := w.pending.Bytes()
-		end := bytes.Index(raw, []byte("\n\n"))
-		width := 2
-		if cr := bytes.Index(raw, []byte("\r\n\r\n")); cr >= 0 && (end < 0 || cr < end) {
-			end, width = cr, 4
-		}
+		end, width := w.scan.Next(raw)
 		if end < 0 {
 			break
 		}
-		frame := append([]byte(nil), raw[:end+width]...)
-		w.pending.Next(end + width)
+		frame := w.pending.Next(end + width)
 		var payload []byte
 		for _, line := range bytes.Split(frame, []byte("\n")) {
 			if bytes.HasPrefix(line, []byte("data:")) {

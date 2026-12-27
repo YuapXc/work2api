@@ -123,8 +123,20 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 			writer.Header().Del("Content-Length")
 		}
 	}
+	usageCtx := ctx
 	if errors.Is(ctx.Err(), context.Canceled) {
-		report.Status, report.Error = "incomplete", "client canceled"
+		timing := streamwatch.TimingFrom(ctx)
+		upstreamFailure := protocol.StreamFailureDelivered(err) || timing != nil && timing.HasStreamError() &&
+			(report.Status == "error" || err != nil && !errors.Is(err, context.Canceled))
+		if writer.committed && !writer.failed && upstreamFailure {
+			report.Status = "error"
+			if report.Error == "" && err != nil {
+				report.Error = err.Error()
+			}
+			usageCtx = context.WithoutCancel(ctx)
+		} else {
+			report.Status, report.Error = "incomplete", "client canceled"
+		}
 	} else if err != nil {
 		if report.Status != "incomplete" {
 			report.Status = "error"
@@ -151,7 +163,7 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 	}
 	if !report.Recorded {
 		report.RequestedLimits = requestedLimits
-		s.o.logRuntimeUsageDiagnostic(report, string(proto), resolved, t0, principal.AppName, principal.UserID, principal.AppID, requestdiag.UsageDiagnostics(ctx), ctx)
+		s.o.logRuntimeUsageDiagnostic(report, string(proto), resolved, t0, principal.AppName, principal.UserID, principal.AppID, requestdiag.UsageDiagnostics(ctx), usageCtx)
 	}
 	if !report.Recorded {
 		streamwatch.Outcome(r.Context(), report.Status)
@@ -305,6 +317,7 @@ type cancelWriter struct {
 	http.ResponseWriter
 	cancel    context.CancelFunc
 	committed bool
+	failed    bool
 }
 
 func (w *cancelWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -319,6 +332,7 @@ func (w *cancelWriter) Write(p []byte) (int, error) {
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(30 * time.Second))
 	n, err := w.ResponseWriter.Write(p)
 	if err != nil {
+		w.failed = true
 		w.cancel()
 	}
 	return n, err
@@ -334,6 +348,7 @@ func (w *flushCancelWriter) FlushError() error {
 	_ = controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
 	err := controller.Flush()
 	if err != nil {
+		w.failed = true
 		w.cancel()
 	}
 	return err

@@ -75,7 +75,7 @@ func isStaleReasoningReference(body []byte) bool {
 
 func stripStaleReasoningBody(body []byte) ([]byte, bool) {
 	var payload map[string]any
-	if json.Unmarshal(body, &payload) != nil {
+	if jsonutil.UnmarshalPayload(body, &payload) != nil {
 		return body, false
 	}
 	changed := false

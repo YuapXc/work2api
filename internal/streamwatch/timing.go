@@ -26,6 +26,7 @@ type Timing struct {
 	FirstAttempt, WaitAtAttempt     time.Duration
 	AttemptStages                   []AttemptStage
 	lastAttempt                     time.Time
+	streamError                     bool
 }
 
 // AttemptStage contains no URL, account identifier, headers or request content.
@@ -63,6 +64,7 @@ func StartAttempt(ctx context.Context) {
 		}
 		t.Attempts++
 		t.StreamErrorStatus = 0
+		t.streamError = false
 		t.FirstGeneration, t.LastGeneration, t.GenerationEvents = 0, 0, 0
 		t.lastAttempt = time.Now()
 		if len(t.AttemptStages) < 16 {
@@ -176,13 +178,20 @@ func AttemptResult(ctx context.Context, status int) {
 	}
 }
 
+func (t *Timing) HasStreamError() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.streamError
+}
+
 func StreamError(ctx context.Context, status int) {
-	if status < 400 || status > 599 {
-		return
-	}
 	if t := TimingFrom(ctx); t != nil {
 		t.mu.Lock()
 		defer t.mu.Unlock()
+		t.streamError = true
+		if status < 400 || status > 599 {
+			return
+		}
 		if t.StreamErrorStatus == 0 && status == 429 {
 			t.Upstream429++
 		}

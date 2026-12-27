@@ -10,6 +10,23 @@ import (
 	"work2api/internal/core/protocol"
 )
 
+func TestAliasFragmentedNumericInput(t *testing.T) {
+	const item = `{"type":"content_block_start","content_block":{"type":"tool_use","name":"tool_alias","input":{"id":1234567890123456789}}}`
+	frame := ": comment\r\n\r\ndata: " + item + "\r\n\r\ndata: [DONE]\n\n"
+	w := httptest.NewRecorder()
+	w.Header().Set("Content-Type", "text/event-stream")
+	out := &toolAliasWriter{ResponseWriter: w, names: map[string]string{"tool_alias": "lookup"}}
+	for i := range frame {
+		if _, err := out.Write([]byte{frame[i]}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw := w.Body.String()
+	if err := out.Finish(); err != nil || !strings.Contains(raw, `"name":"lookup"`) || !strings.Contains(raw, `"id":1234567890123456789`) || strings.Count(raw, "[DONE]") != 1 || !strings.HasPrefix(raw, ": comment\r\n\r\n") {
+		t.Fatal(err, raw)
+	}
+}
+
 func TestAnonymousOpaqueToolNamesPreserveContract(t *testing.T) {
 	for _, proto := range []protocol.Protocol{protocol.Chat, protocol.Responses, protocol.Anthropic} {
 		var defs []any

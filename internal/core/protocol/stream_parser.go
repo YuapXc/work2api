@@ -35,6 +35,7 @@ type bridgeStreamParser struct {
 	toolNames                map[string]string
 	toolOrder                []string
 	responseArgs             map[string]bool
+	responseTextSeen         map[responseTextKey]bool
 	translateResponseCalls   bool
 	peekResponseTools        bool
 	responseCustomCalls      map[string]*responseCustomCall
@@ -42,6 +43,24 @@ type bridgeStreamParser struct {
 	responseReasoning        map[string]bool
 	responseSummaryParts     map[string]responseSummaryPart
 	captureResponsesTerminal func(map[string]any)
+}
+
+type responseTextKey struct {
+	item, part int
+	refusal    bool
+}
+
+func (p *bridgeStreamParser) responseText(key responseTextKey, value string, delta bool) []bridgeStreamEvent {
+	if value == "" || !delta && p.responseTextSeen[key] {
+		return nil
+	}
+	if p.translateResponseCalls {
+		if p.responseTextSeen == nil {
+			p.responseTextSeen = make(map[responseTextKey]bool)
+		}
+		p.responseTextSeen[key] = true
+	}
+	return []bridgeStreamEvent{{Kind: "text", Text: value}}
 }
 
 type responseSummaryPart struct {
@@ -87,7 +106,7 @@ func (parser *bridgeStreamParser) Parse(eventName, data string) ([]bridgeStreamE
 		}
 	}
 	var value map[string]any
-	if err := json.Unmarshal([]byte(data), &value); err != nil {
+	if err := jsonutil.UnmarshalPayload([]byte(data), &value); err != nil {
 		return nil, fmt.Errorf("invalid upstream SSE JSON: %w", err)
 	}
 	parser.observeGeneration(eventName, value)
@@ -383,10 +402,17 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 			events = append(events, bridgeStreamEvent{Kind: "usage", Usage: &usage})
 		}
 		return events
-	case "response.output_text.delta":
-		return []bridgeStreamEvent{{Kind: "text", Text: jsonutil.StringAt(value, "delta")}}
-	case "response.refusal.delta":
-		return []bridgeStreamEvent{{Kind: "text", Text: jsonutil.StringAt(value, "delta")}}
+	case "response.output_text.delta", "response.refusal.delta":
+		key := responseTextKey{jsonutil.IntAt(value, "output_index"), jsonutil.IntAt(value, "content_index"), typeName == "response.refusal.delta"}
+		return parser.responseText(key, jsonutil.StringAt(value, "delta"), true)
+	case "response.output_text.done", "response.refusal.done":
+		if parser.translateResponseCalls {
+			key := responseTextKey{jsonutil.IntAt(value, "output_index"), jsonutil.IntAt(value, "content_index"), typeName == "response.refusal.done"}
+			if key.refusal {
+				return parser.responseText(key, jsonutil.StringAt(value, "refusal"), false)
+			}
+			return parser.responseText(key, jsonutil.StringAt(value, "text"), false)
+		}
 	case "response.reasoning_summary_part.added":
 		key := responseToolKey(value, nil)
 		if parser.responseReasoning[key] && !parser.responseReasoningDone[key] {
@@ -444,6 +470,21 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 		}
 	case "response.output_item.done":
 		item := jsonutil.MapAt(value, "item")
+		if parser.translateResponseCalls && jsonutil.StringAt(item, "type") == "message" {
+			var events []bridgeStreamEvent
+			for i, raw := range jsonutil.SliceAt(item, "content") {
+				part, _ := raw.(map[string]any)
+				key := responseTextKey{item: jsonutil.IntAt(value, "output_index"), part: i}
+				switch jsonutil.StringAt(part, "type") {
+				case "output_text", "text":
+					events = append(events, parser.responseText(key, jsonutil.StringAt(part, "text"), false)...)
+				case "refusal":
+					key.refusal = true
+					events = append(events, parser.responseText(key, jsonutil.StringAt(part, "refusal"), false)...)
+				}
+			}
+			return events
+		}
 		if jsonutil.StringAt(item, "type") == "reasoning" {
 			key := responseToolKey(value, item)
 			if parser.responseReasoningDone[key] {
@@ -534,7 +575,7 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 			default:
 				known = known || serverResponsesItem(item)
 			}
-			if kind == "function_call" || kind == "custom_tool_call" {
+			if kind == "function_call" || kind == "custom_tool_call" || kind == "message" {
 				events = append(events, parser.parseResponses("response.output_item.done", map[string]any{"output_index": float64(i), "item": item})...)
 			}
 		}

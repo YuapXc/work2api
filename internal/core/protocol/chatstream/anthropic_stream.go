@@ -6,10 +6,11 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
-	"work2api/internal/core/protocol"
 
+	"work2api/internal/core/protocol"
 	"work2api/internal/core/provider"
 	"work2api/internal/identity"
+	"work2api/internal/jsonutil"
 	"work2api/internal/tokenusage"
 )
 
@@ -391,7 +392,7 @@ func (c *AnthropicStreamConverter) buildContentBlocks() []any {
 		tc := c.toolUses[i]
 		block := map[string]any{"type": "tool_use", "id": tc.id, "name": tc.name, "input": map[string]any{}}
 		var parsed any
-		if json.Unmarshal([]byte(tc.args.String()), &parsed) == nil {
+		if jsonutil.UnmarshalPayload([]byte(tc.args.String()), &parsed) == nil {
 			block["input"] = parsed
 		} else {
 			block["input"] = tc.args.String()

@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 	"work2api/internal/config"
+	"work2api/internal/jsonutil"
 	"work2api/internal/selfupdate"
 	"work2api/internal/statebackup"
 )
@@ -664,7 +665,7 @@ func readJSON(r *http.Request) (map[string]any, error) {
 				return decodeResponseRequest(data)
 			}
 			var body map[string]any
-			err := json.Unmarshal(data, &body)
+			err := jsonutil.UnmarshalPayload(data, &body)
 			return body, err
 		}
 		buffered.mu.Unlock()
@@ -677,6 +678,10 @@ func readJSON(r *http.Request) (map[string]any, error) {
 		return decodeResponseRequest(data)
 	}
 	var body map[string]any
+	if isModelRoute(r) {
+		err := jsonutil.DecodePayload(r.Body, &body)
+		return body, err
+	}
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(&body); err != nil {
 		return nil, err
@@ -705,7 +710,7 @@ func needsResponseArgument(raw any) bool {
 
 func decodeResponseRequest(data []byte) (map[string]any, error) {
 	var body map[string]any
-	err := json.Unmarshal(data, &body)
+	err := jsonutil.UnmarshalPayload(data, &body)
 	items, _ := body["input"].([]any)
 	if err == nil {
 		if !slices.ContainsFunc(items, needsResponseArgument) {
@@ -806,7 +811,7 @@ func (i *responseInputValue) UnmarshalJSON(raw []byte) (err error) {
 
 func decodeResponseItem(data []byte) (any, error) {
 	var v any
-	err := json.Unmarshal(data, &v)
+	err := jsonutil.UnmarshalPayload(data, &v)
 	if err == nil && !needsResponseArgument(v) {
 		return v, nil
 	}
@@ -830,7 +835,7 @@ func responseFieldsWith(fields map[string]json.RawMessage, key string, value any
 	for k, raw := range fields {
 		if k != key {
 			var v any
-			if err := json.Unmarshal(raw, &v); err != nil {
+			if err := jsonutil.UnmarshalPayload(raw, &v); err != nil {
 				return nil, err
 			}
 			out[k] = v

@@ -16,7 +16,7 @@ func ConvertResponse(from, to Protocol, body []byte) ([]byte, error) {
 		return append([]byte(nil), body...), nil
 	}
 	var input map[string]any
-	if err := json.Unmarshal(body, &input); err != nil {
+	if err := jsonutil.UnmarshalPayload(body, &input); err != nil {
 		return nil, err
 	}
 	response, err := decodeBridgeResponse(from, input)

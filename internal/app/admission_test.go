@@ -942,6 +942,57 @@ func TestEveryModelProtocolUsesAdmission(t *testing.T) {
 	}
 }
 
+type failedStreamRuntime struct {
+	routeProtocolProbe
+	cancel context.CancelFunc
+}
+
+func (p *failedStreamRuntime) Serve(ctx context.Context, req provider.ServeRequest) (provider.UsageReport, error) {
+	streamwatch.StartAttempt(ctx)
+	raw := `data: {"type":"error","error":{"type":"server_error","message":"test"}}` + "\n\n"
+	_, _, err := protocol.TranscodeStream(ctx, req.Writer, strings.NewReader(raw), protocol.Anthropic, protocol.Chat, "m")
+	if !protocol.StreamFailureDelivered(err) {
+		return provider.UsageReport{}, err
+	}
+	p.cancel()
+	return provider.UsageReport{AccountUID: "test", Status: "error", Error: "upstream failure"}, nil
+}
+func TestCancelAfterDeliveredError(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	o, _ := newDNSFailoverOrch(t, &failingUpstream{})
+	p := &failedStreamRuntime{routeProtocolProbe{registryProbe: registryProbe{name: "inspect", prefix: "inspect/"}}, cancel}
+	if err := o.runtimes.Register(p); err != nil {
+		t.Fatal(err)
+	}
+	ctx, _ = streamwatch.WithTiming(ctx)
+	rows := &usageTimingRows{}
+	req := httptest.NewRequestWithContext(context.WithValue(ctx, usageTimingKey{}, rows), "POST", "/v1/chat/completions", nil)
+	NewServer(o).dispatchRuntimeTo(httptest.NewRecorder(), req, provider.ProtocolChat, map[string]any{"model": "inspect/m"}, &Principal{AppName: "inspect", EffectiveModel: "inspect/m"})
+	row := rows.pending[0]
+	if row.Status != "error" || row.Error != "upstream failure" {
+		t.Fatal(row)
+	}
+}
+func TestLargeToolIDsThroughRequests(t *testing.T) {
+	for _, p := range []string{"messages", "chat/completions", "responses"} {
+		raw := `{"temperature":0.5,"messages":[{"role":"assistant","content":[{"type":"tool_use","input":{"id":1234567890123456789}}]}]}`
+		if p == "responses" {
+			raw = `{"temperature":0.5,"input":[{"type":"function_call_output","output":{"id":1234567890123456789}}]}`
+		}
+		req := httptest.NewRequest("POST", "/v1/"+p, strings.NewReader(raw))
+		req.Body = &bufferedRequestBody{reader: bytes.NewReader([]byte(raw)), raw: []byte(raw)}
+		v, err := readJSON(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := json.Marshal(cloneRoutePayload(v))
+		if err != nil || !bytes.Contains(b, []byte("1234567890123456789")) || v["temperature"] != 0.5 {
+			t.Fatal(p, string(b), err)
+		}
+	}
+}
+
 type canceledRouteRuntime struct{ routeProtocolProbe }
 
 func (*canceledRouteRuntime) Serve(_ context.Context, req provider.ServeRequest) (provider.UsageReport, error) {

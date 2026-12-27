@@ -135,6 +135,7 @@ type CustomToolWriter struct {
 	items          map[string]bool
 	delivered      map[string]bool
 	buffer         bytes.Buffer
+	scan           SSEScan
 	limit          int
 	status         int
 	committed      bool
@@ -193,10 +194,7 @@ func (w *CustomToolWriter) Write(p []byte) (int, error) {
 	}
 	for {
 		data := w.buffer.Bytes()
-		index, width := bytes.Index(data, []byte("\n\n")), 2
-		if cr := bytes.Index(data, []byte("\r\n\r\n")); cr >= 0 && (index < 0 || cr < index) {
-			index, width = cr, 4
-		}
+		index, width := w.scan.Next(data)
 		if index < 0 {
 			break
 		}
@@ -210,7 +208,7 @@ func (w *CustomToolWriter) Write(p []byte) (int, error) {
 			}
 		}
 		if payload := strings.TrimSpace(fields.String()); payload != "" && payload != "[DONE]" {
-			if err := json.Unmarshal([]byte(payload), &event); err != nil {
+			if err := jsonutil.UnmarshalPayload([]byte(payload), &event); err != nil {
 				return 0, w.fail(err)
 			}
 		}
@@ -268,7 +266,7 @@ func (w *CustomToolWriter) Finish() error {
 		return nil
 	}
 	var response map[string]any
-	if err := json.Unmarshal(w.buffer.Bytes(), &response); err != nil {
+	if err := jsonutil.UnmarshalPayload(w.buffer.Bytes(), &response); err != nil {
 		return err
 	}
 	if err := w.restoreOutput(response); err != nil {

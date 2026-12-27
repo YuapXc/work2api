@@ -290,6 +290,9 @@ func TranscodeStreamWithRewrite(ctx context.Context, w http.ResponseWriter, read
 	}, func(eventName, data string) error {
 		events, err := parser.Parse(eventName, data)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			termination = streamErrorTermination
 			if emitErr := emitter.Emit(bridgeStreamEvent{Kind: "error", Error: err.Error(), ErrorType: "upstream_error"}); emitErr != nil {
 				return emitErr
@@ -302,6 +305,9 @@ func TranscodeStreamWithRewrite(ctx context.Context, w http.ResponseWriter, read
 				termination = streamNormalTermination
 			case "error":
 				termination = streamErrorTermination
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				streamwatch.StreamError(ctx, event.ErrorStatus)
 			}
 			if err := emitter.Emit(event); err != nil {
@@ -376,7 +382,12 @@ func emitUnexpectedStreamError(emitter *bridgeStreamEmitter, cause error) error 
 	return err
 }
 
+func StreamFailureDelivered(err error) bool { return errors.Is(err, errStreamUpstreamFailure) }
+
 func ClientCanceled(ctx context.Context, streamErr error) bool {
+	if StreamFailureDelivered(streamErr) {
+		return false
+	}
 	if errors.Is(streamErr, context.Canceled) {
 		return true
 	}
@@ -482,6 +493,10 @@ func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 	for {
 		n, readErr := reader.Read(buffer)
 		if n > 0 {
+			if ctx.Err() != nil {
+				copyErr = ctx.Err()
+				break
+			}
 			_, observeErr := observer.Write(buffer[:n])
 			if observeErr != nil {
 				copyErr = observeErr
@@ -578,7 +593,7 @@ type streamUsageObserver struct {
 	loop     bool
 	parser   *bridgeStreamParser
 	buffer   []byte
-	scan     int
+	scan     SSEScan
 	usage    Usage
 	reported bool
 	normal   bool
@@ -618,21 +633,18 @@ func (observer *streamUsageObserver) writeFragment(data []byte) (int, error) {
 	consumed := 0
 	accepted := len(data)
 	for {
-		index, width := nextSSEBoundary(buf[consumed+observer.scan:])
+		index, width := observer.scan.Next(buf[consumed:])
 		if index < 0 {
 			if len(buf)-consumed > streamwatch.DefaultMaxEventBytes {
 				observer.parseErr = streamwatch.ErrSSEEventTooLarge
 				observer.buffer = nil
 				return max(0, consumed-previous), observer.parseErr
 			}
-			// Only the last three bytes can form a delimiter with the next
-			// fragment; don't rescan a long unfinished frame from its start.
-			observer.scan = max(0, len(buf)-consumed-3)
 			break
 		}
 		// consume is synchronous and does not retain frame bytes; the string
 		// parser owns its copy. Do not clone the same frame before parsing it.
-		end := consumed + observer.scan + index + width
+		end := consumed + index + width
 		if end-consumed > streamwatch.DefaultMaxEventBytes {
 			observer.parseErr = streamwatch.ErrSSEEventTooLarge
 			observer.buffer = nil
@@ -647,7 +659,6 @@ func (observer *streamUsageObserver) writeFragment(data []byte) (int, error) {
 			}
 		}
 		consumed = end
-		observer.scan = 0
 		if observer.normal || observer.error {
 			accepted = max(0, end-previous)
 			buf = buf[:end]
@@ -712,7 +723,7 @@ func (observer *streamUsageObserver) consume(frame []byte) {
 				observer.error = true
 				observer.loop = event.ErrorType == "reply_loop"
 				observer.empty = event.ErrorType == "empty_response"
-				if observer.parser.generationCtx != nil {
+				if observer.parser.generationCtx != nil && observer.parser.generationCtx.Err() == nil {
 					streamwatch.StreamError(observer.parser.generationCtx, event.ErrorStatus)
 				}
 			}
@@ -734,19 +745,28 @@ func (observer *streamUsageObserver) consume(frame []byte) {
 	}
 }
 
-func nextSSEBoundary(data []byte) (int, int) {
-	lf := bytes.Index(data, []byte("\n\n"))
-	crlf := bytes.Index(data, []byte("\r\n\r\n"))
-	if lf < 0 {
-		if crlf < 0 {
-			return -1, 0
+// SSEScan tracks the unfinished frame. Consume through each returned delimiter.
+type SSEScan int
+
+func (scan *SSEScan) Next(data []byte) (int, int) {
+	for pos := int(*scan); pos < len(data); {
+		i := bytes.IndexByte(data[pos:], '\n')
+		if i < 0 {
+			break
 		}
-		return crlf, 4
+		i += pos
+		if i+1 < len(data) && data[i+1] == '\n' {
+			*scan = 0
+			return i, 2
+		}
+		if i > 0 && data[i-1] == '\r' && i+2 < len(data) && data[i+1] == '\r' && data[i+2] == '\n' {
+			*scan = 0
+			return i - 1, 4
+		}
+		pos = i + 1
 	}
-	if crlf >= 0 && crlf < lf {
-		return crlf, 4
-	}
-	return lf, 2
+	*scan = SSEScan(max(0, len(data)-3))
+	return -1, 0
 }
 
 func readSSE(reader io.Reader, handler func(eventName, data string) error) error {

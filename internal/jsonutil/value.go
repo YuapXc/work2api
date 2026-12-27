@@ -21,7 +21,7 @@ func ParseJSONOrString(value string) any {
 		return map[string]any{}
 	}
 	var decoded any
-	if json.Unmarshal([]byte(value), &decoded) == nil {
+	if UnmarshalPayload([]byte(value), &decoded) == nil {
 		return decoded
 	}
 	return value
@@ -51,7 +51,7 @@ func CloneMap(input map[string]any) map[string]any {
 	}
 	data, _ := json.Marshal(input)
 	var output map[string]any
-	_ = json.Unmarshal(data, &output)
+	_ = UnmarshalPayload(data, &output)
 	return output
 }
 
@@ -87,7 +87,7 @@ func cloneJSONTree(value any) (any, bool) {
 		return out, true
 	case float64:
 		return v, !math.IsNaN(v) && !math.IsInf(v, 0)
-	case nil, string, bool:
+	case nil, string, bool, json.Number:
 		return v, true
 	default:
 		return nil, false
