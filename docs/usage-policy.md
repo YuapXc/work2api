@@ -23,7 +23,7 @@
 
 ## 来源与许可
 
-Trae 引用代码的来源和 MIT 许可见 [NOTICE](../internal/trae/NOTICE.md) 与 [LICENSE](../internal/trae/LICENSE)。本声明不修改第三方代码已有的许可条件。
+Trae 引用代码的来源与许可见 [NOTICE](../internal/trae/NOTICE.md)、[MIT](../internal/trae/LICENSE) 和 [Apache-2.0](../internal/trae/Apache-2.0.txt)。本声明不修改第三方代码已有的许可条件。
 
 其他参考项目包括 [Workbuddy2API](https://github.com/Joy4Fire/Workbuddy2API)、[qoder2api](https://github.com/Zhengyuuuui/qoder2api)、[opencode2api](https://github.com/jasonxu114514/opencode2api)、[buddy-proxy](https://github.com/jsongo/buddy-proxy) 和 [magpie-community/plugins](https://github.com/magpie-community/plugins)。
 

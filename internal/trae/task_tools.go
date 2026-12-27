@@ -83,9 +83,11 @@ func taskContent(content any, current bool, images *[]string) (string, bool) {
 }
 
 func taskPrompt(body map[string]any) (string, string, taskTools) {
-	return agentPrompt(body, nil)
+	blocks, system, tools := agentPromptParts(body, nil)
+	return strings.Join(blocks, "\n\n"), strings.Join(system, "\n\n"), tools
 }
-func agentPrompt(body map[string]any, images *[]string) (string, string, taskTools) {
+
+func agentPromptParts(body map[string]any, images *[]string) ([]string, []string, taskTools) {
 	messages := taskList(body["messages"])
 	end := len(messages)
 	for end > 0 && asBillingMap(messages[end-1])["role"] == "assistant" {
@@ -103,13 +105,14 @@ func agentPrompt(body map[string]any, images *[]string) (string, string, taskToo
 	for userFrom > 0 && asBillingMap(messages[userFrom-1])["role"] == "user" {
 		userFrom--
 	}
-	var blocks, system []string
+	blocks := make([]string, 0, len(messages)+1)
+	var system []string
 	names := map[string]string{}
 	for i, item := range messages {
 		m := asBillingMap(item)
 		t, ok := taskContent(m["content"], i >= turn || i >= userFrom && i < userEnd, images)
 		if !ok {
-			return "", "", nil
+			return nil, nil, nil
 		}
 		switch role := text(m["role"]); role {
 		case "system", "developer":
@@ -147,7 +150,7 @@ func agentPrompt(body map[string]any, images *[]string) (string, string, taskToo
 		}
 	}
 	if len(blocks) == 0 {
-		return "", "", nil
+		return nil, nil, nil
 	}
 	var tools taskTools
 
@@ -165,10 +168,10 @@ func agentPrompt(body map[string]any, images *[]string) (string, string, taskToo
 		}
 	}
 
-	return strings.Join(blocks, "\n\n"), strings.Join(system, "\n\n"), tools
+	return blocks, system, tools
 }
 
-func (tools taskTools) wire() ([]any, map[string][]string) {
+func (tools taskTools) wire(v5 bool) ([]any, map[string][]string) {
 	list := []any{}
 	names := map[string][]string{}
 	if len(tools) == 0 {
@@ -181,10 +184,20 @@ func (tools taskTools) wire() ([]any, map[string][]string) {
 		if schema == "" {
 			schema = `{"type":"object","properties":{}}`
 		}
-		entries = append(entries, map[string]string{"name": name, "full_label": tools.label(name), "description": text(fn["description"]), "input_schema": schema})
+		entry := map[string]any{"name": name, "description": text(fn["description"]), "input_schema": schema}
+		if v5 {
+			entry["label"], entry["full_label"] = nil, name
+		} else {
+			entry["full_label"] = tools.label(name)
+		}
+		entries = append(entries, entry)
 		names["client"] = append(names["client"], name)
 	}
-	return append(list, map[string]any{"server_name": "client", "defer_loading_server_name": "client", "tools": entries}), names
+	server := map[string]any{"server_name": "client", "defer_loading_server_name": "client", "tools": entries}
+	if v5 {
+		server["server_label"], server["description"] = nil, nil
+	}
+	return append(list, server), names
 }
 
 var taskSeparators = regexp.MustCompile(`[\s_.-]+`)

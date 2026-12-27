@@ -7,6 +7,29 @@ import (
 	"strings"
 )
 
+// Adapted from magpie-community/plugins and Trae-mouth; see NOTICE.md.
+func v5ToolRule(first map[string]any) string {
+	encodedName, _ := json.Marshal(text(first["name"]))
+	name := string(encodedName)
+	params := "{...}"
+	var key string
+	for property := range asBillingMap(asBillingMap(first["parameters"])["properties"]) {
+		if key == "" || property < key {
+			key = property
+		}
+	}
+	if key != "" {
+		encodedKey, _ := json.Marshal(key)
+		params = "{" + string(encodedKey) + `:"..."}`
+	}
+	return `[Tool use in this session]
+The tools of this session are loaded on demand: to use any tool you call ToolSearch first and then DeferExecuteTool, in exactly this form:
+1. ToolSearch({"tool_names":["<ToolName>"]})
+2. DeferExecuteTool({"toolName":"<ToolName>","params":{<arguments of the tool>}})
+Example: for the tool named ` + text(first["name"]) + `, call ToolSearch({"tool_names":[` + name + `]}) and then DeferExecuteTool({"toolName":` + name + `,"params":` + params + `}).
+Every tool call goes through ToolSearch first and then DeferExecuteTool, even when the conversation above shows earlier tool calls in another form. Never write a tool call as plain text, and never end your turn with only a description of what you intend to do. If the task needs a tool, finish this turn with the DeferExecuteTool call.`
+}
+
 func (c *v5Call) arguments() (map[string]any, error) {
 	if len(c.pieces) == 0 {
 		return map[string]any{}, nil

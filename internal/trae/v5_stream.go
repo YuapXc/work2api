@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -27,6 +28,8 @@ type v5Turn struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
 	client       *http.Client
+	url          string
+	messageID    string
 	identity     *auth.Auth
 	continuation map[string]any
 	tools        taskTools
@@ -42,8 +45,14 @@ type v5Turn struct {
 	usage        map[string]any
 	pending      []*upstream.SOLOEvent
 	output       bool
+	reasoned     bool
+	refused      string
 	continued    bool
 	historySeen  map[string]bool
+}
+
+func (v *v5Turn) canReplay() bool {
+	return v.usage == nil && !v.continued && !v.output && !v.reasoned && len(v.order) == 0
 }
 
 func (v *v5Turn) closeBody() {
@@ -59,7 +68,7 @@ func (v *v5Turn) closeBody() {
 
 func (v *v5Turn) open(payload map[string]any) (int, http.Header, []byte, error) {
 	v.closeBody()
-	req, err := agentRequest(v.identity, v5URL, payload, time.Now())
+	req, err := agentRequest(v.identity, v.url, payload, time.Now())
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -86,8 +95,12 @@ func (v *v5Turn) open(payload map[string]any) (int, http.Header, []byte, error) 
 	v.reader.v5 = v
 	v.calls = map[string]*v5Call{}
 	v.order = nil
+	v.refused = ""
 	return resp.StatusCode, resp.Header, nil, nil
 }
+
+var v5ToolRefusal = regexp.MustCompile("(?i)not available in given tool list")
+var v5StatusName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,40}$`)
 
 func (v *v5Turn) parse(name, data string) (*upstream.SOLOEvent, error) {
 	e := &upstream.SOLOEvent{}
@@ -119,7 +132,13 @@ func (v *v5Turn) parse(name, data string) (*upstream.SOLOEvent, error) {
 			v.contextID = text(d["context_id"])
 		}
 	case "history":
-		if id := text(asBillingMap(d["history"])["history_id"]); id != "" && !v.historySeen[id] {
+		history := asBillingMap(d["history"])
+		src := strings.TrimSpace(text(history["source"]))
+		if len(v.tools) != 0 && v.refused == "" && src != "" && history["messages"] != nil &&
+			v5ToolRefusal.MatchString(data) && v5ToolRefusal.MatchString(taskJSON(history["messages"])) {
+			v.refused = src
+		}
+		if id := text(history["history_id"]); id != "" && !v.historySeen[id] {
 			if v.historySeen == nil {
 				v.historySeen = map[string]bool{}
 			}
@@ -151,9 +170,10 @@ func (v *v5Turn) parse(name, data string) (*upstream.SOLOEvent, error) {
 			e.Event = "output"
 			if name == "reasoning_delta" {
 				e.Reasoning = delta
+				v.reasoned = true
 			} else {
 				e.Response = delta
-				v.output = true
+				v.output = v.output || strings.TrimSpace(delta) != ""
 			}
 		}
 	case "token_usage":
@@ -211,7 +231,12 @@ func (v *v5Turn) parse(name, data string) (*upstream.SOLOEvent, error) {
 			e.FinishReason = "tool_calls"
 		}
 		if status := text(d["status"]); status != "" && status != "completed" && e.FinishReason != "length" && e.FinishReason != "content_filter" {
-			return nil, io.ErrUnexpectedEOF
+			if !v5StatusName.MatchString(status) {
+				status = "unknown"
+			}
+			err := provider.NewAPIError(502, "Trae v5 本轮终止，状态："+status, "upstream_error")
+			err.Body["error"].(map[string]any)["code"] = "V5_" + strings.ToUpper(status)
+			return nil, err
 		}
 	}
 	return e, nil
@@ -307,19 +332,22 @@ func (v *v5Turn) complete(finish string) error {
 		if v.contextID == "" {
 			return errors.New("Trae 工具查询缺少上下文")
 		}
-		next := v.continuation
-		next["context_id"], next["history_id_list"] = v.contextID, v.history
-		next["input"] = map[string]any{"tool_results": map[string]any{"results": searches, "materials": map[string]any{"goal": map[string]int{"reason": 4}, "session_initial_items": nil}}}
-		v.continued = true
-		status, _, raw, err := v.open(next)
-		delete(next, "input")
-		if err != nil {
-			return err
+		return v.resume(map[string]any{"tool_results": map[string]any{"results": searches, "materials": map[string]any{"goal": map[string]int{"reason": 4}, "session_initial_items": nil}}})
+	}
+	if len(calls) == 0 && v.contextID != "" && (finish == "stop" || finish == "tool_calls") {
+		if finish == "tool_calls" && len(v.order) > 0 {
+			return errors.New("Trae 返回了未声明或不完整的工具调用")
 		}
-		if raw != nil || status/100 != 2 {
-			return rejectionError(upstream.Classify(status, string(raw)), status, upstream.BusinessCode(raw))
+		if len(v.tools) > 0 && (finish == "tool_calls" || v.refused != "" && !v.output) {
+			if fn := v.tools.find(v.refused, false); fn != nil {
+				name, _ := json.Marshal(fn["name"])
+				return v.followUp(fmt.Sprintf(`Your previous turn called the tool %s directly by its bare name and the call was refused. Every tool call in this session goes through ToolSearch first and then DeferExecuteTool. Make the call now in exactly that form: ToolSearch({"tool_names":[%s]}) and then DeferExecuteTool({"toolName":%s,"params":{<arguments of the tool>}}).`, fn["name"], name, name))
+			}
+			return v.followUp(`Your previous turn ended as a tool call turn without a tool call being made. Every tool call in this session goes through ToolSearch first and then DeferExecuteTool. If the task needs a tool, make the call now in exactly that form: ToolSearch({"tool_names":["<ToolName>"]}) and then DeferExecuteTool({"toolName":"<ToolName>","params":{<arguments of the tool>}}).`)
 		}
-		return nil
+		if finish == "stop" && !v.output && v.reasoned {
+			return v.followUp("Your previous reply ended after reasoning only, before you wrote any answer or made any tool call. Do not start your reasoning over: keep it short and write the answer or make the tool call directly now.")
+		}
 	}
 	if len(calls) > 0 {
 		raw, err := json.Marshal(calls)
@@ -339,5 +367,24 @@ func (v *v5Turn) complete(finish string) error {
 		v.pending = append(v.pending, &upstream.SOLOEvent{Event: "token_usage", Usage: v.usage})
 	}
 	v.pending = append(v.pending, &upstream.SOLOEvent{Event: "done", FinishReason: finish})
+	return nil
+}
+
+func (v *v5Turn) followUp(message string) error {
+	return v.resume(map[string]any{"user_message": map[string]any{"messages": []any{map[string]string{"type": "text", "text_content": message}}}})
+}
+
+func (v *v5Turn) resume(input map[string]any) error {
+	next := v.continuation
+	next["context_id"], next["history_id_list"], next["input"] = v.contextID, v.history, input
+	v.continued = true
+	status, _, raw, err := v.open(next)
+	delete(next, "input")
+	if err != nil {
+		return err
+	}
+	if raw != nil || status/100 != 2 {
+		return rejectionError(upstream.Classify(status, string(raw)), status, upstream.BusinessCode(raw))
+	}
 	return nil
 }

@@ -2799,6 +2799,13 @@ func TestTraeContext4026UsesAnotherAccountWithoutGlobalCooldown(t *testing.T) {
 	if calls.Load() != 3 {
 		t.Fatal("unexpected send budget", calls.Load())
 	}
+	calls.Store(0)
+	ctx := provider.WithInvocation(t.Context(), provider.Invocation{RouteFallback: true})
+	_, err := r.Serve(ctx, taskInput("m", false))
+	var api *provider.APIError
+	if calls.Load() != 1 || !errors.As(err, &api) || asBillingMap(api.Body["error"])["type"] != "context_length_exceeded" {
+		t.Fatal("route did not receive initial context refusal", calls.Load(), err)
+	}
 	for _, a := range r.accounts {
 		if !a.Cooldown.IsZero() || a.Failures != 0 || len(a.ModelCooldowns) > 0 {
 			t.Fatal("shorter requests poisoned by a context refusal")

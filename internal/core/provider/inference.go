@@ -50,6 +50,7 @@ type QueueDiagnostics struct {
 type UsageReport struct {
 	Queue                *QueueDiagnostics
 	Recorded             bool // runtime emitted attempt and final records through the shared logger
+	NoRouteReplay        bool // upstream already consumed or continued this turn
 	TokensKnown          *bool
 	AccountUID           string
 	InputTokens          int

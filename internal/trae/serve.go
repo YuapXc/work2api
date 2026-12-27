@@ -188,7 +188,11 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 	if explicit != "" {
 		session = provider.ScopedSessionID(req.Caller, req.Headers, "trae", model, explicit)
 	}
-	settledUsage := r.settledUsageEnabled() && !provider.CurrentInvocation(ctx).Diagnostic
+	invocation := provider.CurrentInvocation(ctx)
+	settledUsage := r.settledUsageEnabled() && !invocation.Diagnostic
+	retryAccount := func(kind upstream.ErrKind) bool {
+		return retryable(kind) && (kind != upstream.ErrContextWindow || !invocation.RouteFallback)
+	}
 	wireSession := ""
 	if settledUsage {
 		wireSession = conversationID(session)
@@ -294,18 +298,12 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			}
 			return report, err
 		}
-		useV5 := v5Eligible(identity, identityInfo)
-		if !useV5 {
-			err = provider.CheckDispatch(ctx, ref, "trae/"+model)
-		} else if image {
-			err = provider.CurrentInvocation(ctx).ValidateDispatch(ctx, ref, "trae/"+model)
-		}
-		if err != nil {
-			return report, err
-		}
 		if ent := identityInfo.Enterprise; consoleRoute && ent != nil && ent.Direct != nil && ent.ModelName != "" {
 			key := ref.LocalID + ":" + identity.Variant + ":" + identityModel
 			if r.directAllowed(key, ent.Direct) {
+				if err := provider.CheckDispatch(ctx, ref, "trae/"+model); err != nil {
+					return report, err
+				}
 				if err := encodeChat(); err != nil {
 					return report, err
 				}
@@ -328,10 +326,16 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 					return report, provider.NewAPIError(502, "Trae 专用端点调用失败，已达本次尝试上限", "upstream_error")
 				}
 				attempt++
-				if err = provider.CheckDispatch(ctx, ref, "trae/"+model); err != nil {
-					return report, err
-				}
 			}
+		}
+		useV5 := v5Eligible(identity, identityInfo)
+		if !useV5 {
+			err = provider.CheckDispatch(ctx, ref, "trae/"+model)
+		} else if image {
+			err = invocation.ValidateDispatch(ctx, ref, "trae/"+model)
+		}
+		if err != nil {
+			return report, err
 		}
 		report.EffectiveLimits = nil
 		report.UpstreamRoute = "consumer"
@@ -344,6 +348,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 		}
 		report.UpstreamFinishReason = ""
 		var settlement *settlementLease
+		billSession := wireSession
 		if settledUsage && !consoleRoute && !useV5 {
 			settlement = r.beginSettlement(ref.LocalID + "\x00" + identity.Variant + "\x00" + wireSession)
 			defer settlement.close()
@@ -362,7 +367,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			// Cancellation closes both sides and the HTTP body; no detached reader
 			// survives the downstream consumer or service shutdown.
 			pipeReader, pipeWriter := io.Pipe()
-			if settlement != nil && !consoleRoute && events.v5 == nil {
+			if settlement != nil && !consoleRoute {
 				clientStream, _ := req.Payload["stream"].(bool)
 				events.settle = func(usage map[string]any) {
 					if clientStream {
@@ -374,7 +379,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 							}
 						}()
 					}
-					report.Credits = settlement.settle(ctx, identity, wireSession, usage)
+					report.Credits = settlement.settle(ctx, identity, billSession, usage)
 				}
 			}
 			streaming, _ := req.Payload["stream"].(bool)
@@ -445,17 +450,31 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 		}
 		if useV5 {
 			report.UpstreamRoute = "agent_v5"
+			if consoleRoute {
+				report.UpstreamRoute, report.UpstreamModel = "enterprise", identityInfo.ConfigName
+			}
 			report.EffectiveLimits = map[string]int{}
 			asked := r.rateAsked(ref.LocalID, identity)
 			turn, first, fail, openErr := r.startV5(ctx, identity, identityInfo, body, ref, model, &attempt)
+			if fail != nil {
+				report.NoRouteReplay = !fail.canReplay
+			}
 			if openErr != nil {
 				return report, openErr
 			}
 			if turn != nil {
 				defer turn.closeBody()
+				report.NoRouteReplay = true
+				if settledUsage && !consoleRoute && turn.messageID != "" {
+					billSession = turn.messageID
+					settlement = &settlementLease{r: r, fresh: true}
+				}
 				return deliver(turn, &eventReader{v5: turn}, first, nil)
 			}
 			if fail != nil {
+				if consoleRoute && fail.code == 4245 && fail.canReplay && attempt < 2 && ctx.Err() == nil && r.fallbackEnterprise(ctx, ref.LocalID, identity) {
+					return report, provider.NewAPIError(403, "Trae 企业控制台不可用，已切换到个人网关，请重新选择可用模型", "model_unavailable")
+				}
 				if fail.canReplay && fail.kind == upstream.ErrSessionDead && !refreshed[identity] && identity.RefreshTokenValue() != "" && attempt < 2 {
 					refreshed[identity] = true
 					if r.forceRefresh(ctx, ref.LocalID, identity) == nil {
@@ -471,7 +490,9 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				return returnRejection()
 			}
 			report.UpstreamRoute = "consumer"
-			if settledUsage {
+			if consoleRoute {
+				report.UpstreamRoute = "enterprise"
+			} else if settledUsage {
 				settlement = r.beginSettlement(ref.LocalID + "\x00" + identity.Variant + "\x00" + wireSession)
 				defer settlement.close()
 			}
@@ -556,7 +577,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				log.Printf("trae rejection stage=http model=%q status=%d kind=%s code=%d", model, status, kind, upstream.BusinessCode(errorBody))
 				lastRejection, lastRetryDelay = r.classifyRejection(ref.LocalID, kind, status, upstream.BusinessCode(errorBody), asked, headers, upstream.RejectionHint(errorBody))
 				r.coolRejection(ref.LocalID, model, identity, kind, lastRetryDelay)
-				if retryable(kind) && attempt < 2 {
+				if retryAccount(kind) && attempt < 2 {
 					continue
 				}
 				return returnRejection()
@@ -600,13 +621,14 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			}
 			var rejection *upstream.SOLOStreamError
 			if errors.As(err, &rejection) {
-				if rejection.Code == 4245 && identity.UsesEnterpriseConsole() && attempt < 2 && ctx.Err() == nil && r.fallbackEnterprise(ctx, ref.LocalID, identity) {
+				report.NoRouteReplay = initialUsage != nil
+				if !report.NoRouteReplay && rejection.Code == 4245 && identity.UsesEnterpriseConsole() && attempt < 2 && ctx.Err() == nil && r.fallbackEnterprise(ctx, ref.LocalID, identity) {
 					watch.Close()
 					delete(tried, ref.LocalID)
 					continue
 				}
 				kind := rejection.Kind()
-				if kind == upstream.ErrSoftRate && rejection.Code == 4011 {
+				if !report.NoRouteReplay && kind == upstream.ErrSoftRate && rejection.Code == 4011 {
 					watch.Close()
 					task.preferred = false
 					if out, err, done := tryTask(); done {
@@ -616,7 +638,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				log.Printf("trae rejection stage=first_event model=%q kind=%s code=%d", model, kind, rejection.Code)
 				lastRejection, lastRetryDelay = r.classifyRejection(ref.LocalID, kind, 0, rejection.Code, asked, headers, rejection.ExtraHint)
 				r.coolRejection(ref.LocalID, model, identity, kind, lastRetryDelay)
-				if retryable(kind) && attempt < 2 {
+				if !report.NoRouteReplay && retryAccount(kind) && attempt < 2 {
 					continue
 				}
 				return returnRejection()
@@ -816,6 +838,9 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 				return err
 			}
 			if events.settle != nil {
+				if settlementUsage == nil {
+					settlementUsage = map[string]any{}
+				}
 				events.settle(settlementUsage)
 				if err := emit(map[string]any{}, nil, settlementUsage); err != nil {
 					return err

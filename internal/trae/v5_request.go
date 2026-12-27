@@ -17,7 +17,8 @@ import (
 )
 
 const agentHost = "https://api5-normal.mchost.guru"
-const v5URL = agentHost + "/api/agent/v5/generate"
+const v5Path = "/api/agent/v5/generate"
+const v5URL = agentHost + v5Path
 
 //go:embed v5_template.json
 var v5Template []byte
@@ -29,17 +30,27 @@ var v5Defaults = sync.OnceValues(func() (map[string]any, error) {
 })
 
 func v5Eligible(a *auth.Auth, m upstream.ModelInfo) bool {
-	return (a.Variant == "cn" || a.Variant == "solo") && a.EnterpriseID == "" && !a.EnterpriseConsole && m.Enterprise == nil && m.ConfigName != ""
+	if a.Variant != "cn" && a.Variant != "solo" || m.ConfigName == "" {
+		return false
+	}
+	if m.Enterprise != nil {
+		return m.ConsoleRoute && a.UsesEnterpriseConsole()
+	}
+	return a.EnterpriseID == "" && !a.EnterpriseConsole
 }
 
 func v5Body(a *auth.Auth, info upstream.ModelInfo, body map[string]any, images *[]string) (map[string]any, taskTools, error) {
-	prompt, system, tools := agentPrompt(body, images)
-	if prompt == "" {
+	blocks, system, tools := agentPromptParts(body, images)
+	if len(blocks) == 0 {
 		return nil, nil, provider.NewAPIError(400, "当前消息无法转换为 Trae 请求", "invalid_request_error")
 	}
-	if system != "" {
-		prompt = system + "\n\n" + prompt
+	if len(tools) > 0 {
+		blocks = append(blocks, v5ToolRule(tools[0]))
 	}
+	if len(system) > 0 {
+		blocks = append(system, blocks...)
+	}
+	prompt := strings.Join(blocks, "\n\n")
 	defaults, err := v5Defaults()
 	if err != nil {
 		return nil, nil, err
@@ -50,7 +61,9 @@ func v5Body(a *auth.Auth, info upstream.ModelInfo, body map[string]any, images *
 	run := asBillingMap(payload["run_context"])
 	agent := asBillingMap(run["agent"])
 	model := info.ConfigName
-	if model == "Doubao_1_6" || model == "doubao-for-auto" {
+	if ent := info.Enterprise; ent != nil {
+		agent["config_source"], agent["is_custom_model"], agent["provider"] = 2, true, ent.Provider
+	} else if model == "Doubao_1_6" || model == "doubao-for-auto" {
 		model = "Doubao-Seed-Code"
 	}
 	agent["model_name"], agent["config_name"] = model, model
@@ -80,14 +93,7 @@ func v5Body(a *auth.Auth, info upstream.ModelInfo, body map[string]any, images *
 	if len(tools) > 0 {
 		cap := asBillingMap(run["capabilities"])
 		cap["available_tool_list"] = []string{"ToolSearch", "DeferExecuteTool"}
-		list, names := tools.wire()
-		server := asBillingMap(list[0])
-		server["server_label"], server["description"] = nil, nil
-		for _, item := range taskList(server["tools"]) {
-			entry := item.(map[string]string)
-			entry["full_label"] = entry["name"]
-		}
-		cap["mcp_tools"], cap["mcp_tool_names"] = list, names
+		cap["mcp_tools"], cap["mcp_tool_names"] = tools.wire(true)
 	}
 	return payload, tools, nil
 }

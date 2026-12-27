@@ -28,6 +28,7 @@ type settlementFlight struct {
 }
 type settlementLease struct {
 	r      *Runtime
+	fresh  bool
 	key    string
 	state  *settlementFlight
 	before settlementEntry
@@ -226,7 +227,7 @@ func (l *settlementLease) settle(ctx context.Context, a *auth.Auth, session stri
 		}
 		if next != nil {
 			record = next
-			if l.before.version == 0 && !own(*next) || settlementTotal(*next) < settlementTotal(baseline) {
+			if !l.fresh && (l.before.version == 0 && !own(*next) || settlementTotal(*next) < settlementTotal(baseline)) {
 				break
 			}
 			if increased(next.cache, baseline.cache) || increased(next.credits, baseline.credits) {
@@ -246,6 +247,17 @@ func (l *settlementLease) settle(ctx context.Context, a *auth.Auth, session stri
 	}
 	if record == nil || parent.Err() != nil {
 		return nil
+	}
+	if l.fresh {
+		if !complete {
+			return nil
+		}
+		// A v5 bill combines all rounds; the client sees only the first prompt.
+		if record.cache != nil && asked != nil && *asked > 0 && record.input != nil && *record.input > *asked {
+			cache := math.Round(*record.cache * *asked / *record.input)
+			record.cache = &cache
+		}
+		return applySettlement(*record, asked, usage)
 	}
 	if !complete && l.before.version > 0 && settlementTotal(*record) >= settlementTotal(baseline) {
 		return nil
@@ -282,8 +294,12 @@ func (l *settlementLease) settle(ctx context.Context, a *auth.Auth, session stri
 	if l.state.overlap || !own(share) {
 		return nil
 	}
+	return applySettlement(share, asked, usage)
+}
+
+func applySettlement(share settledRecord, asked *float64, usage map[string]any) *float64 {
 	streamCache := billingField(asBillingMap(usage["prompt_tokens_details"]), "cached_tokens")
-	if share.cache != nil && math.Trunc(*share.cache) == *share.cache && (streamCache == nil || *streamCache == 0) {
+	if asked != nil && *asked > 0 && share.cache != nil && math.Trunc(*share.cache) == *share.cache && (streamCache == nil || *streamCache == 0) && number(usage["cache_read_input_tokens"]) == 0 {
 		details := map[string]any{}
 		for k, v := range asBillingMap(usage["prompt_tokens_details"]) {
 			details[k] = v

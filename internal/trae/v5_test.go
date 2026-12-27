@@ -3,6 +3,7 @@ package trae
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -179,6 +180,215 @@ func TestV5ToolDiscovery(t *testing.T) {
 	}
 }
 
+func TestV5RecoveryBoundaries(t *testing.T) {
+	const ctxEvent = "event: context_config\ndata: {\"context_id\":\"ctx\"}\n\nevent: history\ndata: {\"history\":{\"history_id\":\"h\"}}\n\n"
+	const reason = "event: reasoning_delta\ndata: {\"delta\":\"thought\"}\n\n"
+	const answer = "event: output_text_delta\ndata: {\"delta\":\"answer\"}\n\n"
+	const refused = "event: history\ndata: " + `{"history":{"history_id":"h2","source":"lookup","messages":[{"content":"Tool's name lookup is not available in given tool list"}]}}` + "\n\n"
+	const usage = "event: token_usage\ndata: {\"prompt_tokens\":100,\"completion_tokens\":2}\n\n"
+	const done = "event: request_completion\ndata: {\"status\":\"completed\"}\n\n"
+	const missing = "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"tool_calls\"}\n\n"
+	for _, tc := range []struct {
+		name, initial string
+		tools         bool
+		sends         int32
+		success       bool
+	}{
+		{"thought", ctxEvent + reason + usage + done, false, 2, true},
+		{"tool-refused", ctxEvent + refused + usage + done, true, 2, true},
+		{"tool-missing", ctxEvent + usage + missing, true, 2, true},
+		{"answered", ctxEvent + refused + answer + usage + done, true, 1, true},
+		{"refused-after-preface", ctxEvent + refused + "event: output_text_delta\ndata: {\"delta\":\"checking\"}\n\n" + usage + missing, true, 2, true},
+		{"empty", ctxEvent + done, false, 1, false},
+		{"no-context", reason + done, false, 1, false},
+		{"no-tools", ctxEvent + refused + missing, false, 1, false},
+		{"budget", ctxEvent + reason + done, false, 3, false},
+		{"revoked", ctxEvent + reason + done, false, 1, false},
+		{"aborted", ctxEvent + "event: request_completion\ndata: {\"status\":\"aborted\"}\n\n", false, 1, false},
+		{"consumed", ctxEvent + usage + "event: error\ndata: {\"code\":4026}\n\n", false, 1, false},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%t", tc.name, stream), func(t *testing.T) {
+				var calls atomic.Int32
+				r, _ := v5Fixture(t, func(w http.ResponseWriter, q *http.Request) {
+					if calls.Add(1) == 1 || tc.name == "budget" {
+						io.WriteString(w, tc.initial)
+						return
+					}
+					io.WriteString(w, answer+usage+done)
+				})
+				ctx := t.Context()
+				if tc.name == "revoked" {
+					ctx = provider.WithInvocation(ctx, provider.Invocation{Check: func(context.Context, provider.AccountRef, string) error {
+						if calls.Load() > 0 {
+							return provider.ErrMaintenancePaused
+						}
+						return nil
+					}})
+				}
+				req := taskInput("m", stream)
+				if tc.tools {
+					req.Payload["tools"] = []any{map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}}}
+				}
+				report, err := r.Serve(ctx, req)
+				if calls.Load() != tc.sends || (err == nil) != tc.success {
+					t.Fatal(calls.Load(), err)
+				}
+				if tc.name == "consumed" && !report.NoRouteReplay {
+					t.Fatal("usage lost before refusal")
+				}
+				if tc.name == "refused-after-preface" && strings.Count(req.Writer.(*httptest.ResponseRecorder).Body.String(), "checking") != 1 {
+					t.Fatal("preface dropped or replayed")
+				}
+				if tc.name == "aborted" {
+					var api *provider.APIError
+					if !errors.As(err, &api) || asBillingMap(api.Body["error"])["code"] != "V5_ABORTED" {
+						t.Fatal(err)
+					}
+				}
+				if tc.success && (strings.Count(req.Writer.(*httptest.ResponseRecorder).Body.String(), "answer") != 1 || report.InputTokens != 100 || report.OutputTokens != int(tc.sends)*2) {
+					t.Fatal(report, req.Writer)
+				}
+			})
+		}
+	}
+}
+
+func TestV5FreshSettlement(t *testing.T) {
+	for _, mode := range []string{"stream", "body", "off", "diagnostic", "denied"} {
+		t.Run(mode, func(t *testing.T) {
+			var polls atomic.Int32
+			var session atomic.Value
+			r, _ := v5Fixture(t, func(w http.ResponseWriter, q *http.Request) {
+				if q.URL.Path == v5Path {
+					io.WriteString(w, "event: output_text_delta\ndata: {\"delta\":\"OK\"}\n\nevent: token_usage\ndata: {\"prompt_tokens\":100,\"completion_tokens\":10,\"cache_read_input_tokens\":0}\n\nevent: request_completion\ndata: {\"status\":\"completed\"}\n\n")
+					return
+				}
+				if q.URL.Path != "/api/v1/commercial/get_session_usage" {
+					t.Error(q.URL.Path)
+				}
+				var body map[string]string
+				if json.NewDecoder(q.Body).Decode(&body) != nil || len(body["session_id"]) != 24 || session.Load() != nil && session.Load() != body["session_id"] {
+					t.Error("wrong billing session")
+				}
+				session.Store(body["session_id"])
+				n := polls.Add(1)
+				if mode == "denied" {
+					w.WriteHeader(403)
+				} else if n == 1 {
+					io.WriteString(w, `{"extra_info":{"input_token":220}}`)
+				} else {
+					io.WriteString(w, `{"credits_float":0.125,"extra_info":{"input_token":220,"output_token":10,"cache_read_token":132}}`)
+				}
+			})
+			if mode != "off" {
+				if err := r.db.SaveSettings(map[string]string{"trae_settled_usage": "1"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := provider.WithInvocation(t.Context(), provider.Invocation{Diagnostic: mode == "diagnostic"})
+			req := taskInput("m", mode == "stream")
+			report, err := r.Serve(ctx, req)
+			reply := req.Writer.(*httptest.ResponseRecorder).Body.String()
+			if err != nil || !strings.Contains(reply, "OK") || len(r.settlements) != 0 || len(r.settlementFlights) != 0 {
+				t.Fatal(err, reply)
+			}
+			if mode == "body" || mode == "stream" {
+				if polls.Load() != 2 || report.Credits == nil || *report.Credits != .125 || report.CachedTokens == nil || *report.CachedTokens != 60 || !strings.Contains(reply, `"cached_tokens":60`) {
+					t.Fatal(polls.Load(), report, reply)
+				}
+			} else if report.Credits != nil || polls.Load() != map[string]int32{"denied": 1}[mode] {
+				t.Fatal("unexpected settlement", polls.Load(), report.Credits)
+			}
+		})
+	}
+}
+
+func TestV5EnterpriseConsole(t *testing.T) {
+	for _, mode := range []string{"native", "direct-rejected", "v5-absent", "4245", "late-4245"} {
+		t.Run(mode, func(t *testing.T) {
+			var sends, direct atomic.Int32
+			r, state := v5Fixture(t, func(w http.ResponseWriter, q *http.Request) {
+				switch q.URL.Path {
+				case "/v1/chat/completions":
+					if q.Host != "direct.example" || q.Header.Get("Authorization") != "Bearer direct-secret" || q.Header.Get("X-Ide-Token") != "" {
+						t.Error("direct credential scope")
+					}
+					direct.Add(1)
+					w.WriteHeader(403)
+				case v5Path:
+					n := sends.Add(1)
+					if q.Host != "console.enterprise.trae.cn" || q.Header.Get("X-Ide-Token") != "fixture" {
+						t.Error("wrong console host or credential")
+					}
+					switch mode {
+					case "4245", "late-4245":
+						if mode == "late-4245" {
+							io.WriteString(w, "event: output_text_delta\ndata: {\"delta\":\"partial\"}\n\n")
+						}
+						io.WriteString(w, "event: error\ndata: {\"code\":4245}\n\n")
+					case "v5-absent":
+						w.WriteHeader(404)
+					default:
+						if n == 1 {
+							io.WriteString(w, "event: context_config\ndata: {\"context_id\":\"ctx\"}\n\nevent: reasoning_delta\ndata: {\"delta\":\"thought\"}\n\n")
+						} else {
+							io.WriteString(w, "event: output_text_delta\ndata: {\"delta\":\"OK\"}\n\n")
+						}
+						io.WriteString(w, "event: request_completion\ndata: {\"status\":\"completed\"}\n\n")
+					}
+				case upstream.EpChat:
+					if mode != "v5-absent" || q.Host != "console.enterprise.trae.cn" {
+						t.Error("enterprise model was replayed")
+					}
+					io.WriteString(w, "event: output\ndata: {\"response\":\"OK\"}\n\nevent: done\ndata: {}\n\n")
+				case "/api/v1/commercial/get_session_usage":
+					t.Error("personal billing requested")
+				default:
+					if mode != "4245" {
+						t.Error(q.URL.Path)
+					}
+					io.WriteString(w, `{"config_info_list":[{"config_name":"m","display_config":{"display_name":"M"}}]}`)
+				}
+			})
+			if err := r.db.SaveSettings(map[string]string{"trae_settled_usage": "1"}); err != nil {
+				t.Fatal(err)
+			}
+			state.Auth.EnterpriseConsole = true
+			state.Auth.EnterpriseID = "tenant"
+			info := &state.Catalogs["cn"][0]
+			info.ConfigName, info.ConsoleRoute = "Doubao_1_6", true
+			info.Enterprise = &upstream.EnterpriseModel{Provider: "tenant-provider", ModelName: "physical"}
+			if mode == "direct-rejected" {
+				info.Enterprise.Direct = &upstream.DirectConfig{URL: "https://direct.example/v1/chat/completions", Key: "direct-secret"}
+			}
+			req := taskInput("m", true)
+			payload, _, err := v5Body(state.Auth, *info, req.Payload, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			agent := asBillingMap(asBillingMap(payload["run_context"])["agent"])
+			if agent["config_name"] != "Doubao_1_6" || agent["model_name"] != "Doubao_1_6" || agent["config_source"] != 2 || agent["provider"] != "tenant-provider" || agent["is_custom_model"] != true {
+				t.Fatal(agent)
+			}
+			report, err := r.Serve(t.Context(), req)
+			if strings.HasSuffix(mode, "4245") {
+				if err == nil || state.Auth.UsesEnterpriseConsole() != (mode == "late-4245") || sends.Load() != 1 {
+					t.Fatal(err, sends.Load())
+				}
+				return
+			}
+			want := int32(2)
+			if mode == "v5-absent" {
+				want = 1
+			}
+			if err != nil || sends.Load() != want || (direct.Load() == 1) != (mode == "direct-rejected") || report.UpstreamRoute != "enterprise" || !strings.Contains(req.Writer.(*httptest.ResponseRecorder).Body.String(), "OK") {
+				t.Fatal(err, sends.Load(), direct.Load(), report)
+			}
+		})
+	}
+}
+
 func TestV5IndependentRequests(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 16 {
@@ -198,7 +408,8 @@ func TestV5IndependentRequests(t *testing.T) {
 			agent := asBillingMap(run["agent"])
 			hasTools := len(taskList(asBillingMap(run["capabilities"])["mcp_tools"])) > 0
 			content := taskList(asBillingMap(asBillingMap(p["input"])["user_message"])["messages"])[0].(map[string]string)["text_content"]
-			if agent["config_name"] != model || (agent["mode_type"] == 2) != (i%2 == 0) || hasTools != (i%2 == 0) || content != "User: "+model {
+			if agent["config_name"] != model || (agent["mode_type"] == 2) != (i%2 == 0) || hasTools != (i%2 == 0) ||
+				!strings.HasPrefix(content, "User: "+model) || strings.Contains(content, "ToolSearch") != hasTools || strings.Contains(content, "DeferExecuteTool") != hasTools {
 				t.Error("request state leaked", i)
 			}
 		})

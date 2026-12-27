@@ -26,7 +26,12 @@ func (r *Runtime) startV5(ctx context.Context, identity *auth.Auth, info upstrea
 		return nil, nil, nil, err
 	}
 	active, cancel := context.WithCancel(ctx)
-	v := &v5Turn{ctx: active, cancel: cancel, identity: identity, client: r.client(active).StreamHTTP, tools: tools, history: []string{}}
+	client := r.client(active)
+	v := &v5Turn{ctx: active, cancel: cancel, identity: identity, client: client.StreamHTTP, url: v5URL, tools: tools, history: []string{}}
+	if info.Enterprise != nil {
+		v.url = client.EnterpriseHost + v5Path
+	}
+	v.messageID = payload["turn"].(map[string]string)["user_message_id"]
 	v.continuation = make(map[string]any, 11)
 	for _, key := range []string{"turn_context", "options", "render_state", "turn", "biz_context", "compaction_capabilities", "output_length_recovery_supported", "trustlayer_context"} {
 		v.continuation[key] = payload[key]
@@ -50,7 +55,7 @@ func (r *Runtime) startV5(ctx context.Context, identity *auth.Auth, info upstrea
 		a := r.accounts[ref.LocalID]
 		valid := a != nil && a.Enabled && a.Identities[identity.Variant] == identity
 		r.mu.Unlock()
-		if !valid {
+		if !valid || info.Enterprise != nil && !identity.UsesEnterpriseConsole() {
 			return provider.ErrMaintenancePaused
 		}
 		if sent {
@@ -86,7 +91,7 @@ func (r *Runtime) startV5(ctx context.Context, identity *auth.Auth, info upstrea
 		} else {
 			first, err := v.next()
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, &v5Failure{canReplay: v.canReplay()}, err
 			}
 			if first.Event != "error" {
 				handedOff = true
@@ -95,7 +100,7 @@ func (r *Runtime) startV5(ctx context.Context, identity *auth.Auth, info upstrea
 			refusal.kind = (&upstream.SOLOStreamError{Code: first.ErrorCode, Msg: first.ErrorMessage, PlanPresent: first.PlanPresent}).Kind()
 			refusal.status, refusal.code = 0, first.ErrorCode
 		}
-		refusal.canReplay = v.usage == nil && !v.continued
+		refusal.canReplay = v.canReplay()
 		if refusal.code == 5900000 && refusal.canReplay && agent["function"] == "solo_agent" && info.Function != "" && info.Function != "solo_agent" && *attempt < 2 {
 			v.contextID = ""
 			v.history = v.history[:0]

@@ -87,7 +87,7 @@ func taskRequest(a *auth.Auth, model, conv, effort, prompt, system string, tools
 	if system != "" {
 		rules = append(rules, map[string]string{"file_path": "SYSTEM_INSTRUCTIONS.md", "content": system, "rule_type": "always_apply"})
 	}
-	list, names := tools.wire()
+	list, names := tools.wire(false)
 	body := map[string]any{
 		"agent_id": nil, "tunnel_id": nil, "is_custom_model": false, "provider": "",
 		"conversation_id": conv, "session_id": randomID()[:24], "user_id": a.UID, "device_id": device,
