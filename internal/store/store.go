@@ -59,6 +59,7 @@ type DB struct {
 // DefaultSettings mirror db.py DEFAULT_SETTINGS.
 var DefaultSettings = map[string]string{
 	"workbuddy_merge_reasoning":  "1",
+	"workbuddy_model_defaults":   "{}",
 	"workbuddy_offline_models":   "",
 	"trae_settled_usage":         "0",
 	"trae_long_rate_cooldown":    "0",

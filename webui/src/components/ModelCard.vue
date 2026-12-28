@@ -2,12 +2,14 @@
 import { computed, ref } from 'vue'
 import ModelInfoCard from './ModelInfoCard.vue'
 import WButton from './ui/WButton.vue'
+import WModal from './ui/WModal.vue'
+import WSelect from './ui/WSelect.vue'
 import WIcon from './ui/WIcon.vue'
 import { api } from '@/api/client'
 import { toast } from '@/lib/toast'
 import { dt } from '@/lib/format'
 const props = defineProps<{ model: Record<string, any>; provider: string; benchmarkBinding?: boolean }>()
-const emit = defineEmits<{ 'bind-benchmark': [] }>()
+const emit = defineEmits<{ 'bind-benchmark': []; saved: [] }>()
 const m = computed(() => props.model)
 const accounts = computed(() => (m.value.accounts || []) as any[])
 function accountHint(a: Record<string, any>): string {
@@ -42,6 +44,27 @@ interface TestResult {
 const testResult = ref<TestResult | null>(null)
 const testing = ref(false)
 const testPrompt = ref('')
+
+const defaultsOpen = ref(false)
+const saving = ref(false)
+const effort = ref('')
+const windowSize = ref('')
+const options = computed(() => m.value.defaults)
+function editDefaults() {
+  effort.value = options.value.effort || ''
+  windowSize.value = String(options.value.window || '')
+  defaultsOpen.value = true
+}
+async function saveDefaults() {
+  if (saving.value) return
+  saving.value = true
+  try {
+    await api.saveModelDefaults(m.value.id, effort.value || null, Number(windowSize.value) || null)
+    defaultsOpen.value = false
+    toast.success('模型默认参数已保存')
+    emit('saved')
+  } finally { saving.value = false }
+}
 
 async function runTest() {
   if (testing.value || systemOne.value || media.value) return
@@ -82,6 +105,9 @@ async function runTest() {
             class="mono h-8 min-w-0 flex-1 rounded-lg border border-line bg-bg/40 px-2 text-micro text-ink placeholder:text-faint focus:border-brand focus:outline-none"
             @keydown.enter="runTest"
           />
+          <WButton v-if="options" size="sm" variant="subtle" @click="editDefaults">
+            <span :class="{ 'text-brand': options.effort || options.window }">默认参数</span>
+          </WButton>
           <WButton v-if="benchmarkBinding && m.catalog_source !== 'fallback' && m.id !== 'workbuddy/auto'" size="sm" variant="subtle" @click="emit('bind-benchmark')">
             <span :class="{ 'text-warn': m.benchmark_state }">{{ m.benchmark_state ? '评测待复核' : '评测绑定' }}</span>
           </WButton>
@@ -114,4 +140,21 @@ async function runTest() {
       </div>
     </template>
   </ModelInfoCard>
+  <WModal v-if="defaultsOpen && options" v-model:open="defaultsOpen" title="模型默认参数" size="sm" :dismissible="!saving">
+    <div class="space-y-4 text-small">
+      <p class="mono break-all">{{ m.id }}</p>
+      <label v-if="options.efforts?.length || options.effort" class="block">思考强度
+        <WSelect v-model="effort" class="mt-1" :disabled="saving" :options="[{ value: '', label: '跟随模型' }, ...(options.efforts || []).map((v: string) => ({ value: v, label: v }))]" />
+      </label>
+      <label v-if="options.windows?.length || options.window" class="block">本地上下文窗口
+        <WSelect v-model="windowSize" class="mt-1" :disabled="saving" :options="[{ value: '', label: '不额外限制' }, ...(options.windows || []).map((v: number) => ({ value: String(v), label: v.toLocaleString() + ' tokens' }))]" />
+        <span class="mt-1 block text-micro text-muted">估算输入超过窗口的 88% 时停止发送，历史保持完整。此设置不会扩大模型实际窗口。</span>
+      </label>
+      <p class="text-muted">仅在客户端未指定时生效，适用于所有调用此模型的密钥。更高的思考强度可能增加等待时间和消耗。</p>
+    </div>
+    <template #footer>
+      <WButton variant="ghost" :disabled="saving" @click="effort = ''; windowSize = ''">恢复默认</WButton>
+      <WButton :loading="saving" @click="saveDefaults">保存</WButton>
+    </template>
+  </WModal>
 </template>

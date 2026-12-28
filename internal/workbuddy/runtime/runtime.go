@@ -4,6 +4,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -36,6 +37,8 @@ type Streamer interface {
 // Runtime owns the mutable WorkBuddy resources for exactly one gateway.
 // AccountMu coordinates import/delete with the gateway's ownership transaction.
 type Runtime struct {
+	defaultsMu       sync.RWMutex
+	defaults         map[string]ModelDefaults
 	chatSignatures   chatSignatureStore
 	MediaClient      *http.Client
 	creditMu         sync.Mutex
@@ -87,6 +90,12 @@ func New(cfg *config.Config, db *store.DB) (*Runtime, error) {
 	settings, err := db.GetSettings()
 	if err != nil {
 		return nil, err
+	}
+	if raw := settings["workbuddy_model_defaults"]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &r.defaults); err != nil {
+			r.defaults = nil
+			log.Print("WorkBuddy 模型默认参数无效，已忽略")
+		}
 	}
 	for _, f := range credentials.FindAuthFiles("", r.ProjectAuths) {
 		mgr := credentials.NewManager(f)

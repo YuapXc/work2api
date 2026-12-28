@@ -215,7 +215,7 @@ const stats = computed(() => {
         <ModelCard
           v-for="e in filtered" :key="e.provider + '/' + e.model.id"
           :model="e.model" :provider="e.provider" :benchmark-binding="aaConfigured"
-          @bind-benchmark="bindingModel = e.model.id"
+          @bind-benchmark="bindingModel = e.model.id" @saved="load"
         />
       </div>
       <WEmpty v-else title="没有匹配的模型" hint="调整搜索或筛选条件，或刷新目录。" />

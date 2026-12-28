@@ -24,7 +24,9 @@ import (
 
 func (o *Runtime) serveChat(w http.ResponseWriter, r *http.Request, payload map[string]any, principal *provider.Caller) {
 	clientStream := BoolVal(payload["stream"])
-	body := o.EnhanceBody(upstream.BuildUpstreamBody(payload))
+	body := upstream.BuildUpstreamBody(payload)
+	o.defaultEffort(body, payload)
+	body = o.EnhanceBody(body)
 	model := StrOr(body["model"], "auto")
 	// 会话键从原始 payload 提取（BuildUpstreamBody 已剥掉 prompt_cache_key/metadata）
 	sessionKey := RequestSessionKey(r, principal, model, payload)
@@ -202,6 +204,7 @@ func (o *Runtime) serveConverted(w http.ResponseWriter, r *http.Request, payload
 			stats.OriginalMessageChars, stats.ProjectedMessageChars,
 			stats.OriginalToolChars, stats.ProjectedToolChars)
 	}
+	o.defaultEffort(chatBody, payload)
 	chatBody = o.EnhanceBody(chatBody)
 	model := StrOr(chatBody["model"], "auto")
 	sessionKey := RequestSessionKey(r, principal, model, payload)

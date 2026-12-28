@@ -135,6 +135,8 @@ export const api = {
     http.get<unknown, { days: number; since: string; history: Record<string, string[]>; calendars: Record<string, { history: Record<string, string[]>; today: string; window_date: string; timezone: string }> }>(
       `/admin/checkin/history?days=${days}`, { signal },
     ),
+  saveModelDefaults: (model: string, effort: string | null, window: number | null) =>
+    http.post('/admin/models/defaults', { model, effort, window }),
   modelTest: (model: string, prompt: string) =>
     http.post<unknown, { ok: boolean; model: string; latency_ms: number; content?: string; error?: string; finish_reason?: string }>(
       '/admin/models/test',

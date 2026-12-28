@@ -858,6 +858,9 @@ func (s *Server) dispatchModelRoute(w http.ResponseWriter, r *http.Request, prot
 		req, finish, prepErr := s.prepareProviderRequest(attemptRequest, body, &attempt)
 		if prepErr != nil {
 			status, doc := errToHTTP(prepErr)
+			if detail, _ := doc["error"].(map[string]any); status == 400 && detail["type"] == "context_length_exceeded" && i+1 < len(members) && slices.Contains(freshMembers, members[i+1]) {
+				continue
+			}
 			writeJSON(w, status, doc)
 			return true
 		}

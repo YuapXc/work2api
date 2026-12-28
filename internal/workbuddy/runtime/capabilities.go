@@ -84,11 +84,15 @@ func (r *Runtime) RefreshModels(ctx context.Context) error {
 	})
 }
 func (r *Runtime) PrepareRequest(ctx context.Context, req provider.ServeRequest) (context.Context, func(), error) {
-	if model, _ := r.Catalog.CachedModel(strings.TrimPrefix(ToStr(req.Payload["model"]), "workbuddy/")); model != nil && (model["model_type"] == "image" || model["model_type"] == "video" || model["model_type"] == "audio") {
+	entry, _ := r.Catalog.CachedModel(strings.TrimPrefix(ToStr(req.Payload["model"]), "workbuddy/"))
+	if entry != nil && (entry["model_type"] == "image" || entry["model_type"] == "video" || entry["model_type"] == "audio") {
 		return ctx, func() {}, errBody(400, "该模型用于媒体生成，请使用图片或视频接口", "invalid_request_error")
 	}
 	if err := upstream.ValidateChoiceCount(req.Payload); err != nil {
 		return ctx, func() {}, errBody(400, "WorkBuddy 仅支持 n=1；并行 Agent 请分别发送独立请求", "invalid_request_error")
+	}
+	if err := r.checkWindow(entry, req.Payload); err != nil {
+		return ctx, func() {}, err
 	}
 	request := WithRequestSessionIdentity((&http.Request{Header: req.Headers}).WithContext(ctx), req.Payload)
 	model := ToStr(req.Payload["model"])

@@ -26,6 +26,7 @@ function stageLabel(stage:{headers_finished:boolean;http_status:number;header_wa
 </script>
 <template>
  <div class="space-y-4 text-small">
+  <p v-if="d?.invalid_tokens" class="rounded-lg bg-warn/10 px-3 py-2 text-warn">上游返回的用量异常，部分计数已限制或忽略。</p>
   <p v-if="admin && d?.content_cleared" class="rounded-lg bg-elevated px-3 py-2 text-muted">正文已按保留策略清理；用量、成本与性能记录保留。</p>
   <div class="flex flex-wrap items-center justify-between gap-2"><span class="inline-flex items-center gap-2 rounded-md border px-2 py-1 text-micro font-medium" :class="resultClass(record)">{{resultLabel(record)}}<span v-if="p?.http_status">HTTP {{p.http_status}}</span></span><span class="text-micro text-muted">{{dt(record.ts,'YYYY-MM-DD HH:mm:ss')}}</span></div>
   <section v-if="d?.media_task_id" class="rounded-xl border border-line p-4 space-y-2 text-small"><div class="font-medium text-ink">媒体生成</div><div class="mono break-all text-micro text-muted">{{ d.media_task_id }}</div><div class="flex flex-wrap gap-x-4 gap-y-1 text-muted"><span v-if="d.media?.size">尺寸 {{ d.media.size }}</span><span v-if="d.media?.n">数量 {{ d.media.n }}</span><span v-if="d.media?.seconds">时长 {{ d.media.seconds }} 秒</span><span v-if="d.media?.output_video_duration">实际时长 {{ d.media.output_video_duration }} 秒</span><span v-if="d.media?.resolution">分辨率 {{ d.media.resolution }}</span><span v-if="d.media?.aspect_ratio">画幅 {{ d.media.aspect_ratio }}</span></div></section>

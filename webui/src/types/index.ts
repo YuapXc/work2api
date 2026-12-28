@@ -238,6 +238,7 @@ export interface UsagePoint {
 }
 
 export interface UsageDiagnostics {
+  invalid_tokens?: boolean
  queue?: {waits:number; wait_ms:number; queries:number; first_count?:number; last_count?:number; queued?:boolean; available?:boolean; last_http_status?:number; exit_reason:string}
  upstream_route?: string
  upstream_model?: string

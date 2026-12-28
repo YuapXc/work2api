@@ -87,6 +87,7 @@ func (s *Server) mountAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/models/benchmarks/binding", s.adminBenchmarkBinding)
 	mux.HandleFunc("POST /admin/models/benchmarks/binding", s.adminSaveBenchmarkBinding)
 	mux.HandleFunc("POST /admin/models/test", s.adminModelTest)
+	mux.HandleFunc("POST /admin/models/defaults", s.adminModelDefaults)
 	mux.HandleFunc("GET /admin/settings", s.adminGetSettings)
 	mux.HandleFunc("POST /admin/settings", s.adminSaveSettings)
 	mux.HandleFunc("GET /admin/credentials/export", s.adminExportCredentials)
@@ -695,7 +696,45 @@ func (s *Server) adminUsageDetail(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminModels(w http.ResponseWriter, r *http.Request) {
 	entries := s.o.wb.Catalog.ListCached()
 	s.attachModelAccounts(entries)
+	for _, entry := range entries {
+		opts := s.o.wb.ModelOptions(entry)
+		if len(opts.Efforts) > 0 || len(opts.Windows) > 0 || opts.Effort != "" || opts.Window != 0 {
+			entry["defaults"] = opts
+		}
+	}
 	writeJSON(w, 200, map[string]any{"models": entries, "source": s.o.wb.Catalog.Source()})
+}
+
+func (s *Server) adminModelDefaults(w http.ResponseWriter, r *http.Request) {
+	body, err := readJSON(r)
+	model, _ := body["model"].(string)
+	id, ok := strings.CutPrefix(model, "workbuddy/")
+	effort, hasEffort := body["effort"]
+	window, hasWindow := body["window"]
+	if err != nil || !ok || id == "" || !hasEffort && !hasWindow {
+		writeAPIErr(w, errBody(400, "请指定 WorkBuddy 模型及默认参数", "invalid_request_error"))
+		return
+	}
+	var patch wbruntime.ModelDefaults
+	if hasEffort && effort != nil {
+		if patch.Effort, ok = effort.(string); !ok || patch.Effort == "" {
+			writeAPIErr(w, errBody(400, "思考强度无效", "invalid_request_error"))
+			return
+		}
+	}
+	if hasWindow && window != nil {
+		n, valid := window.(float64)
+		if !valid || n <= 0 || n > 10000000 || math.Trunc(n) != n {
+			writeAPIErr(w, errBody(400, "窗口档位无效", "invalid_request_error"))
+			return
+		}
+		patch.Window = int(n)
+	}
+	if err := s.o.wb.SaveModelDefaults(id, patch, hasEffort, hasWindow); err != nil {
+		writeAPIErr(w, errBody(400, "无法保存，请检查模型及支持的档位", "invalid_request_error"))
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
 func (s *Server) adminModelCatalog(w http.ResponseWriter, r *http.Request) {
@@ -763,6 +802,7 @@ func (s *Server) adminSaveSettings(w http.ResponseWriter, r *http.Request) {
 		kv[k] = toStrLoose(v)
 	}
 	delete(kv, "workbuddy_offline_models")
+	delete(kv, "workbuddy_model_defaults")
 	for _, key := range []string{"workbuddy_merge_reasoning", "trae_settled_usage", "trae_long_rate_cooldown", "qoder_continue_with_credits"} {
 		if raw, present := kv[key]; present && raw != "0" && raw != "1" {
 			writeAPIErr(w, errBody(400, "渠道开关需为0或1", "invalid_request_error"))
@@ -845,7 +885,7 @@ func (s *Server) adminSaveSettings(w http.ResponseWriter, r *http.Request) {
 func settingsForClient(settings map[string]string) map[string]any {
 	out := map[string]any{}
 	for k, v := range settings {
-		if k == "aa_api_key" || k == "workbuddy_offline_models" {
+		if k == "aa_api_key" || k == "workbuddy_offline_models" || k == "workbuddy_model_defaults" {
 			continue
 		}
 		out[k] = v
