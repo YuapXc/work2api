@@ -858,13 +858,15 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (provide
 
 	report.Queue = queueSnapshot()
 	report.InputTokens = res.InputTokens
-	report.TokensKnown = &res.UsageKnown
+	counts := tokenusage.Read(res.Usage)
+	report.InvalidTokens = counts.Invalid
+	report.TokensKnown = new(res.UsageKnown && !counts.Invalid)
 	report.OutputTokens = res.OutputTokens
 	report.NoRouteReplay = report.NoRouteReplay || tokenusage.HasPositiveTotal(res.Usage)
 	report.FinishReason = res.FinishReason
 	report.Output = res.Output
 	report.Reasoning = res.Reasoning
-	report.CachedTokens, _ = tokenusage.ValidCache(res.Usage)
+	report.CachedTokens, _ = tokenusage.ValidCacheForInput(res.Usage, counts.Input)
 	report.ReasoningTokens = tokenusage.Reasoning(res.Usage)
 	report.CacheCreationTokens = tokenusage.Created(res.Usage)
 	report.Credits = billedCredits(res.Usage)

@@ -60,8 +60,9 @@ func (o *Runtime) LogUsage(a LogArgs) {
 	if provider.CurrentInvocation(a.Ctx).Diagnostic {
 		return
 	}
-	inTok, outTok := UsageTokens(a.Usage)
-	known := UsageCountsKnown(a.Usage)
+	counts := tokenusage.Read(a.Usage)
+	inTok, outTok := counts.Input, counts.Output
+	known := counts.InputKnown && counts.OutputKnown
 	var credits *float64
 	if a.Usage != nil {
 		if c, ok := a.Usage["credit"].(float64); ok {
@@ -80,6 +81,12 @@ func (o *Runtime) LogUsage(a LogArgs) {
 		effort = "default"
 	}
 	diagnostics := requestdiag.UsageDiagnostics(a.Ctx)
+	if counts.Invalid {
+		if diagnostics == nil {
+			diagnostics = &store.UsageDiagnostics{}
+		}
+		diagnostics.InvalidTokens = true
+	}
 	profile := ""
 	if a.Acc != nil {
 		profile = a.Acc.Profile
@@ -131,29 +138,6 @@ func ClipContent(s string, max int) string {
 		cut--
 	}
 	return s[:cut] + "…[已截断，原长 " + strconv.Itoa(len(s)) + " 字节]"
-}
-
-func UsageTokens(u map[string]any) (int, int) {
-	return tokenusage.Totals(u)
-}
-
-func UsageCountsKnown(u map[string]any) bool {
-	valid := func(keys ...string) bool {
-		for _, key := range keys {
-			switch n := u[key].(type) {
-			case int:
-				if n >= 0 {
-					return true
-				}
-			case float64:
-				if n >= 0 && n < 1e12 && n == float64(int64(n)) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	return valid("prompt_tokens", "input_tokens") && valid("completion_tokens", "output_tokens")
 }
 
 // Missing fields remain unknown; raw numeric anomalies are kept for diagnosis.

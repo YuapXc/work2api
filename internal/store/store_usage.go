@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"work2api/internal/core/provider"
+	"work2api/internal/tokenusage"
 )
 
 // BudgetSample contains aggregate billing evidence only, never prompt content.
@@ -152,6 +153,7 @@ type UsageCacheReuse struct {
 }
 
 type UsageDiagnostics struct {
+	InvalidTokens        bool                       `json:"invalid_tokens,omitempty"`
 	Queue                *provider.QueueDiagnostics `json:"queue,omitempty"`
 	UpstreamRoute        string                     `json:"upstream_route,omitempty"`
 	UpstreamModel        string                     `json:"upstream_model,omitempty"`
@@ -202,7 +204,12 @@ func (d *DB) LogUsageWithID(p UsageParams) (id int64, resultErr error) {
 	if p.Status == "" {
 		p.Status = "ok"
 	}
-	total := p.InputTokens + p.OutputTokens
+	input, output := tokenusage.Bound(p.InputTokens), tokenusage.Bound(p.OutputTokens)
+	invalid := input != p.InputTokens || output != p.OutputTokens
+	if invalid {
+		p.InputTokens, p.OutputTokens, p.TokensKnown = input, output, new(false)
+	}
+	total := input + output
 	var credits any
 	if p.Credits != nil {
 		credits = *p.Credits
@@ -213,11 +220,15 @@ func (d *DB) LogUsageWithID(p UsageParams) (id int64, resultErr error) {
 	}
 	var cached any
 	if p.CachedTokens != nil {
-		cached = *p.CachedTokens
+		if *p.CachedTokens >= 0 && *p.CachedTokens <= input {
+			cached = *p.CachedTokens
+		} else {
+			invalid = true
+		}
 	}
 	var userID any
 	var diagnostics any
-	if p.ReasoningTokens != nil || p.CacheCreationTokens != nil {
+	if invalid || p.ReasoningTokens != nil || p.CacheCreationTokens != nil {
 		diag := UsageDiagnostics{}
 		if p.Diagnostics != nil {
 			diag = *p.Diagnostics
@@ -233,8 +244,11 @@ func (d *DB) LogUsageWithID(p UsageParams) (id int64, resultErr error) {
 		}
 		if details.Reasoning != nil || details.CacheCreation != nil {
 			diag.TokenDetails = &details
-			p.Diagnostics = &diag
 		}
+		if invalid || p.ReasoningTokens != nil && details.Reasoning == nil || p.CacheCreationTokens != nil && details.CacheCreation == nil {
+			diag.InvalidTokens = true
+		}
+		p.Diagnostics = &diag
 	}
 	if p.Diagnostics != nil {
 		raw, err := json.Marshal(p.Diagnostics)

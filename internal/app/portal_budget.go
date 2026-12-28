@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"work2api/internal/store"
+	"work2api/internal/tokenusage"
 )
 
 type portalDispatchCheckKey struct{}
@@ -130,30 +131,13 @@ func (q *portalQuotaReservation) Observe(usage map[string]any) {
 	if q == nil {
 		return
 	}
-	i, okI := usage["prompt_tokens"]
-	if !okI {
-		i, okI = usage["input_tokens"]
-	}
-	o, okO := usage["completion_tokens"]
-	if !okO {
-		o, okO = usage["output_tokens"]
-	}
-	valid := func(v any) bool {
-		switch n := v.(type) {
-		case float64:
-			return n >= 0 && n == float64(int64(n)) && n < 1e12
-		case int:
-			return n >= 0
-		}
-		return false
-	}
-	if !okI || !okO || !valid(i) || !valid(o) {
+	counts := tokenusage.Read(usage)
+	if !counts.InputKnown || !counts.OutputKnown {
 		return
 	}
-	in, out := usageTokens(usage)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.actualInput, q.actualOutput, q.known = int64(in), int64(out), true
+	q.actualInput, q.actualOutput, q.known = int64(counts.Input), int64(counts.Output), true
 }
 
 // Missing upstream usage and interrupted requests retain the reservation.

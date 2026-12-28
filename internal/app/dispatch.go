@@ -237,6 +237,7 @@ func (o *Orchestrator) logRuntimeUsageDiagnostic(rep provider.UsageReport, proto
 	if rep.EffectiveLimits != nil {
 		diagnostics.EffectiveLimits = rep.EffectiveLimits
 	}
+	diagnostics.InvalidTokens = rep.InvalidTokens
 	diagnostics.Queue = rep.Queue
 	diagnostics.UpstreamRoute = rep.UpstreamRoute
 	diagnostics.UpstreamModel = rep.UpstreamModel

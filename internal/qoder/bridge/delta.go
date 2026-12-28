@@ -85,8 +85,9 @@ func ExtractDelta(dataLine string) Delta {
 	var hasIn, hasOut bool
 	usage, _ := innerJSON["usage"].(map[string]interface{})
 	if usage != nil {
-		hasIn, hasOut = tokenusage.KnownTotals(usage)
-		usageIn, usageOut = tokenusage.Totals(usage)
+		counts := tokenusage.Read(usage)
+		hasIn, hasOut = counts.InputKnown, counts.OutputKnown
+		usageIn, usageOut = counts.Input, counts.Output
 	}
 	choices, _ := innerJSON["choices"].([]interface{})
 	for _, ch := range choices {

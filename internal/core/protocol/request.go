@@ -688,24 +688,14 @@ func decodeBridgeRequest(protocol Protocol, input map[string]any, targets ...Pro
 func appendBridgeBlock(messages *[]bridgeMessage, role string, blocks ...bridgeBlock) {
 	if len(*messages) > 0 {
 		last := &(*messages)[len(*messages)-1]
-		if last.Role == role && (role == "assistant" || bridgeBlocksOnlyTools(last.Blocks)) {
+		// Responses user messages start a new turn; only function outputs
+		// can start or extend a tool-result group.
+		if last.Role == role && (role == "assistant" || len(last.Blocks) > 0 && last.Blocks[0].Kind == "tool_result") {
 			last.Blocks = append(last.Blocks, blocks...)
 			return
 		}
 	}
 	*messages = append(*messages, bridgeMessage{Role: role, Blocks: blocks})
-}
-
-func bridgeBlocksOnlyTools(blocks []bridgeBlock) bool {
-	if len(blocks) == 0 {
-		return false
-	}
-	for _, block := range blocks {
-		if block.Kind != "tool_call" && block.Kind != "tool_result" {
-			return false
-		}
-	}
-	return true
 }
 
 func encodeBridgeRequest(protocol Protocol, request bridgeRequest) (map[string]any, error) {

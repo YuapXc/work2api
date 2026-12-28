@@ -78,7 +78,9 @@ func decodeBridgeResponse(protocol Protocol, input map[string]any) (bridgeRespon
 		response.Stop = canonicalChatStop(jsonutil.StringAt(choice, "finish_reason"))
 		response.Usage = decodeOpenAIUsage(jsonutil.MapAt(input, "usage"))
 	case Responses:
-		for _, raw := range jsonutil.SliceAt(input, "output") {
+		var body strings.Builder
+		items := jsonutil.SliceAt(input, "output")
+		for _, raw := range items {
 			item, _ := raw.(map[string]any)
 			switch jsonutil.StringAt(item, "type") {
 			case "reasoning":
@@ -92,7 +94,11 @@ func decodeBridgeResponse(protocol Protocol, input map[string]any) (bridgeRespon
 				if err != nil {
 					return response, err
 				}
-				response.Text += text
+				if len(items) == 1 {
+					response.Text = text
+				} else {
+					body.WriteString(text)
+				}
 			case "function_call", "custom_tool_call":
 				name, arguments := responsesCallName(item), jsonutil.StringAt(item, "arguments")
 				if item["type"] == "custom_tool_call" {
@@ -110,6 +116,9 @@ func decodeBridgeResponse(protocol Protocol, input map[string]any) (bridgeRespon
 					return response, fmt.Errorf("Responses response has unsupported output item type %q", jsonutil.StringAt(item, "type"))
 				}
 			}
+		}
+		if body.Len() > 0 {
+			response.Text = body.String()
 		}
 		response.Stop = "stop"
 		if len(response.Tools) > 0 {
@@ -130,16 +139,24 @@ func decodeBridgeResponse(protocol Protocol, input map[string]any) (bridgeRespon
 		if err != nil {
 			return response, fmt.Errorf("Anthropic response content: %w", err)
 		}
+		var body strings.Builder
 		for _, block := range blocks {
 			if block.Kind == "reasoning" {
 				response.Reasoning = append(response.Reasoning, block)
 			} else if block.Kind == "text" {
-				response.Text += block.Text
+				if len(blocks) == 1 {
+					response.Text = block.Text
+				} else {
+					body.WriteString(block.Text)
+				}
 			} else if block.Kind == "tool_call" {
 				response.Tools = append(response.Tools, block)
 			} else if block.Kind != "text" {
 				return response, fmt.Errorf("Anthropic response contains unsupported %s content block", block.Kind)
 			}
+		}
+		if body.Len() > 0 {
+			response.Text = body.String()
 		}
 		response.Stop = canonicalAnthropicStop(jsonutil.StringAt(input, "stop_reason"))
 		response.Usage = decodeAnthropicUsage(jsonutil.MapAt(input, "usage"))
@@ -296,15 +313,25 @@ func encodeBridgeResponse(protocol Protocol, response bridgeResponse) map[string
 }
 
 func decodeOpenAIUsage(usage map[string]any) Usage {
-	input := jsonutil.FirstNonZero(jsonutil.IntAt(usage, "prompt_tokens"), jsonutil.IntAt(usage, "input_tokens"))
-	output := jsonutil.FirstNonZero(jsonutil.IntAt(usage, "completion_tokens"), jsonutil.IntAt(usage, "output_tokens"))
-	total := jsonutil.IntAt(usage, "total_tokens")
-	if total == 0 {
-		total = input + output
+	return decodeUsage(usage, false)
+}
+
+func decodeAnthropicUsage(usage map[string]any) Usage {
+	return decodeUsage(usage, true)
+}
+
+func decodeUsage(usage map[string]any, native bool) Usage {
+	c := tokenusage.ReadProtocol(usage, native)
+	out := Usage{Input: c.Input, Output: c.Output, Total: c.Input + c.Output, InputKnown: c.InputKnown, OutputKnown: c.OutputKnown, InvalidTokens: c.Invalid}
+	if !native {
+		if total := tokenusage.ReportedTotal(usage); total > 0 {
+			out.Total = total
+		}
+		if observed := tokenusage.Reasoning(usage); observed != nil && *observed <= tokenusage.MaxCount {
+			out.Reasoning, out.ReasoningKnown = *observed, true
+		}
 	}
-	out := Usage{Input: input, Output: output, Total: total}
-	out.InputKnown, out.OutputKnown = tokenusage.KnownTotals(usage)
-	read, write := tokenusage.ValidCacheForInput(usage, input)
+	read, write := tokenusage.ValidCacheForInput(usage, c.Input)
 	if read != nil {
 		out.Cached, out.CachedKnown = *read, true
 	}
@@ -312,35 +339,7 @@ func decodeOpenAIUsage(usage map[string]any) Usage {
 		out.CacheCreation, out.CacheCreationKnown = *write, true
 		out.CreationBreakdown = tokenusage.CreationBreakdown(usage)
 	}
-	if observed := tokenusage.Reasoning(usage); observed != nil {
-		out.Reasoning, out.ReasoningKnown = *observed, true
-	}
 	return out
-}
-
-func decodeAnthropicUsage(usage map[string]any) Usage {
-	input := jsonutil.IntAt(usage, "input_tokens")
-	cached := jsonutil.IntAt(usage, "cache_read_input_tokens")
-	created := tokenusage.Created(usage)
-	cacheCreation := 0
-	if created != nil {
-		cacheCreation = *created
-	}
-	output := jsonutil.IntAt(usage, "output_tokens")
-	input += cached + cacheCreation
-	inputKnown, outputKnown := tokenusage.KnownTotals(usage)
-	return Usage{
-		InputKnown:         inputKnown,
-		OutputKnown:        outputKnown,
-		Input:              input,
-		Output:             output,
-		Total:              input + output,
-		Cached:             cached,
-		CachedKnown:        tokenusage.Cached(usage) != nil,
-		CacheCreation:      cacheCreation,
-		CacheCreationKnown: created != nil,
-		CreationBreakdown:  tokenusage.CreationBreakdown(usage),
-	}
 }
 
 func openAIUsage(usage Usage) map[string]any {

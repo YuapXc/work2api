@@ -48,6 +48,7 @@ type QueueDiagnostics struct {
 
 // UsageReport is what Serve returns for the shared usage logger + pool bookkeeping.
 type UsageReport struct {
+	InvalidTokens        bool
 	Queue                *QueueDiagnostics
 	Recorded             bool // runtime emitted attempt and final records through the shared logger
 	NoRouteReplay        bool // upstream already consumed or continued this turn

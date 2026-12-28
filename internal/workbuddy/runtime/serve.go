@@ -416,14 +416,21 @@ func CollectSummary(collected map[string]any) (out, reason string, usage map[str
 			if msg, ok := ch["message"].(map[string]any); ok {
 				out, _ = msg["content"].(string)
 				reason, _ = msg["reasoning_content"].(string)
-				if tcs, ok := msg["tool_calls"].([]any); ok {
+				if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) != 0 {
+					var summary strings.Builder
+					summary.WriteString(out)
 					for _, t := range tcs {
 						if tc, ok := t.(map[string]any); ok {
 							if fn, ok := tc["function"].(map[string]any); ok {
-								out += "<tool_call:" + StrOr(fn["name"], "?") + " " + StrOr(fn["arguments"], "") + ">"
+								summary.WriteString("<tool_call:")
+								summary.WriteString(StrOr(fn["name"], "?"))
+								summary.WriteByte(' ')
+								summary.WriteString(StrOr(fn["arguments"], ""))
+								summary.WriteByte('>')
 							}
 						}
 					}
+					out = summary.String()
 				}
 			}
 		}

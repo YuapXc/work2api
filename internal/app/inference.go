@@ -13,8 +13,6 @@ import (
 type logArgs = wbruntime.LogArgs
 
 var clipContent = wbruntime.ClipContent
-var usageTokens = wbruntime.UsageTokens
-var usageCountsKnown = wbruntime.UsageCountsKnown
 var usageCachedTokens = wbruntime.UsageCachedTokens
 var firstInt = wbruntime.FirstInt
 var usageReasoningEffort = wbruntime.UsageReasoningEffort

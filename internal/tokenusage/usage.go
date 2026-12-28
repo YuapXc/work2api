@@ -1,7 +1,14 @@
 // Package tokenusage normalizes upstream usage without inventing cache observations.
 package tokenusage
 
-import "math"
+import (
+	"encoding/json"
+	"math"
+)
+
+const MaxCount = min(1_000_000_000_000, math.MaxInt/2)
+
+func Bound(n int) int { return min(max(n, 0), MaxCount) }
 
 // number accepts integral token counts. Missing, null and malformed values remain unknown.
 func number(v any) *int {
@@ -9,9 +16,22 @@ func number(v any) *int {
 	switch x := v.(type) {
 	case int:
 		n = x
-	case float64:
-		if math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x || x >= float64(math.MaxInt) || x < float64(math.MinInt) {
+	case json.Number:
+		v, err := x.Float64()
+		if err != nil {
 			return nil
+		}
+		return number(v)
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x {
+			return nil
+		}
+		// Keep the sign of out-of-range observations for replay protection.
+		if x >= float64(math.MaxInt) {
+			return new(int(math.MaxInt))
+		}
+		if x < float64(math.MinInt) {
+			return new(int(math.MinInt))
 		}
 		n = int(x)
 	default:
@@ -20,13 +40,17 @@ func number(v any) *int {
 	return &n
 }
 
-func first(u map[string]any, keys ...string) *int {
-	for _, key := range keys {
-		if n := number(u[key]); n != nil {
-			return n
+func first(u map[string]any, key, alias string) *int {
+	n := number(u[key])
+	if n == nil {
+		return number(u[alias])
+	}
+	if *n == 0 {
+		if alt := number(u[alias]); alt != nil && *alt > 0 {
+			return alt
 		}
 	}
-	return nil
+	return n
 }
 
 // cacheCount supports redundant aliases; a positive count takes precedence over
@@ -56,10 +80,14 @@ func detail(u map[string]any, key, field string) any {
 	return m[field]
 }
 
-func HasPositiveTotal(u map[string]any) bool {
-	n := number(u["total_tokens"])
-	return n != nil && *n > 0
+func ReportedTotal(u map[string]any) int {
+	if n := number(u["total_tokens"]); n != nil {
+		return Bound(*n)
+	}
+	return 0
 }
+
+func HasPositiveTotal(u map[string]any) bool { return ReportedTotal(u) > 0 }
 
 func Cached(u map[string]any) *int {
 	return cacheCount(u["prompt_cache_hit_tokens"], u["cache_read_input_tokens"], u["cached_tokens"], u["num_cached_tokens"],
@@ -85,7 +113,7 @@ func Created(u map[string]any) *int {
 		return b.FiveMinutes
 	}
 	if *b.OneHour > math.MaxInt-*b.FiveMinutes {
-		return nil
+		return new(int(math.MaxInt))
 	}
 	total := *b.FiveMinutes + *b.OneHour
 	return &total
@@ -110,10 +138,10 @@ func (b CacheCreationBreakdown) WriteTo(u map[string]any) {
 	}
 	m := map[string]any{}
 	if b.FiveMinutes != nil {
-		m["ephemeral_5m_input_tokens"] = *b.FiveMinutes
+		m["ephemeral_5m_input_tokens"] = Bound(*b.FiveMinutes)
 	}
 	if b.OneHour != nil {
-		m["ephemeral_1h_input_tokens"] = *b.OneHour
+		m["ephemeral_1h_input_tokens"] = Bound(*b.OneHour)
 	}
 	u["cache_creation"] = m
 }
@@ -131,32 +159,52 @@ func Reasoning(u map[string]any) *int {
 	return nil
 }
 
-// Totals returns inclusive input and output counts. Native Anthropic input is
-// exclusive of cache read/write; OpenAI prompt/input tokens are inclusive.
-func Totals(u map[string]any) (int, int) {
-	input := first(u, "prompt_tokens", "input_tokens")
-	output := first(u, "completion_tokens", "output_tokens")
-	i, o := 0, 0
-	if input != nil {
-		i = *input
-	}
-	if output != nil {
-		o = *output
-	}
-	if nativeAnthropic(u) {
-		for _, n := range []*int{Cached(u), Created(u)} {
-			if n != nil && *n >= 0 && i >= 0 && *n <= math.MaxInt-i {
-				i += *n
-			}
-		}
-	}
-	return i, o
+type Counts struct {
+	Input, Output           int
+	InputKnown, OutputKnown bool
+	Invalid                 bool
 }
 
-// KnownTotals distinguishes observed zero from malformed or absent counts.
-func KnownTotals(u map[string]any) (bool, bool) {
-	i, o := first(u, "prompt_tokens", "input_tokens"), first(u, "completion_tokens", "output_tokens")
-	return i != nil && *i >= 0, o != nil && *o >= 0
+func Read(u map[string]any) Counts {
+	return ReadProtocol(u, nativeAnthropic(u))
+}
+
+// Native Anthropic counts cache reads and writes outside input_tokens.
+func ReadProtocol(u map[string]any, native bool) Counts {
+	var c Counts
+	set := func(n *int, dst *int, known *bool) {
+		if n == nil {
+			return
+		}
+		*dst = Bound(*n)
+		*known = *dst == *n
+		c.Invalid = c.Invalid || !*known
+	}
+	if !native {
+		set(first(u, "prompt_tokens", "input_tokens"), &c.Input, &c.InputKnown)
+		set(first(u, "completion_tokens", "output_tokens"), &c.Output, &c.OutputKnown)
+		return c
+	}
+	set(number(u["input_tokens"]), &c.Input, &c.InputKnown)
+	set(number(u["output_tokens"]), &c.Output, &c.OutputKnown)
+	if n := number(u["cache_creation_input_tokens"]); n != nil && *n < 0 {
+		c.Invalid, c.InputKnown = true, false
+	}
+	for _, n := range []*int{Cached(u), Created(u)} {
+		if n == nil {
+			continue
+		}
+		if *n < 0 || *n > MaxCount-c.Input {
+			c.Invalid, c.InputKnown = true, false
+		}
+		c.Input = Bound(c.Input + Bound(*n))
+	}
+	return c
+}
+
+func Totals(u map[string]any) (int, int) {
+	c := Read(u)
+	return c.Input, c.Output
 }
 
 func nativeAnthropic(u map[string]any) bool {

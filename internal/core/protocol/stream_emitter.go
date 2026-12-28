@@ -872,6 +872,8 @@ func (emitter *bridgeStreamEmitter) rawSSE(eventName, data string) error {
 }
 
 func mergeBridgeUsage(destination *Usage, source Usage) {
+	destination.consumed = destination.consumed || source.consumed || destination.Total > 0 || source.Total > 0
+	destination.InvalidTokens = destination.InvalidTokens || source.InvalidTokens
 	if source.FinishReason != "" {
 		destination.FinishReason = source.FinishReason
 	}

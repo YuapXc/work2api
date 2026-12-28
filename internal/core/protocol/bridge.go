@@ -91,6 +91,8 @@ type bridgeRequest struct {
 }
 
 type Usage struct {
+	consumed         bool
+	InvalidTokens    bool   `json:"-"`
 	ReasoningContext string `json:"-"`
 	InputKnown       bool
 	OutputKnown      bool
@@ -113,8 +115,10 @@ type Usage struct {
 func (u Usage) ApplyTo(report *provider.UsageReport, known bool) {
 	report.InputTokens, report.OutputTokens = u.Input, u.Output
 	report.FinishReason = u.FinishReason
+	report.InvalidTokens = u.InvalidTokens
+	known = known && !u.InvalidTokens && u.InputKnown && u.OutputKnown
 	report.TokensKnown = &known
-	report.NoRouteReplay = report.NoRouteReplay || u.Total > 0
+	report.NoRouteReplay = report.NoRouteReplay || u.consumed || u.Total > 0
 	if u.CachedKnown {
 		report.CachedTokens = new(u.Cached)
 	}
