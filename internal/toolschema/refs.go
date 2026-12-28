@@ -18,7 +18,8 @@ func (m RefRepair) Apply(tools any) any {
 		tools = mapTools(tools, func(s any) any { return mapSchema(s, true) })
 	}
 	if m&refPointers != 0 {
-		tools = mapTools(tools, inlineLocalSchema)
+		room := requestRefRoom
+		tools = mapTools(tools, room.inline)
 	}
 	return tools
 }

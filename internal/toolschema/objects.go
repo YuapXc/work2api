@@ -167,13 +167,19 @@ func WorkBuddyToolsForModel(value any, model string) any {
 	if model != "kimi" && !strings.HasPrefix(model, "kimi-") {
 		return WorkBuddyTools(value)
 	}
-	return mapTools(value, func(schema any) any { return workBuddySchema(inlineLocalSchema(schema)) })
+	room := requestRefRoom
+	// Prove object-only unions while their local references are still visible.
+	return mapTools(value, func(schema any) any { return room.inline(workBuddySchema(schema)) })
 }
 
+type refRoom int
+
+const requestRefRoom refRoom = 16 << 20
+
 // Expand only closed local references; an uncertain reference leaves the whole schema intact.
-func inlineLocalSchema(schema any) any {
+func (room *refRoom) inline(schema any) any {
 	root, ok := schema.(map[string]any)
-	if !ok || root["$defs"] == nil && root["definitions"] == nil {
+	if !ok || root["$defs"] == nil && root["definitions"] == nil || *room <= 0 {
 		return schema
 	}
 	if root["id"] != nil {
@@ -196,7 +202,19 @@ func inlineLocalSchema(schema any) any {
 	if !valid {
 		return schema
 	}
-	budget, expanded := 10000, 0
+	// Charge repeated branches even on memo hits: each copy is serialized.
+	const nodeCost = 64
+	start := min(10000, int(*room)/nodeCost)
+	budget, expanded := start, 0
+	type reference struct {
+		ref   string
+		depth int
+	}
+	type expansion struct {
+		value any
+		nodes int
+	}
+	memo := map[reference]expansion{}
 	active := map[string]bool{}
 	var walk func(any, int) (any, bool)
 	walk = func(value any, depth int) (any, bool) {
@@ -308,15 +326,27 @@ func inlineLocalSchema(schema any) any {
 					i++
 				}
 			}
-			target := localRef(root, ref)
-			if target == nil {
-				return nil, false
-			}
-			active[ref] = true
-			resolved, valid := walk(target, depth+1)
-			delete(active, ref)
-			if !valid {
-				return nil, false
+			key := reference{ref, depth}
+			cached, found := memo[key]
+			if found {
+				if cached.nodes > budget {
+					return nil, false
+				}
+				budget -= cached.nodes
+			} else {
+				target := localRef(root, ref)
+				if target == nil {
+					return nil, false
+				}
+				before := budget
+				active[ref] = true
+				resolved, valid := walk(target, depth+1)
+				delete(active, ref)
+				if !valid {
+					return nil, false
+				}
+				cached = expansion{resolved, before - budget}
+				memo[key] = cached
 			}
 			var constraints []any
 			if current, exists := out["allOf"]; exists {
@@ -326,7 +356,7 @@ func inlineLocalSchema(schema any) any {
 					return nil, false
 				}
 			}
-			set("allOf", append([]any{resolved}, constraints...))
+			set("allOf", append([]any{cached.value}, constraints...))
 			remove("$ref")
 			expanded++
 		}
@@ -335,12 +365,15 @@ func inlineLocalSchema(schema any) any {
 		return out, true
 	}
 	out, ok := walk(root, 0)
+	*room -= refRoom((start - budget) * nodeCost)
 	if !ok || expanded == 0 {
 		return schema
 	}
-	if _, valid := schemaSizeBound(out, min(8<<20, max(64<<10, originalSize*4))); !valid {
+	size, valid := schemaSizeBound(out, min(int(*room), 8<<20, max(64<<10, originalSize*4)))
+	if !valid {
 		return schema
 	}
+	*room -= refRoom(size)
 	return out
 }
 

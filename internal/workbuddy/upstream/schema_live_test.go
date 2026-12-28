@@ -215,7 +215,7 @@ func TestLiveKimiObjectUnionCompatibility(t *testing.T) {
 	for k, v := range original {
 		repaired[k] = v
 	}
-	repaired["tools"] = toolschema.Tools(original["tools"])
+	repaired["tools"] = toolschema.WorkBuddyToolsForModel(original["tools"], model)
 	run := func(mode string, body map[string]any) (map[string]any, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()

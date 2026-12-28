@@ -97,6 +97,47 @@ func TestWorkBuddySchemaPreservesConstraints(t *testing.T) {
 	}
 }
 
+func inlineLocalSchema(schema any) any {
+	room := requestRefRoom
+	return room.inline(schema)
+}
+
+func TestKimiUnionTypeBeforeInlining(t *testing.T) {
+	for _, kind := range []string{"object", "string"} {
+		schema := map[string]any{
+			"$defs": map[string]any{"item": map[string]any{"type": kind}, "alias": map[string]any{"$ref": "#/$defs/item"}},
+			"oneOf": []any{map[string]any{"$ref": "#/$defs/alias"}, map[string]any{"type": "object", "required": []any{"b"}}},
+		}
+		tools := []any{map[string]any{"type": "function", "name": "lookup", "parameters": schema}}
+		got := WorkBuddyToolsForModel(tools, "kimi-k3.1-pro").([]any)[0].(map[string]any)["parameters"].(map[string]any)
+		if (got["type"] == "object") != (kind == "object") || got["$defs"] != nil || schema["type"] != nil || len(got["oneOf"].([]any)) != 2 {
+			t.Fatal(kind, got)
+		}
+	}
+}
+
+func TestKimiRequestRoomPreservesUnexpandedTools(t *testing.T) {
+	schema := map[string]any{"$defs": map[string]any{"x": map[string]any{"type": "string", "description": strings.Repeat("a", 50000)}}, "$ref": "#/$defs/x"}
+	tools := make([]any, 64)
+	for i := range tools {
+		tools[i] = map[string]any{"type": "function", "name": strings.Repeat("a", i+1), "parameters": schema}
+	}
+	for _, batch := range []any{WorkBuddyToolsForModel(tools, "kimi-k2"), refPointers.Apply(tools)} {
+		for i, raw := range batch.([]any) {
+			m := raw.(map[string]any)["parameters"].(map[string]any)
+			if i == 0 && m["allOf"] == nil || i == len(tools)-1 && m["$ref"] == nil {
+				t.Fatal("missing batch budget", i)
+			}
+			if m["allOf"] == nil && !reflect.DeepEqual(schema, m) {
+				t.Fatal("partial schema", i)
+			}
+		}
+	}
+	if schema["$defs"] == nil || schema["allOf"] != nil {
+		t.Fatal("changed input")
+	}
+}
+
 func TestKimiLocalReferenceExpansionPreservesContracts(t *testing.T) {
 	var source map[string]any
 	json.Unmarshal([]byte(`{"$schema":"https://json-schema.org/draft/2020-12/schema","$defs":{"a/b":{"type":"integer","minimum":1,"enum":[1,2]}},"type":"object","required":["x"],"additionalProperties":false,"properties":{"x":{"$ref":"#/$defs/a~1b","maximum":1,"allOf":[{"not":{"const":2}}]}},"const":{"$ref":"business data"},"description":"keep"}`), &source)
@@ -163,6 +204,39 @@ func TestKimiLocalReferenceExpansionPreservesContracts(t *testing.T) {
 		t.Fatal("reference annotations amplified without a byte bound")
 	}
 }
+func BenchmarkKimiToolBatch(b *testing.B) {
+	for _, mode := range []string{"ordinary", "shared", "deep"} {
+		defs := map[string]any{"x": map[string]any{"type": "string"}}
+		ref := "#/$defs/x"
+		for i := 0; i < 12; i++ {
+			name := strings.Repeat("y", i+1)
+			defs[name] = map[string]any{"anyOf": []any{map[string]any{"$ref": ref}, map[string]any{"$ref": ref}}}
+			ref = "#/$defs/" + name
+		}
+		schema := map[string]any{"type": "object", "properties": map[string]any{"key": map[string]any{"type": "string"}}}
+		switch mode {
+		case "deep":
+			schema = map[string]any{"$defs": defs, "$ref": ref}
+		case "shared":
+			props := map[string]any{}
+			for i := 1; i <= 32; i++ {
+				props[strings.Repeat("x", i)] = map[string]any{"$ref": "#/$defs/yy"}
+			}
+			schema = map[string]any{"$defs": defs, "properties": props}
+		}
+		tools := make([]any, 16)
+		for i := range tools {
+			tools[i] = map[string]any{"type": "function", "name": strings.Repeat("a", i+1), "parameters": schema}
+		}
+		b.Run(mode, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				WorkBuddyToolsForModel(tools, "kimi-k2")
+			}
+		})
+	}
+}
+
 func BenchmarkKimiReferencePreparation(b *testing.B) {
 	for _, references := range []bool{false, true} {
 		schema := map[string]any{"type": "object", "properties": map[string]any{"value": map[string]any{"type": "string"}}}
