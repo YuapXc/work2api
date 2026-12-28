@@ -22,6 +22,7 @@ import (
 	"work2api/internal/qoder/account"
 	"work2api/internal/qoder/logger"
 	"work2api/internal/streamwatch"
+	"work2api/internal/taskguard"
 	"work2api/internal/toolschema"
 )
 
@@ -301,6 +302,7 @@ func (b *Bridge) ListAvailableModelsContext(ctx context.Context) ([]QoderModel, 
 	results := make(chan catalogResult, len(types))
 	for index, clientType := range types {
 		go func(index int, clientType string) {
+			defer taskguard.Recover("qoder.catalog", func(err error) { results <- catalogResult{index: index, err: err} })
 			resp, err := b.client.callCatalogGet(ctx, modelListURL, clientType)
 			var models []QoderModel
 			if err == nil {

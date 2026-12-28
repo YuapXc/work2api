@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"work2api/internal/core/provider"
+	"work2api/internal/taskguard"
 )
 
 type modelRefreshResult struct {
@@ -40,8 +41,12 @@ func (o *Orchestrator) refreshModelCatalogs(ctx context.Context, selected string
 		wg.Add(1)
 		go func(i int, rt provider.Runtime) {
 			defer wg.Done()
-			result := modelRefreshResult{Provider: rt.Name(), Status: "skipped"}
+			result := modelRefreshResult{Status: "skipped"}
 			defer func() { results[i] = result }()
+			defer taskguard.Recover("models.refresh", func(error) {
+				result = modelRefreshResult{Provider: result.Provider, Status: "error", Stale: true, Message: "目录刷新异常，保留可用快照"}
+			})
+			result.Provider = rt.Name()
 			if !rt.Ready() {
 				result.Message = "渠道尚未配置可用账号"
 				return

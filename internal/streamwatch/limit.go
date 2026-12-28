@@ -97,6 +97,14 @@ func bufferedContext(ctx context.Context, limit int64) context.Context {
 	return WithResponseLimit(ctx, current)
 }
 
+// BufferedReader restores the whole-response limit for callers aggregating a stream.
+func BufferedReader(ctx context.Context, r io.Reader, limit int64) io.Reader {
+	if ResponseLimit(ctx) == 0 || limit > 0 {
+		ctx = bufferedContext(ctx, limit)
+	}
+	return LimitReader(ctx, r)
+}
+
 // ReadBody bounds buffered responses even in an unbounded SSE context.
 func ReadBody(ctx context.Context, body io.ReadCloser, limit int64) ([]byte, error) {
 	ctx = bufferedContext(ctx, limit)

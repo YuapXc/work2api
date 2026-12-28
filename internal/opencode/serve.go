@@ -270,6 +270,9 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 		}
 		if err != nil {
 			rt.logger.Warn("stream collapse failed", "component", "opencode.conversion", "request_id", ids.Request, "model", model, "error", err)
+			if errors.Is(err, streamwatch.ErrResponseTooLarge) {
+				return responseTooLarge(w, external, ids.Request, usageReport(usage, known)), nil
+			}
 			if errors.Is(err, protocol.ErrToolArgumentsLoop) {
 				protocol.WriteError(w, external, http.StatusBadGateway, err.Error(), "reply_loop", ids.Request)
 				report := usageReport(usage, known)
@@ -284,6 +287,9 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 	} else {
 		responseBody, err = streamwatch.ReadBody(ctx, resp.Body, 0)
 		if err != nil {
+			if errors.Is(err, streamwatch.ErrResponseTooLarge) {
+				return responseTooLarge(w, external, ids.Request, provider.UsageReport{}), nil
+			}
 			protocol.WriteError(w, external, http.StatusBadGateway, "failed to read upstream response", "upstream_error", ids.Request)
 			return provider.UsageReport{Status: "error", Error: "read upstream failed"}, nil
 		}
@@ -370,6 +376,9 @@ func (rt *Runtime) serveSystemOne(ctx context.Context, w http.ResponseWriter, ex
 	}
 	responseBody, err := streamwatch.ReadBody(ctx, resp.Body, 0)
 	if err != nil {
+		if errors.Is(err, streamwatch.ErrResponseTooLarge) {
+			return responseTooLarge(w, protocol.SystemOne, ids.Request, provider.UsageReport{}), nil
+		}
 		protocol.WriteError(w, protocol.SystemOne, http.StatusBadGateway, "failed to read upstream response", "upstream_error", ids.Request)
 		return provider.UsageReport{Status: "error", Error: "read upstream failed"}, nil
 	}
@@ -499,12 +508,7 @@ func (rt *Runtime) prepareRouteBody(from protocol.Protocol, route Route, input m
 }
 
 func copyErrorResponse(w http.ResponseWriter, proto, upstream protocol.Protocol, resp *http.Response, requestID string) provider.UsageReport {
-	var body []byte
-	if buffered, ok := resp.Body.(*bufferedErrorBody); ok {
-		body = buffered.Bytes()
-	} else {
-		body, _ = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	}
+	body, _ := readErrorBody(resp.Body, 4<<20)
 	if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
 		w.Header().Set("Retry-After", retryAfter)
 	}
@@ -528,6 +532,12 @@ func copyErrorResponse(w http.ResponseWriter, proto, upstream protocol.Protocol,
 	}
 	protocol.WriteError(w, proto, resp.StatusCode, message, kind, requestID)
 	report.Error = message
+	return report
+}
+
+func responseTooLarge(w http.ResponseWriter, proto protocol.Protocol, requestID string, report provider.UsageReport) provider.UsageReport {
+	report.NoRouteReplay, report.Status, report.Error = true, "error", "上游响应超过缓冲上限"
+	protocol.WriteError(w, proto, http.StatusBadGateway, report.Error, "response_too_large", requestID)
 	return report
 }
 

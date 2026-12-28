@@ -11,6 +11,7 @@ import (
 
 	"work2api/internal/identity"
 	"work2api/internal/jsonutil"
+	"work2api/internal/streamwatch"
 )
 
 // CollapseStream consumes one complete upstream SSE stream and synthesizes
@@ -76,7 +77,7 @@ func collapseStream(ctx context.Context, reader io.Reader, protocol, target Prot
 	}
 	terminated := false
 	streamErr := error(nil)
-	readErr := readSSE(reader, func(eventName, data string) error {
+	readErr := readSSE(streamwatch.BufferedReader(ctx, reader, 0), func(eventName, data string) error {
 		events, err := parser.Parse(eventName, data)
 		if err != nil {
 			streamErr = err

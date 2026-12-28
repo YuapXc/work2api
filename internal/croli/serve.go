@@ -160,6 +160,10 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report
 	}
 	report = mergeUsage(report, usage, known, external)
 	if err != nil {
+		if errors.Is(err, streamwatch.ErrResponseTooLarge) {
+			report.Status, report.Error, report.NoRouteReplay = "error", err.Error(), true
+			return report, err
+		}
 		report.Status, report.Error = "error", "上游返回无法解析"
 		return report, provider.NewAPIError(http.StatusBadGateway, "Croli 上游返回无法解析", "upstream_error")
 	}

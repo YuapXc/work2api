@@ -25,15 +25,9 @@ func (rt *Runtime) doUpstream(ctx context.Context, route Route, bodies routeBody
 	if err != nil || resp == nil || resp.StatusCode != http.StatusBadRequest {
 		return resp, effectiveRoute, err
 	}
-	origBody := resp.Body
-	errBody, readErr := io.ReadAll(io.LimitReader(origBody, 1<<20))
-	drainAndClose(origBody)
-	if readErr != nil {
-		resp.Body = io.NopCloser(bytes.NewReader(errBody))
-		return resp, effectiveRoute, nil
-	}
-	resp.Body = io.NopCloser(bytes.NewReader(errBody))
-	if !isStaleReasoningReference(errBody) {
+	resp = bufferedErrorResponse(resp)
+	errBody, readErr := readErrorBody(resp.Body, 1<<20)
+	if readErr != nil || !isStaleReasoningReference(errBody) {
 		return resp, effectiveRoute, nil
 	}
 	stripped, changed := recoverRouteBodies(effectiveRoute, bodies)
@@ -53,10 +47,9 @@ func (rt *Runtime) doUpstream(ctx context.Context, route Route, bodies routeBody
 		if ids.AccountUID != nil {
 			*ids.AccountUID = originalUID
 		}
-		fallback := *resp
-		fallback.Body = io.NopCloser(bytes.NewReader(errBody))
-		return &fallback, effectiveRoute, nil
+		return resp, effectiveRoute, nil
 	}
+	_ = resp.Body.Close()
 	return retryResp, retryRoute, nil
 }
 
@@ -258,6 +251,13 @@ func (rt *Runtime) doUpstreamTiers(ctx context.Context, route Route, bodies rout
 type bufferedErrorBody struct{ *bytes.Buffer }
 
 func (*bufferedErrorBody) Close() error { return nil }
+
+func readErrorBody(body io.Reader, limit int) ([]byte, error) {
+	if buffered, ok := body.(*bufferedErrorBody); ok {
+		return buffered.Bytes()[:min(buffered.Len(), limit)], nil
+	}
+	return io.ReadAll(io.LimitReader(body, int64(limit)))
+}
 
 func bufferedErrorResponse(resp *http.Response) *http.Response {
 	if resp != nil {

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"work2api/internal/streamwatch"
+	"work2api/internal/taskguard"
 
 	"work2api/internal/core/protocol"
 	"work2api/internal/core/protocol/chatstream"
@@ -388,6 +389,9 @@ func (o *Runtime) serveConverted(w http.ResponseWriter, r *http.Request, payload
 	writeJSON(w, 200, conv.GetNonstreamResponse())
 }
 func ErrToHTTP(err error) (int, map[string]any) {
+	if errors.Is(err, taskguard.ErrPanic) {
+		return 500, errBody(500, taskguard.ErrPanic.Error(), "internal_task_error").Body
+	}
 	if errors.Is(err, streamwatch.ErrResponseTooLarge) {
 		return 502, errBody(502, "上游响应超过 MAX_RESPONSE_BYTES 限制", "response_too_large").Body
 	}

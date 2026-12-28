@@ -108,10 +108,13 @@ func (r *Runtime) openDirect(ctx context.Context, config *upstream.DirectConfig,
 	closeBody := func() error { watch.Close(); return resp.Body.Close() }
 	reader := watch.Reader(resp.Body)
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
-		raw, readErr := io.ReadAll(io.LimitReader(reader, streamwatch.DefaultMaxEventBytes+1))
+		raw, readErr := io.ReadAll(streamwatch.BufferedReader(ctx, reader, streamwatch.DefaultMaxEventBytes))
 		closeBody()
+		if errors.Is(readErr, streamwatch.ErrResponseTooLarge) {
+			return nil, status, readErr
+		}
 		var doc map[string]json.RawMessage
-		if readErr != nil || len(raw) > streamwatch.DefaultMaxEventBytes || json.Unmarshal(raw, &doc) != nil || len(doc["error"]) > 0 || protocol.CompleteEmptyResponse(protocol.Chat, raw) {
+		if readErr != nil || json.Unmarshal(raw, &doc) != nil || len(doc["error"]) > 0 || protocol.CompleteEmptyResponse(protocol.Chat, raw) {
 			return nil, status, errors.New("Trae 专用端点未返回有效响应")
 		}
 		var choices []map[string]json.RawMessage
@@ -137,6 +140,9 @@ func (r *Runtime) openDirect(ctx context.Context, config *upstream.DirectConfig,
 	prefix, err := protocol.ReadStreamHead(buffered, protocol.Chat)
 	if err != nil {
 		closeBody()
+		if errors.Is(err, streamwatch.ErrResponseTooLarge) {
+			return nil, status, err
+		}
 		var refusal *protocol.StreamHeadError
 		if errors.As(err, &refusal) {
 			status = refusal.Status

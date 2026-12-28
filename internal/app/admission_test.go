@@ -2039,6 +2039,23 @@ func (p *catalogRefreshProbe) RefreshModels(ctx context.Context) error {
 	p.mu.Unlock()
 	return nil
 }
+
+type panickingCatalog struct{ catalogRefreshProbe }
+
+func (*panickingCatalog) RefreshModels(context.Context) error { panic("private fixture") }
+
+func TestCatalogRefreshIsolatesWorkerPanic(t *testing.T) {
+	o := &Orchestrator{runtimes: provider.NewRegistry()}
+	p := &panickingCatalog{catalogRefreshProbe{registryProbe: registryProbe{name: "broken", prefix: "broken/"}}}
+	if err := o.runtimes.Register(p); err != nil {
+		t.Fatal(err)
+	}
+	results := o.refreshModelCatalogs(t.Context(), "broken")
+	if len(results) != 1 || results[0].Status != "error" || !results[0].Stale || strings.Contains(results[0].Message, "private") {
+		t.Fatal(results)
+	}
+}
+
 func TestParallelCatalogRefreshAndSafePartialFeedback(t *testing.T) {
 	started := make(chan string, 3)
 	finish := make(chan struct{})
@@ -2333,6 +2350,8 @@ func TestUnifiedRouteUsesExplicitProviderRejections(t *testing.T) {
 		{"other/test", 403, `{"error":{"type":"context_length_exceeded"}}`, false},
 		{"other/test", 400, `{"error":{"message":"invalid image format"}}`, false},
 		{"other/test", 400, `{"error":{"code":11133}}`, false},
+		{"workbuddy/test", 500, `{"error":{"type":"internal_task_error"}}`, false},
+		{"workbuddy/test", 502, `{"error":{"type":"response_too_large"}}`, false},
 	} {
 		w := &routeWriter{status: tc.status}
 		w.errorBody.WriteString(tc.detail)

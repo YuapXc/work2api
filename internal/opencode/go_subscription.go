@@ -693,7 +693,7 @@ func sanitizeSubscriptionResponse(response *http.Response, credentials ...goauth
 		var body []byte
 		var err error
 		if response.Body != nil {
-			body, err = io.ReadAll(io.LimitReader(response.Body, 1<<20))
+			body, err = readErrorBody(response.Body, 1<<20)
 			response.Body.Close()
 		}
 		if err != nil || len(body) >= 1<<20 {
@@ -703,7 +703,7 @@ func sanitizeSubscriptionResponse(response *http.Response, credentials ...goauth
 		} else {
 			body = []byte(redactSubscriptionValue(string(body), credentials...))
 		}
-		response.Body = io.NopCloser(bytes.NewReader(body))
+		response.Body = &bufferedErrorBody{bytes.NewBuffer(body)}
 		response.ContentLength = int64(len(body))
 		response.TransferEncoding = nil
 		response.Header.Del("Content-Length")

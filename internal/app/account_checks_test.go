@@ -81,6 +81,20 @@ func TestAccountIdentityPreviewRequiresAdmin(t *testing.T) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }
+func TestAccountCheckPanicReleasesWorker(t *testing.T) {
+	p := newAccountCheckerProbe()
+	var b accountCheckBook
+	p.fn = func(context.Context) provider.AccountCheck { panic("private fixture") }
+	result := b.run(t.Context(), p, p, "target", true, time.Minute)
+	if result.Status != "warning" || len(b.slots) != 0 || len(b.flights) != 0 {
+		t.Fatal(result)
+	}
+	p.fn = nil
+	if result = b.run(t.Context(), p, p, "target", true, time.Minute); result.Status != "valid" {
+		t.Fatal(result)
+	}
+}
+
 func TestAccountCheckCoalescingReuseAndCancellation(t *testing.T) {
 	p := newAccountCheckerProbe()
 	var b accountCheckBook

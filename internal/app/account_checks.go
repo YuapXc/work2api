@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 	"work2api/internal/core/provider"
+	"work2api/internal/taskguard"
 )
 
 type accountCheckEntry struct {
@@ -90,7 +91,12 @@ func (b *accountCheckBook) run(ctx context.Context, rt provider.Runtime, p provi
 		result = provider.Checked("unknown", "账号", "账号已移除或凭据正在更新")
 		return result
 	}
-	result = p.CheckAccount(provider.WithAccountCheckMaxAge(ctx, period), id, force)
+	func() {
+		defer taskguard.Recover("account.check", func(error) {
+			result = provider.Checked("warning", "检查", "检查异常，未判定授权失效")
+		})
+		result = p.CheckAccount(provider.WithAccountCheckMaxAge(ctx, period), id, force)
+	}()
 	result.LatencyMS = time.Since(start).Milliseconds()
 	if ctx.Err() != nil {
 		result = provider.Checked("warning", "检查", "检查超时或取消，未判定授权失效")
@@ -220,6 +226,7 @@ func (o *Orchestrator) checkAccountsTick(ctx context.Context, settings map[strin
 		wg.Add(1)
 		go func(t task) {
 			defer wg.Done()
+			defer taskguard.Recover("account.worker", nil)
 			probe, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
 			b.run(probe, t.rt, t.p, t.id, false, checkPeriod(settings))

@@ -11,6 +11,7 @@ import (
 	"work2api/internal/core/provider"
 	"work2api/internal/requestdiag"
 	"work2api/internal/streamwatch"
+	"work2api/internal/taskguard"
 	"work2api/internal/workbuddy/credentials"
 	"work2api/internal/workbuddy/pool"
 	"work2api/internal/workbuddy/siterouting"
@@ -528,7 +529,7 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 			}
 			return acc, nil
 		}
-		if errors.Is(err, streamwatch.ErrResponseTooLarge) {
+		if errors.Is(err, streamwatch.ErrResponseTooLarge) || errors.Is(err, taskguard.ErrPanic) {
 			return acc, err
 		}
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

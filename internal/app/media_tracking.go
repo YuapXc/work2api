@@ -9,6 +9,7 @@ import (
 	"work2api/internal/core/provider"
 	"work2api/internal/statebackup"
 	"work2api/internal/store"
+	"work2api/internal/taskguard"
 )
 
 type mediaCheckFlight struct {
@@ -93,7 +94,10 @@ func (o *Orchestrator) queryMediaTask(ctx context.Context, id string) (map[strin
 		close(flight.done)
 		o.mediaChecks.mu.Unlock()
 	}()
-	flight.output, flight.err = o.fetchMediaTask(ctx, id)
+	func() {
+		defer taskguard.Recover("media.query", func(err error) { flight.err = err })
+		flight.output, flight.err = o.fetchMediaTask(ctx, id)
+	}()
 	return flight.output, flight.err
 }
 

@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"work2api/internal/taskguard"
 )
 
 type coalesceKey struct{}
@@ -65,6 +67,7 @@ func coalescedSSE(resp *http.Response, yield LineFunc, body *PreparedStreamBody)
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
+		defer taskguard.Recover("workbuddy.stream", func(err error) { result <- err })
 		result <- streamSSE(&copyResp, func(line string) error {
 			packet := reasoningPacket{line, DecodeFrame(ctx, line)}
 			select {

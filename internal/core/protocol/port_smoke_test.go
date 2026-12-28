@@ -772,6 +772,19 @@ func (r *terminalOnlyReader) Read(p []byte) (int, error) {
 	return copy(p, r.wire), nil
 }
 
+func TestCollapseEnforcesBufferedLimitInStreamingContext(t *testing.T) {
+	wire := "data: " + `{"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"
+	ctx := streamwatch.WithResponseLimit(streamwatch.WithResponseLimit(t.Context(), 32), 0)
+	body, _, _, err := CollapseChatStreamAs(ctx, strings.NewReader(wire), Chat, "m", nil)
+	if !errors.Is(err, streamwatch.ErrResponseTooLarge) || len(body) > 0 {
+		t.Fatal("unbounded buffered reply", len(body), err)
+	}
+	w := httptest.NewRecorder()
+	if _, _, err := ForwardStream(ctx, w, strings.NewReader(wire), Chat, "m"); err != nil || w.Body.String() != wire {
+		t.Fatal("live stream capped", err)
+	}
+}
+
 func TestTotalOnlyUsageBlocksReplayWithoutInventingBreakdown(t *testing.T) {
 	for _, total := range []int{0, 7} {
 		u, known := ResponseUsageFromMap(Chat, map[string]any{"usage": map[string]any{"total_tokens": float64(total)}})

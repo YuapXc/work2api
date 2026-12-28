@@ -15,6 +15,7 @@ import (
 	"work2api/internal/core/provider"
 	"work2api/internal/jsonutil"
 	"work2api/internal/streamwatch"
+	"work2api/internal/taskguard"
 	"work2api/internal/tokenusage"
 	"work2api/internal/trae/auth"
 	"work2api/internal/trae/upstream"
@@ -318,6 +319,10 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 					report.UpstreamFinishReason = usage.FinishReason
 					return r.finishUsage(report, usage, known, readErr, a, session, ref.LocalID, admittedAffinity)
 				}
+				if errors.Is(directErr, streamwatch.ErrResponseTooLarge) {
+					report.NoRouteReplay = true
+					return report, directErr
+				}
 				r.rememberDirectRefusal(key, ent.Direct, status)
 				if ctx.Err() != nil {
 					return report, ctx.Err()
@@ -386,6 +391,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			readerDone := make(chan struct{})
 			go func() {
 				defer close(readerDone)
+				defer taskguard.Recover("trae.stream", func(err error) { pipeWriter.CloseWithError(err) })
 				defer stream.Close()
 				readErr := normalizeStream(pipeWriter, events, first, "trae/"+model, initialUsage, report.EffectiveLimits["max_tokens"])
 				var rejection *provider.APIError

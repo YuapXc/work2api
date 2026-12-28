@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"work2api/internal/taskguard"
 	"work2api/internal/trae/auth"
 )
 
@@ -104,6 +105,8 @@ func (c *Client) personalModelGroups(a *auth.Auth) ([]modelConfigGroup, error) {
 	}
 	desktop := make(chan []modelConfigGroup, 1)
 	go func() {
+		defer close(desktop)
+		defer taskguard.Recover("trae.catalog.ide", nil)
 		groups, _ := c.batchModelGroups(a, true)
 		desktop <- groups
 	}()
@@ -151,6 +154,7 @@ func (c *Client) soloModelGroups(a *auth.Auth) ([]modelConfigGroup, error) {
 	ch := make(chan result, len(modelFunctions))
 	for i, fn := range modelFunctions {
 		go func() {
+			defer taskguard.Recover("trae.catalog.solo", func(err error) { ch <- result{index: i, err: err} })
 			data, err := c.readModelConfig(a, EpModels, modelListBody(fn), 2<<20, false)
 			var models []modelConfig
 			if err == nil {

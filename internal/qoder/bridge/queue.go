@@ -15,6 +15,7 @@ import (
 
 	"work2api/internal/core/provider"
 	"work2api/internal/qoder/cosy"
+	"work2api/internal/taskguard"
 )
 
 type queueCheckKey struct{}
@@ -255,6 +256,7 @@ func queueReady(state queueState) bool {
 }
 
 func (b *Bridge) finishQueue(endpoint, model, requestSet string, began time.Time) {
+	defer taskguard.Recover("qoder.queue.finish", nil)
 	if requestSet == "" || model == "" || b.sess.Identity.Uid == "" {
 		return
 	}
@@ -363,7 +365,11 @@ func (b *Bridge) waitWithBudget(ctx context.Context, deadline time.Time, endpoin
 	return ready, err
 }
 
-func (b *Bridge) pollQueue(ctx context.Context, endpoint string, body map[string]interface{}, extra map[string]string, state queueState, observation *queueObservation) (bool, error) {
+func (b *Bridge) pollQueue(ctx context.Context, endpoint string, body map[string]interface{}, extra map[string]string, state queueState, observation *queueObservation) (ready bool, err error) {
+	defer taskguard.Recover("qoder.queue.poll", func(e error) {
+		observation.reason("internal_error")
+		ready, err = false, e
+	})
 	base, err := url.Parse(endpoint)
 	if err != nil {
 		observation.reason("request_error")

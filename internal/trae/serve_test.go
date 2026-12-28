@@ -2314,7 +2314,7 @@ func TestTraeModelPlanRejectionLeavesOtherModelsUsable(t *testing.T) {
 }
 
 func TestEnterpriseDirectBoundaryAndFallback(t *testing.T) {
-	for _, mode := range []string{"ok", "json", "401", "403", "500", "stream_error", "after_output", "redirect", "canceled", "revoked", "tool", "nonstream"} {
+	for _, mode := range []string{"ok", "json", "json_limit", "401", "403", "500", "stream_error", "after_output", "redirect", "canceled", "revoked", "tool", "nonstream"} {
 		for _, proto := range []provider.Protocol{provider.ProtocolChat, provider.ProtocolAnthropic, provider.ProtocolResponses} {
 			if mode != "ok" && mode != "tool" && mode != "nonstream" && proto != provider.ProtocolChat {
 				continue
@@ -2352,7 +2352,7 @@ func TestEnterpriseDirectBoundaryAndFallback(t *testing.T) {
 							cancel()
 							<-req.Context().Done()
 							return
-						case "json":
+						case "json", "json_limit":
 							w.Header().Set("Content-Type", "application/json")
 							io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":8274}}`)
 							return
@@ -2404,12 +2404,19 @@ func TestEnterpriseDirectBoundaryAndFallback(t *testing.T) {
 						return nil
 					}})
 				}
+				if mode == "json_limit" {
+					ctx = streamwatch.WithResponseLimit(streamwatch.WithResponseLimit(ctx, 32), 0)
+				}
 				w := httptest.NewRecorder()
 				report, err := r.Serve(ctx, provider.ServeRequest{Protocol: proto, Writer: w, Payload: payload})
 				if strings.Contains(w.Body.String(), "direct-secret") || strings.Contains(w.Body.String(), "ide-secret") {
 					t.Fatal("credential leaked into reply")
 				}
 				switch mode {
+				case "json_limit":
+					if !errors.Is(err, streamwatch.ErrResponseTooLarge) || !report.NoRouteReplay || direct.Load() != 1 || native.Load() != 0 {
+						t.Fatal(report, err, direct.Load(), native.Load())
+					}
 				case "tool":
 					if err != nil || native.Load() != 0 || report.FinishReason != "tool_calls" || !strings.Contains(w.Body.String(), "lookup") || !strings.Contains(w.Body.String(), "9007199254740993") {
 						t.Fatal(report, err, w.Body.String())

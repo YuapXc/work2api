@@ -912,8 +912,12 @@ func (w *routeWriter) canTryNext(model string) bool {
 		} `json:"error"`
 	}
 	if w.status == 429 || w.status >= 500 {
-		if json.Unmarshal(w.errorBody.Bytes(), &body) == nil && (body.Error.Type == "reply_loop" || string(body.Error.Code) == `"reply_loop"`) {
-			return false
+		if json.Unmarshal(w.errorBody.Bytes(), &body) == nil {
+			switch body.Error.Type {
+			case "internal_task_error", "response_too_large", "reply_loop":
+				return false
+			}
+			return string(body.Error.Code) != `"reply_loop"`
 		}
 		return true
 	}

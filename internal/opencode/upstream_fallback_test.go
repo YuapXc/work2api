@@ -684,6 +684,23 @@ func TestPreserveExplicitContextRejection(t *testing.T) {
 	}
 }
 
+func BenchmarkResponseRejection(b *testing.B) {
+	raw := `{"error":{"message":"` + strings.Repeat("a", 8192) + `"}}`
+	client := &http.Client{Transport: fallbackTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 400, Body: io.NopCloser(strings.NewReader(raw)), Header: make(http.Header)}, nil
+	})}
+	req, _ := http.NewRequestWithContext(b.Context(), "POST", "https://fixture.invalid", strings.NewReader("{}"))
+	b.ReportAllocs()
+	for b.Loop() {
+		resp, err := doCompatibleInferenceAttempt(client, req, protocol.Responses, 0)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_ = deterministicRequestRejection(resp)
+		resp.Body.Close()
+	}
+}
+
 func TestBufferedRejectionPreservesUsageAndRetryHint(t *testing.T) {
 	const raw = `{"error":{"code":"context_length_exceeded","message":"input too long"},"usage":{"prompt_tokens":17,"completion_tokens":0}}`
 	resp := bufferedErrorResponse(&http.Response{StatusCode: 400, Header: http.Header{"Retry-After": {"8"}}, Body: io.NopCloser(strings.NewReader(raw))})

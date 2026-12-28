@@ -21,6 +21,7 @@ import (
 	"work2api/internal/core/protocol"
 	"work2api/internal/jsonutil"
 	"work2api/internal/statebackup"
+	"work2api/internal/taskguard"
 )
 
 const (
@@ -138,6 +139,7 @@ func (store *PricingStore) Start(ctx context.Context) {
 }
 
 func (store *PricingStore) refreshAndLog(ctx context.Context) {
+	defer taskguard.Recover("opencode.pricing", nil)
 	if err := store.Refresh(ctx); err != nil {
 		if store.logger != nil {
 			store.logger.Warn("models.dev metadata refresh failed", "component", "opencode.models", "error", err)

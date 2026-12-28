@@ -18,6 +18,7 @@ import (
 	"work2api/internal/core/provider"
 	"work2api/internal/requestdiag"
 	"work2api/internal/store"
+	"work2api/internal/taskguard"
 	"work2api/internal/workbuddy/billing"
 	"work2api/internal/workbuddy/credentials"
 	"work2api/internal/workbuddy/models"
@@ -505,6 +506,7 @@ func (r *Runtime) RefreshAllCredits(ctx context.Context, db *store.DB) {
 		wg.Add(1)
 		go func(acc *pool.Account) {
 			defer wg.Done()
+			defer taskguard.Recover("workbuddy.credits", nil)
 			r.RefreshCreditsFor(ctx, db, acc)
 		}(a)
 	}

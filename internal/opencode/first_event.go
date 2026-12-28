@@ -56,12 +56,8 @@ func doCompatibleInferenceAttempt(client *http.Client, req *http.Request, from p
 	start := time.Now()
 	resp, err := doInferenceAttempt(client, req, from, timeout)
 	if from == protocol.Responses && err == nil && resp != nil && (resp.StatusCode == 400 || resp.StatusCode == 404 || resp.StatusCode == 422) && req.GetBody != nil && req.Context().Err() == nil {
-		saved := bufferedErrorResponse(resp)
-		resp = saved
-
-		rejected, errBody := io.ReadAll(saved.Body)
-		_ = saved.Body.Close()
-		saved.Body = io.NopCloser(bytes.NewReader(rejected))
+		saved := resp
+		rejected, errBody := readErrorBody(saved.Body, 1<<20)
 		if errBody == nil && protocol.IsResponseIDRejection(rejected, saved.StatusCode) {
 			original, readErr := req.GetBody()
 			if readErr != nil {
@@ -69,7 +65,7 @@ func doCompatibleInferenceAttempt(client *http.Client, req *http.Request, from p
 			}
 			raw, readErr := io.ReadAll(original)
 			_ = original.Close()
-			if readErr == nil && errBody == nil {
+			if readErr == nil {
 				if corrected, changed := protocol.RecoverResponseIDs(raw, rejected, saved.StatusCode); changed {
 					remaining := timeout
 					if timeout > 0 {

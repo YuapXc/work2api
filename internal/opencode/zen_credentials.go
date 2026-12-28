@@ -13,6 +13,7 @@ import (
 	"work2api/internal/core/protocol"
 	"work2api/internal/core/provider"
 	"work2api/internal/streamwatch"
+	"work2api/internal/taskguard"
 )
 
 const zenInferenceBase = "https://opencode.ai/inference"
@@ -57,6 +58,7 @@ func (c *zenConsole) organization(ctx context.Context, client *http.Client, key 
 }
 
 func readZenOrganization(ctx context.Context, client *http.Client, key string) (string, bool) {
+	defer taskguard.Recover("opencode.zen.organization", nil)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://opencode.ai/console/api/v2/config", nil)
 	if err != nil {
 		return "", false

@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"work2api/internal/taskguard"
 )
 
 type proxyTransport struct {
@@ -283,6 +285,7 @@ func (p *transportPool) CheckHealth(ctx context.Context, target string, timeout 
 		}
 		checks++
 		go func() {
+			defer taskguard.Recover("opencode.proxy.check", func(err error) { results <- proxyHealthResult{proxy: proxy, err: err} })
 			origin := target
 			if last := proxy.probeOrigin.Load(); last != nil {
 				origin = *last

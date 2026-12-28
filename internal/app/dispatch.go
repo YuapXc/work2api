@@ -14,6 +14,7 @@ import (
 	"work2api/internal/requestdiag"
 	"work2api/internal/store"
 	"work2api/internal/streamwatch"
+	"work2api/internal/taskguard"
 	"work2api/internal/tokenusage"
 )
 
@@ -169,6 +170,10 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 			var apiErr *provider.APIError
 			if errors.As(err, &apiErr) {
 				writeAPIErr(writer, apiErr)
+			} else if errors.Is(err, streamwatch.ErrResponseTooLarge) {
+				protocol.WriteError(writer, protocol.Protocol(proto), 502, "上游响应超过缓冲上限", "response_too_large", "")
+			} else if errors.Is(err, taskguard.ErrPanic) {
+				protocol.WriteError(writer, protocol.Protocol(proto), 500, taskguard.ErrPanic.Error(), "internal_task_error", "")
 			} else if errors.Is(err, protocol.ErrToolArgumentsLoop) {
 				protocol.WriteError(writer, protocol.Protocol(proto), 502, err.Error(), "reply_loop", "")
 			} else {
@@ -178,7 +183,8 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 	}
 	if result, ok := r.Context().Value(routeAttemptResultKey{}).(*routeAttemptResult); ok {
 		result.ok = err == nil && (report.Status == "" || report.Status == "ok")
-		result.noReplay = result.noReplay || report.NoRouteReplay || report.InputTokens > 0 || report.OutputTokens > 0 ||
+		result.noReplay = result.noReplay || report.NoRouteReplay || errors.Is(err, taskguard.ErrPanic) || errors.Is(err, streamwatch.ErrResponseTooLarge) ||
+			report.InputTokens > 0 || report.OutputTokens > 0 ||
 			report.Credits != nil && *report.Credits > 0 || positiveCount(report.ReasoningTokens) ||
 			positiveCount(report.CachedTokens) || positiveCount(report.CacheCreationTokens)
 	}

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 	"work2api/internal/core/provider"
+	"work2api/internal/taskguard"
 )
 
 const (
@@ -74,6 +75,7 @@ func (rt *Runtime) verifyProxyAfterError(ctx context.Context, proxy *proxyTransp
 	proxy.probeOrigin.Store(&target)
 	checkCtx := context.WithoutCancel(ctx)
 	go func() {
+		defer taskguard.Recover("opencode.proxy.verify", nil)
 		result := rt.transports.checkClaimedProxy(checkCtx, proxy, target, proxyHealthCheckTimeout)
 		rt.applyProxyHealthResult(result, "upstream HTTP response", status)
 	}()
@@ -117,6 +119,7 @@ func (rt *Runtime) restoreProxy(proxy *proxyTransport) (zenMoved, goMoved int) {
 
 func (rt *Runtime) StartProxyHealthChecks(ctx context.Context) {
 	check := func() {
+		defer taskguard.Recover("opencode.proxy.health", nil)
 		results := rt.transports.CheckHealth(ctx, rt.defaultProxyProbeOrigin(), proxyHealthCheckTimeout)
 		for _, result := range results {
 			rt.applyProxyHealthResult(result, "scheduled health check", 0)
@@ -180,16 +183,25 @@ func (rt *Runtime) refreshModels(ctx context.Context) error {
 	activeSubscription, _ := rt.subscriptionSnapshot()
 	var wg sync.WaitGroup
 	wg.Add(3)
-	go func() { defer wg.Done(); zen = rt.refreshZen(ctx) }()
 	go func() {
 		defer wg.Done()
+		defer taskguard.Recover("opencode.catalog.zen", nil)
+		zen = rt.refreshZen(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		defer taskguard.Recover("opencode.catalog.go", func(err error) { subscriptionErr = err })
 		if activeSubscription {
 			subscriptionErr = rt.refreshSubscriptionCatalog(ctx)
 		} else if rt.goKeyCount() > 0 {
 			goModels = rt.refreshTier(ctx, rt.cfg.Upstream.Go, rt.goNodes)
 		}
 	}()
-	go func() { defer wg.Done(); capabilities, capabilitiesErr = rt.refreshProtocolCapabilities(ctx) }()
+	go func() {
+		defer wg.Done()
+		defer taskguard.Recover("opencode.catalog.capabilities", func(err error) { capabilitiesErr = err })
+		capabilities, capabilitiesErr = rt.refreshProtocolCapabilities(ctx)
+	}()
 	wg.Wait()
 	saveMu.Lock()
 	defer saveMu.Unlock()
@@ -227,6 +239,7 @@ func (rt *Runtime) refreshModels(ctx context.Context) error {
 func (rt *Runtime) StartModelRefresh(ctx context.Context) {
 	go func() {
 		refresh := func() {
+			defer taskguard.Recover("opencode.catalog.refresh", nil)
 			if err := rt.RefreshModels(ctx); err != nil && ctx.Err() == nil && rt.logger != nil {
 				rt.logger.Warn("model catalog refresh failed", "component", "opencode.models", "error", err)
 			}

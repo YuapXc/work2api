@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 	"work2api/internal/core/provider"
+	"work2api/internal/taskguard"
 
 	"work2api/internal/qoder/cosy"
 )
@@ -264,6 +265,15 @@ func TestResourceRejectionsDoNotReplayOrEmitSuccess(t *testing.T) {
 				t.Fatal(err, hits.Load(), emitted)
 			}
 		})
+	}
+}
+
+func TestQueueWorkerPanicSignalsWaiter(t *testing.T) {
+	ctx, snapshot := WithQueueDiagnostics(t.Context())
+	ctx = WithQueueDispatchCheck(ctx, func(context.Context) error { panic("private fixture") })
+	ready, err := (&Bridge{}).waitWithBudget(ctx, time.Now().Add(time.Second), "https://fixture.invalid", map[string]any{"request_set_id": "probe"}, nil, queueState{Model: "fixture"})
+	if ready || !errors.Is(err, taskguard.ErrPanic) || snapshot().ExitReason != "internal_error" {
+		t.Fatal(ready, err, snapshot())
 	}
 }
 
