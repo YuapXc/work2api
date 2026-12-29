@@ -184,6 +184,9 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 	defer cancel()
 	resp, upstreamRoute, err := rt.doUpstream(requestCtx, route, bodies, ids)
 	if err != nil {
+		if errors.Is(err, streamwatch.ErrResponseTooLarge) {
+			return responseTooLarge(w, external, ids.Request, provider.UsageReport{}), err
+		}
 		rt.logger.Warn("all upstream attempts failed", "component", "opencode.upstream", "request_id", ids.Request, "model", model, "error", err)
 
 		if protocol.ClientCanceled(ctx, err) {

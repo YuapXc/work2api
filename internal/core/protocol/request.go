@@ -1298,6 +1298,63 @@ func ResponseCallArguments(value any) (string, error) {
 }
 
 var responseItemIDLengthError = regexp.MustCompile(`(?i)invalid ['"]input\[([0-9]+)\]\.(id|call_id)['"][^\n]{0,1000}expected a string with maximum length`)
+var relayedCallIDError = regexp.MustCompile(`(?i)invalid ['"]input\[[0-9]+\]\.call_id['"][^\n]{0,1000}expected a string with maximum length 64\b`)
+var longHistoryID = regexp.MustCompile(`"(?:id|tool_call_id|tool_use_id)"\s*:\s*"[^"]{65}`)
+
+func RelayedCallIDRefusal(message string) bool { return relayedCallIDError.MatchString(message) }
+
+// Bound only the history links. IDs inside tool input, content or metadata
+// belong to the application and must not be rewritten by a relay.
+func BoundHistoryCallIDs(from Protocol, raw []byte) ([]byte, bool) {
+	if from != Chat && from != Anthropic || !bytes.Contains(raw, []byte(`"tool`)) || !longHistoryID.Match(raw) {
+		return raw, false
+	}
+	var payload map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&payload) != nil || jsonutil.EnsureEOF(dec) != nil {
+		return raw, false
+	}
+	changed := false
+	bound := func(m map[string]any, field string) {
+		if id, _ := m[field].(string); len(id) > 64 {
+			m[field] = BoundCallID(id)
+			changed = true
+		}
+	}
+	for _, item := range jsonutil.SliceAt(payload, "messages") {
+		m, _ := item.(map[string]any)
+		if from == Chat {
+			switch m["role"] {
+			case "assistant":
+				for _, v := range jsonutil.SliceAt(m, "tool_calls") {
+					call, _ := v.(map[string]any)
+					bound(call, "id")
+				}
+			case "tool":
+				bound(m, "tool_call_id")
+			}
+			continue
+		}
+		for _, v := range jsonutil.SliceAt(m, "content") {
+			block, _ := v.(map[string]any)
+			if m["role"] == "assistant" && block["type"] == "tool_use" {
+				bound(block, "id")
+			}
+			if m["role"] == "user" && block["type"] == "tool_result" {
+				bound(block, "tool_use_id")
+			}
+		}
+	}
+	if !changed {
+		return raw, false
+	}
+	corrected, err := json.Marshal(payload)
+	if err != nil {
+		return raw, false
+	}
+	return corrected, true
+}
 
 func IsResponseIDRejection(rejection []byte, status int) bool {
 	if status != 400 && status != 404 && status != 422 {
@@ -1307,6 +1364,11 @@ func IsResponseIDRejection(rejection []byte, status int) bool {
 	if json.Unmarshal(rejection, &errDoc) != nil {
 		return false
 	}
+	for _, k := range []string{"usage", "output", "content", "choices"} {
+		if v := errDoc[k]; len(v) > 0 && !bytes.Equal(v, []byte("null")) {
+			return false
+		}
+	}
 	var failure struct {
 		Message string `json:"message"`
 	}
@@ -1314,7 +1376,8 @@ func IsResponseIDRejection(rejection []byte, status int) bool {
 		return false
 	}
 	message := strings.ToLower(failure.Message)
-	return strings.Contains(message, "created under a different") && strings.Contains(message, "resource") || responseItemIDLengthError.MatchString(message)
+	return strings.Contains(message, "created under a different") && strings.Contains(message, "resource") ||
+		strings.Contains(message, "input[") && responseItemIDLengthError.MatchString(message)
 }
 
 // RecoverResponseIDs preserves tool links while removing refused optional item IDs.

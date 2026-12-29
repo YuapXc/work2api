@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 	"work2api/internal/streamwatch"
 
 	"work2api/internal/core/protocol"
@@ -22,7 +21,7 @@ import (
 
 func (rt *Runtime) doUpstream(ctx context.Context, route Route, bodies routeBody, ids RequestIDs) (*http.Response, Route, error) {
 	resp, effectiveRoute, attempts, err := rt.doUpstreamTiers(ctx, route, bodies, ids, 0)
-	if err != nil || resp == nil || resp.StatusCode != http.StatusBadRequest {
+	if err != nil || resp == nil || resp.StatusCode != http.StatusBadRequest || rejectionConsumed(resp) || attempts >= rt.cfg.Retry.MaxAttempts {
 		return resp, effectiveRoute, err
 	}
 	resp = bufferedErrorResponse(resp)
@@ -40,6 +39,10 @@ func (rt *Runtime) doUpstream(ctx context.Context, route Route, bodies routeBody
 		originalUID = *ids.AccountUID
 	}
 	retryResp, retryRoute, _, retryErr := rt.doUpstreamTiers(ctx, effectiveRoute, stripped, ids, attempts)
+	if rejectionConsumed(retryResp) || errors.Is(retryErr, streamwatch.ErrResponseTooLarge) {
+		_ = resp.Body.Close()
+		return retryResp, retryRoute, retryErr
+	}
 	if retryErr != nil || retryResp == nil || retryResp.StatusCode/100 != 2 {
 		if retryResp != nil {
 			drainAndClose(retryResp.Body)
@@ -142,10 +145,10 @@ func (rt *Runtime) doUpstreamTiers(ctx context.Context, route Route, bodies rout
 		lastErr = provider.CheckDispatch(ctx, provider.AccountRef{Provider: runtimeName, LocalID: "opencode:anonymous"}, runtimePrefix+route.ID)
 	}
 	if route.Anonymous && lastErr == nil {
-		resp, err, used := rt.doAnonymousUpstream(ctx, route, bodies, ids)
+		resp, err, used := rt.doAnonymousUpstream(ctx, route, bodies, ids, attemptOffset)
 		attempts += used
-		if err == nil && resp != nil && resp.StatusCode/100 == 2 {
-			return resp, route, attempts, nil
+		if err == nil && resp != nil && resp.StatusCode/100 == 2 || errors.Is(err, streamwatch.ErrResponseTooLarge) {
+			return resp, route, attempts, err
 		}
 		lastResponse, lastErr = resp, err
 		if err == nil && deterministicRequestRejection(resp) {
@@ -166,6 +169,13 @@ func (rt *Runtime) doUpstreamTiers(ctx context.Context, route Route, bodies rout
 		keyTiers = []Tier{route.Tier}
 	}
 	for _, tier := range keyTiers {
+		limit := rt.cfg.Retry.MaxAttempts
+		if attemptOffset > 0 {
+			limit -= attempts
+			if limit <= 0 {
+				break
+			}
+		}
 		if lastResponse != nil {
 			lastResponse = bufferedErrorResponse(lastResponse)
 		}
@@ -173,7 +183,7 @@ func (rt *Runtime) doUpstreamTiers(ctx context.Context, route Route, bodies rout
 		keyRoute.Tier = tier
 		keyRoute.Anonymous = false
 		keyRoute.Protocol = route.ProtocolFor(tier)
-		resp, err, used := rt.doKeyUpstream(ctx, keyRoute, bodies, ids, attempts)
+		resp, err, used := rt.doKeyUpstream(ctx, keyRoute, bodies, ids, attempts, limit)
 		attempts += used
 		if ctx.Err() != nil {
 			if lastResponse != nil {
@@ -184,11 +194,11 @@ func (rt *Runtime) doUpstreamTiers(ctx context.Context, route Route, bodies rout
 			}
 			return nil, keyRoute, attempts, ctx.Err()
 		}
-		if err == nil && resp != nil && resp.StatusCode/100 == 2 {
+		if err == nil && resp != nil && (resp.StatusCode/100 == 2 || rejectionConsumed(resp)) || errors.Is(err, streamwatch.ErrResponseTooLarge) {
 			if lastResponse != nil {
 				_ = lastResponse.Body.Close()
 			}
-			return resp, keyRoute, attempts, nil
+			return resp, keyRoute, attempts, err
 		}
 		if tier == TierGo && rt.goKeyCount() > 0 && attempts < rt.cfg.Retry.MaxAttempts && err == nil &&
 			route.Protocols[TierZen] != "" && modelTierRejection(resp, TierGo, route.ID) {
@@ -208,6 +218,10 @@ func (rt *Runtime) doUpstreamTiers(ctx context.Context, route Route, bodies rout
 				if zenResp != nil && zenErr == nil {
 					_ = resp.Body.Close()
 					return zenResp, free, attempts + used, nil
+				}
+				if errors.Is(zenErr, streamwatch.ErrResponseTooLarge) {
+					_ = resp.Body.Close()
+					return nil, free, attempts + used, zenErr
 				}
 				if zenResp != nil {
 					_ = zenResp.Body.Close()
@@ -248,7 +262,34 @@ func (rt *Runtime) doUpstreamTiers(ctx context.Context, route Route, bodies rout
 // Preserve a real rejection while trying a different tier. A subsequent
 // connection failure must not hide its status, Retry-After or provider body.
 // Only error bodies are buffered; successful generation stays streaming.
-type bufferedErrorBody struct{ *bytes.Buffer }
+type bufferedErrorBody struct {
+	*bytes.Buffer
+	consumed bool
+}
+
+func bufferedRejection(data []byte) *bufferedErrorBody {
+	body := &bufferedErrorBody{Buffer: bytes.NewBuffer(data)}
+	if bytes.Contains(data, []byte(`"usage"`)) {
+		var value map[string]any
+		if json.Unmarshal(data, &value) == nil {
+			u, _ := protocol.ResponseUsageFromMap(protocol.Chat, value)
+			body.consumed = u.Consumed()
+			if !body.consumed {
+				u, _ = protocol.ResponseUsageFromMap(protocol.Anthropic, value)
+				body.consumed = u.Consumed()
+			}
+		}
+	}
+	return body
+}
+
+func rejectionConsumed(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	b, ok := resp.Body.(*bufferedErrorBody)
+	return ok && b.consumed
+}
 
 func (*bufferedErrorBody) Close() error { return nil }
 
@@ -272,7 +313,7 @@ func bufferedErrorResponse(resp *http.Response) *http.Response {
 	_ = resp.Body.Close()
 	copy := *resp
 	copy.Header = resp.Header.Clone()
-	copy.Body = &bufferedErrorBody{bytes.NewBuffer(body)}
+	copy.Body = bufferedRejection(body)
 	copy.ContentLength = int64(len(body))
 	copy.Header.Del("Content-Length")
 	return &copy
@@ -280,7 +321,7 @@ func bufferedErrorResponse(resp *http.Response) *http.Response {
 
 // doAnonymousUpstream tries every currently available proxy at most once via
 // the shared "public" credential lane.
-func (rt *Runtime) doAnonymousUpstream(ctx context.Context, route Route, bodies routeBody, ids RequestIDs) (response *http.Response, resultErr error, used int) {
+func (rt *Runtime) doAnonymousUpstream(ctx context.Context, route Route, bodies routeBody, ids RequestIDs, attemptOffset int) (response *http.Response, resultErr error, used int) {
 	var lastResponse *http.Response
 	lastUID := ""
 	defer func() {
@@ -295,6 +336,9 @@ func (rt *Runtime) doAnonymousUpstream(ctx context.Context, route Route, bodies 
 	cursor := rt.anonymous.CursorFor(ids.Session)
 	base := rt.anonymousBase()
 	limit := rt.anonymous.Len()
+	if attemptOffset > 0 {
+		limit = min(limit, rt.cfg.Retry.MaxAttempts-attemptOffset)
+	}
 	attempts := 0
 	body, err := bodies(TierZen)
 	if err != nil {
@@ -337,9 +381,9 @@ func (rt *Runtime) doAnonymousUpstream(ctx context.Context, route Route, bodies 
 		if ids.AccountUID != nil {
 			*ids.AccountUID = "opencode:anonymous"
 		}
-		resp, err := doCompatibleInferenceAttempt(node.proxy.client, req, route.Protocol, time.Duration(rt.cfg.Performance.AttemptTimeoutSeconds)*time.Second, func() error {
+		resp, err := rt.relayAttempt(node.proxy.client, req, route.Protocol, route.ID, attemptBody, &attempts, rt.cfg.Retry.MaxAttempts-attemptOffset, func() error {
 			return provider.CheckDispatch(ctx, provider.AccountRef{Provider: runtimeName, LocalID: "opencode:anonymous"}, runtimePrefix+route.ID)
-		})
+		}, false)
 		err = classifyProxyRoute(node.proxy, err)
 		var denied *dispatchRecheckError
 		if errors.As(err, &denied) {
@@ -350,6 +394,9 @@ func (rt *Runtime) doAnonymousUpstream(ctx context.Context, route Route, bodies 
 			attemptStatus = resp.StatusCode
 		}
 		streamwatch.AttemptResult(req.Context(), attemptStatus)
+		if errors.Is(err, streamwatch.ErrResponseTooLarge) || rejectionConsumed(resp) {
+			return resp, err, attempts
+		}
 		if resp != nil {
 			if lastResponse != nil && lastResponse != resp {
 				_ = lastResponse.Body.Close()
@@ -508,7 +555,7 @@ func anonymousTool(proto protocol.Protocol, name string) map[string]any {
 	}
 }
 
-func (rt *Runtime) doKeyUpstream(ctx context.Context, route Route, bodies routeBody, ids RequestIDs, attemptOffset int) (response *http.Response, resultErr error, used int) {
+func (rt *Runtime) doKeyUpstream(ctx context.Context, route Route, bodies routeBody, ids RequestIDs, attemptOffset, limit int) (response *http.Response, resultErr error, used int) {
 	if active, _ := rt.subscriptionSnapshot(); route.Tier == TierGo && active {
 		return rt.doSubscriptionUpstream(ctx, route, bodies, ids, attemptOffset)
 	}
@@ -536,7 +583,7 @@ func (rt *Runtime) doKeyUpstream(ctx context.Context, route Route, bodies routeB
 	attempts := 0
 	var body []byte
 	visited := 0
-	for attempts < rt.cfg.Retry.MaxAttempts && visited < nodes.Len()*rt.cfg.Retry.MaxAttempts {
+	for attempts < limit && visited < nodes.Len()*limit {
 		if ctx.Err() != nil {
 			if lastErr == nil {
 				lastErr = ctx.Err()
@@ -594,9 +641,9 @@ func (rt *Runtime) doKeyUpstream(ctx context.Context, route Route, bodies routeB
 		if ids.AccountUID != nil {
 			*ids.AccountUID = uid
 		}
-		resp, err := doCompatibleInferenceAttempt(proxy.client, req, route.Protocol, time.Duration(rt.cfg.Performance.AttemptTimeoutSeconds)*time.Second, func() error {
+		resp, err := rt.relayAttempt(proxy.client, req, route.Protocol, route.ID, attemptBody, &attempts, rt.cfg.Retry.MaxAttempts-attemptOffset, func() error {
 			return provider.CheckDispatch(ctx, provider.AccountRef{Provider: runtimeName, LocalID: uid}, runtimePrefix+route.ID)
-		})
+		}, false)
 		err = classifyProxyRoute(proxy, err)
 		var denied *dispatchRecheckError
 		if errors.As(err, &denied) {
@@ -607,6 +654,9 @@ func (rt *Runtime) doKeyUpstream(ctx context.Context, route Route, bodies routeB
 			attemptStatus = resp.StatusCode
 		}
 		streamwatch.AttemptResult(req.Context(), attemptStatus)
+		if errors.Is(err, streamwatch.ErrResponseTooLarge) || rejectionConsumed(resp) {
+			return resp, err, attempts
+		}
 		if resp != nil {
 			if lastResponse != nil && lastResponse != resp {
 				_ = lastResponse.Body.Close()
@@ -767,6 +817,9 @@ func deterministicRequestRejection(resp *http.Response) bool {
 	if resp == nil {
 		return false
 	}
+	if rejectionConsumed(resp) {
+		return true
+	}
 	if resp.StatusCode == http.StatusRequestEntityTooLarge {
 		return true
 	}
@@ -790,6 +843,9 @@ func deterministicRequestRejection(resp *http.Response) bool {
 	for _, field := range []string{"message", "msg"} {
 		value, _ := envelope[field].(string)
 		value = strings.ToLower(value)
+		if strings.Contains(value, ".call_id") && protocol.RelayedCallIDRefusal(value) {
+			return true
+		}
 		for _, marker := range []string{"maximum context length", "context length exceeded", "prompt is too long", "request body too large", "invalid json", "malformed json"} {
 			if strings.Contains(value, marker) {
 				return true

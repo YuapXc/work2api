@@ -925,7 +925,7 @@ func TestPortalKeyFilteringDoesNotConsumeUpstreamAttempts(t *testing.T) {
 	route := Route{ID: "paid-model", Tier: TierZen, Protocol: protocol.Chat}
 	bodies := map[Tier][]byte{TierZen: []byte(`{"model":"paid-model"}`)}
 	accountUID := ""
-	resp, e, attempts := rt.doKeyUpstream(ctx, route, fixtureRouteBodies(bodies), RequestIDs{AccountUID: &accountUID}, 0)
+	resp, e, attempts := rt.doKeyUpstream(ctx, route, fixtureRouteBodies(bodies), RequestIDs{AccountUID: &accountUID}, 0, rt.cfg.Retry.MaxAttempts)
 	if e != nil || resp == nil || calls != 1 || attempts != 1 || accountUID != uid {
 		t.Fatal("authorized key starved by scope filtering", e, calls, attempts, accountUID)
 	}
@@ -935,7 +935,7 @@ func TestPortalKeyFilteringDoesNotConsumeUpstreamAttempts(t *testing.T) {
 	revoked := provider.WithInvocation(context.Background(), provider.Invocation{Caller: provider.Caller{UserID: 1, AccountScope: map[string]bool{uid: true}}, Check: func(context.Context, provider.AccountRef, string) error {
 		return provider.NewAPIError(403, "revoked", "forbidden")
 	}})
-	if resp, e, _ = rt.doKeyUpstream(revoked, route, fixtureRouteBodies(bodies), RequestIDs{}, 0); resp != nil || e == nil || calls != 0 {
+	if resp, e, _ = rt.doKeyUpstream(revoked, route, fixtureRouteBodies(bodies), RequestIDs{}, 0, rt.cfg.Retry.MaxAttempts); resp != nil || e == nil || calls != 0 {
 		t.Fatal("revoked credential dispatched", resp, e, calls)
 	}
 	if got := toStringSlice([]string{"kept-key"}); len(got) != 1 || got[0] != "kept-key" {
@@ -969,7 +969,7 @@ func TestSingleAllowedKeyRetainsTransientRetryBudget(t *testing.T) {
 		t.Fatal(e)
 	}
 	rt := &Runtime{cfg: Config{Retry: RetryConfig{MaxAttempts: 2}, Upstream: UpstreamConfig{Zen: "https://upstream.invalid"}}, zenNodes: nodes, transports: transports, catalog: NewCatalog(TierZen, nil)}
-	resp, e, attempts := rt.doKeyUpstream(context.Background(), Route{ID: "paid-model", Tier: TierZen, Protocol: protocol.Chat}, fixtureRouteBodies(map[Tier][]byte{TierZen: []byte(`{}`)}), RequestIDs{}, 0)
+	resp, e, attempts := rt.doKeyUpstream(context.Background(), Route{ID: "paid-model", Tier: TierZen, Protocol: protocol.Chat}, fixtureRouteBodies(map[Tier][]byte{TierZen: []byte(`{}`)}), RequestIDs{}, 0, rt.cfg.Retry.MaxAttempts)
 	if e != nil || resp == nil || resp.StatusCode != 200 || attempts != 2 || calls != 2 {
 		t.Fatal("single-key transient retries changed", e, attempts, calls)
 	}
@@ -1005,7 +1005,7 @@ func TestSSEHeadFailureUsesExistingRetryBudget(t *testing.T) {
 			t.Fatal(e)
 		}
 		rt := &Runtime{cfg: Config{Retry: RetryConfig{MaxAttempts: 2}, Upstream: UpstreamConfig{Zen: "https://upstream.invalid"}}, zenNodes: nodes, transports: transports, catalog: NewCatalog(TierZen, nil)}
-		resp, e, attempts := rt.doKeyUpstream(context.Background(), Route{ID: "model", Tier: TierZen, Protocol: protocol.Chat}, fixtureRouteBodies(map[Tier][]byte{TierZen: []byte(`{}`)}), RequestIDs{}, 0)
+		resp, e, attempts := rt.doKeyUpstream(context.Background(), Route{ID: "model", Tier: TierZen, Protocol: protocol.Chat}, fixtureRouteBodies(map[Tier][]byte{TierZen: []byte(`{}`)}), RequestIDs{}, 0, rt.cfg.Retry.MaxAttempts)
 		if e != nil || resp == nil {
 			t.Fatal(kind, e)
 		}

@@ -2335,7 +2335,7 @@ func TestTraeModelPlanRejectionLeavesOtherModelsUsable(t *testing.T) {
 }
 
 func TestEnterpriseDirectBoundaryAndFallback(t *testing.T) {
-	for _, mode := range []string{"ok", "json", "json_limit", "401", "403", "500", "stream_error", "after_output", "redirect", "canceled", "revoked", "tool", "nonstream"} {
+	for _, mode := range []string{"ok", "json", "json_limit", "401", "403", "500", "stream_error", "json_consumed", "http_consumed", "stream_consumed", "stream_eof", "stream_empty", "after_output", "redirect", "canceled", "revoked", "tool", "nonstream"} {
 		for _, proto := range []provider.Protocol{provider.ProtocolChat, provider.ProtocolAnthropic, provider.ProtocolResponses} {
 			if mode != "ok" && mode != "tool" && mode != "nonstream" && proto != provider.ProtocolChat {
 				continue
@@ -2372,6 +2372,22 @@ func TestEnterpriseDirectBoundaryAndFallback(t *testing.T) {
 						case "canceled":
 							cancel()
 							<-req.Context().Done()
+							return
+						case "json_consumed", "http_consumed":
+							w.Header().Set("Content-Type", "application/json")
+							if mode == "http_consumed" {
+								w.WriteHeader(503)
+							}
+							io.WriteString(w, `{"error":{"message":"direct-secret"},"usage":{"prompt_tokens":7,"completion_tokens":2}}`)
+							return
+						case "stream_consumed", "stream_eof", "stream_empty":
+							w.Header().Set("Content-Type", "text/event-stream")
+							io.WriteString(w, `data: {"usage":{"prompt_tokens":7,"completion_tokens":2},"choices":[]}`+"\n\n")
+							if mode == "stream_consumed" {
+								io.WriteString(w, `data: {"error":{"message":"direct-secret","type":"invalid_request_error"}}`+"\n\n")
+							} else if mode == "stream_empty" {
+								io.WriteString(w, `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+							}
 							return
 						case "json", "json_limit":
 							w.Header().Set("Content-Type", "application/json")
@@ -2434,6 +2450,10 @@ func TestEnterpriseDirectBoundaryAndFallback(t *testing.T) {
 					t.Fatal("credential leaked into reply")
 				}
 				switch mode {
+				case "json_consumed", "http_consumed", "stream_consumed", "stream_eof", "stream_empty":
+					if err == nil || !report.NoRouteReplay || report.InputTokens != 7 || report.OutputTokens != 2 || native.Load() != 0 || direct.Load() != 1 || strings.Contains(err.Error(), "direct-secret") {
+						t.Fatal(report, err, direct.Load(), native.Load())
+					}
 				case "json_limit":
 					if !errors.Is(err, streamwatch.ErrResponseTooLarge) || !report.NoRouteReplay || direct.Load() != 1 || native.Load() != 0 {
 						t.Fatal(report, err, direct.Load(), native.Load())

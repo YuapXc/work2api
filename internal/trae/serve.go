@@ -321,6 +321,11 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 					report.UpstreamFinishReason = usage.FinishReason
 					return r.finishUsage(report, usage, known, readErr, a, session, ref.LocalID, admittedAffinity)
 				}
+				var consumed *directUsageError
+				if errors.As(directErr, &consumed) {
+					consumed.usage.ApplyTo(&report, true)
+					return report, provider.NewAPIError(502, consumed.Error(), "upstream_error")
+				}
 				if errors.Is(directErr, streamwatch.ErrResponseTooLarge) {
 					report.NoRouteReplay = true
 					return report, directErr

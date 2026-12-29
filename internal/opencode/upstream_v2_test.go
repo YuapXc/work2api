@@ -287,7 +287,7 @@ func TestSubscriptionDeviceAuthorizationAndPersistence(t *testing.T) {
 	accountUID := ""
 	resp, err, attempts := rt.doKeyUpstream(t.Context(), route, func(Tier) ([]byte, error) {
 		return []byte(`{"model":"m","stream":false,"messages":[{"role":"user","content":"hi"}],"metadata":{"n":9007199254740993}}`), nil
-	}, RequestIDs{AccountUID: &accountUID}, 0)
+	}, RequestIDs{AccountUID: &accountUID}, 0, rt.cfg.Retry.MaxAttempts)
 	if err != nil || resp == nil || resp.StatusCode != 200 || attempts != 1 || modelCalls.Load() != 1 || accountUID != uid {
 		t.Fatal("subscription call failed", err, attempts)
 	}
@@ -421,7 +421,7 @@ func TestRetryKeepsRejectionAfterTransportFailure(t *testing.T) {
 				}})
 			}
 			uid := ""
-			resp, err, _ := rt.doKeyUpstream(ctx, Route{ID: "m", Tier: TierZen, Protocol: protocol.Chat}, func(Tier) ([]byte, error) { return []byte(`{"model":"m","stream":false}`), nil }, RequestIDs{AccountUID: &uid}, 0)
+			resp, err, _ := rt.doKeyUpstream(ctx, Route{ID: "m", Tier: TierZen, Protocol: protocol.Chat}, func(Tier) ([]byte, error) { return []byte(`{"model":"m","stream":false}`), nil }, RequestIDs{AccountUID: &uid}, 0, rt.cfg.Retry.MaxAttempts)
 			if rejectedClosed.Load() != 1 {
 				t.Fatal("physical error response leaked", rejectedClosed.Load())
 			}
@@ -482,7 +482,7 @@ func TestSubscription401RecoveryHasNoKeyFallback(t *testing.T) {
 				offset = rt.cfg.Retry.MaxAttempts - 1
 			}
 			route := Route{ID: "m", Tier: TierGo, Protocol: protocol.Chat, KeyTiers: []Tier{TierGo}}
-			resp, err, attempts := rt.doKeyUpstream(ctx, route, func(Tier) ([]byte, error) { return []byte(`{"model":"m","stream":false}`), nil }, RequestIDs{}, offset)
+			resp, err, attempts := rt.doKeyUpstream(ctx, route, func(Tier) ([]byte, error) { return []byte(`{"model":"m","stream":false}`), nil }, RequestIDs{}, offset, rt.cfg.Retry.MaxAttempts)
 			if mode == "revoked" {
 				if err == nil || resp != nil || calls.Load() != 1 || refreshes.Load() != 0 {
 					t.Fatal("revoked call was retried", err, calls.Load(), refreshes.Load())

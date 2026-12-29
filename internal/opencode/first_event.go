@@ -49,12 +49,121 @@ func classifyProxyRoute(proxy *proxyTransport, err error) error {
 func (e *attemptError) Error() string { return fmt.Sprintf("%v [phase=%s]", e.err, e.phase) }
 func (e *attemptError) Unwrap() error { return e.err }
 
+type relayKey struct {
+	scheme, host, path, model string
+	protocol                  protocol.Protocol
+}
+
+func requestWithBody(req *http.Request, body []byte) *http.Request {
+	retry := req.Clone(req.Context())
+	retry.ContentLength = int64(len(body))
+	retry.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+	retry.Body, _ = retry.GetBody()
+	return retry
+}
+
+func relayedRefusal(resp *http.Response) bool {
+	if resp == nil || (resp.StatusCode != 400 && resp.StatusCode != 422) {
+		return false
+	}
+	b, ok := resp.Body.(*bufferedErrorBody)
+	if !ok || !bytes.Contains(b.Bytes(), []byte("call_id")) {
+		return false
+	}
+	var fail struct {
+		Error struct {
+			Message                         string
+			Usage, Output, Content, Choices json.RawMessage
+		}
+		Usage, Output, Content, Choices, Response json.RawMessage
+	}
+	if json.Unmarshal(b.Bytes(), &fail) != nil || !protocol.RelayedCallIDRefusal(fail.Error.Message) {
+		return false
+	}
+	for _, field := range []json.RawMessage{fail.Usage, fail.Output, fail.Content, fail.Choices, fail.Response, fail.Error.Usage, fail.Error.Output, fail.Error.Content, fail.Error.Choices} {
+		if len(field) > 0 && !bytes.Equal(field, []byte("null")) {
+			return false
+		}
+	}
+	return true
+}
+
+// A Chat/Messages relay can be backed by Responses. Learn its limit only
+// after a successful correction, scoped to this runtime, endpoint and model.
+func (rt *Runtime) relayAttempt(client *http.Client, req *http.Request, from protocol.Protocol, model string, body []byte, attempts *int, limit int, recheck func() error, subscription bool) (*http.Response, error) {
+	timeout := time.Duration(rt.cfg.Performance.AttemptTimeoutSeconds) * time.Second
+	start := time.Now()
+	key := relayKey{req.URL.Scheme, req.URL.Host, req.URL.Path, model, from}
+	chat := from == protocol.Chat || from == protocol.Anthropic
+	learned := false
+	if chat {
+		rt.relayMu.RLock()
+		learned = rt.relayIDs[key]
+		rt.relayMu.RUnlock()
+		if learned {
+			if fixed, changed := protocol.BoundHistoryCallIDs(from, body); changed {
+				req = requestWithBody(req, fixed)
+			}
+		}
+	}
+	var resp *http.Response
+	var err error
+	initial := *attempts
+	if subscription || initial >= limit {
+		resp, err = doInferenceAttempt(client, req, from, timeout)
+	} else {
+		resp, err = doCompatibleInferenceAttempt(client, req, from, timeout, func() error {
+			if err := recheck(); err != nil {
+				return err
+			}
+			*attempts++
+			return nil
+		})
+	}
+	if !chat || learned || err != nil || *attempts != initial || *attempts >= limit || req.Context().Err() != nil || !relayedRefusal(resp) || resp.Request != nil && resp.Request.URL.Path != req.URL.Path {
+		return resp, err
+	}
+	corrected, changed := protocol.BoundHistoryCallIDs(from, body)
+	if !changed {
+		return resp, nil
+	}
+	if err := recheck(); err != nil {
+		_ = resp.Body.Close()
+		return nil, &dispatchRecheckError{err}
+	}
+	if timeout > 0 {
+		timeout -= time.Since(start)
+		if timeout <= 0 {
+			return resp, nil
+		}
+	}
+	*attempts++
+	streamwatch.StartAttempt(req.Context())
+	next, err := doInferenceAttempt(client, requestWithBody(req, corrected), from, timeout)
+	if err != nil && req.Context().Err() == nil && !errors.Is(err, streamwatch.ErrResponseTooLarge) {
+		return resp, nil
+	}
+	_ = resp.Body.Close()
+	if err == nil && next != nil && next.StatusCode/100 == 2 {
+		rt.relayMu.Lock()
+		if rt.relayIDs == nil || len(rt.relayIDs) >= 512 {
+			rt.relayIDs = make(map[relayKey]bool)
+		}
+		rt.relayIDs[key] = true
+		rt.relayMu.Unlock()
+	}
+	return next, err
+}
+
 // Only a missing official 2.1 route can fall back to its 2.0 equivalent.
 // Reuse the identity, body and remaining first-event budget; never replay a
 // generated response or interpret an authentication/payload error as a route miss.
 func doCompatibleInferenceAttempt(client *http.Client, req *http.Request, from protocol.Protocol, timeout time.Duration, recheck ...func() error) (*http.Response, error) {
 	start := time.Now()
 	resp, err := doInferenceAttempt(client, req, from, timeout)
+	if rejectionConsumed(resp) {
+		return resp, err
+	}
 	if from == protocol.Responses && err == nil && resp != nil && (resp.StatusCode == 400 || resp.StatusCode == 404 || resp.StatusCode == 422) && req.GetBody != nil && req.Context().Err() == nil {
 		saved := resp
 		rejected, errBody := readErrorBody(saved.Body, 1<<20)
@@ -78,16 +187,17 @@ func doCompatibleInferenceAttempt(client *http.Client, req *http.Request, from p
 								return nil, &dispatchRecheckError{e}
 							}
 						}
-						retry := req.Clone(req.Context())
-						retry.Body = io.NopCloser(bytes.NewReader(corrected))
-						retry.ContentLength = int64(len(corrected))
-						retry.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(corrected)), nil }
+						retry := requestWithBody(req, corrected)
 
 						streamwatch.StartAttempt(req.Context())
 						next, e := doInferenceAttempt(client, retry, from, remaining)
 						if e == nil {
 							_ = saved.Body.Close()
 							return next, nil
+						}
+						if errors.Is(e, streamwatch.ErrResponseTooLarge) {
+							_ = saved.Body.Close()
+							return nil, e
 						}
 						if req.Context().Err() != nil {
 							_ = saved.Body.Close()
@@ -142,6 +252,10 @@ func doCompatibleInferenceAttempt(client *http.Client, req *http.Request, from p
 	streamwatch.StartAttempt(req.Context())
 	next, nextErr := doInferenceAttempt(client, old, from, remaining)
 	if nextErr != nil {
+		if errors.Is(nextErr, streamwatch.ErrResponseTooLarge) {
+			_ = saved.Body.Close()
+			return nil, nextErr
+		}
 		if req.Context().Err() != nil {
 			_ = saved.Body.Close()
 			return nil, req.Context().Err()
@@ -183,6 +297,11 @@ func doInferenceAttempt(client *http.Client, req *http.Request, from protocol.Pr
 	expired := timedOut
 	mu.Unlock()
 	if expired {
+		if rejectionConsumed(resp) {
+			cancel()
+			resp.StatusCode, resp.Status = http.StatusGatewayTimeout, "504 Gateway Timeout"
+			return resp, nil
+		}
 		err = context.DeadlineExceeded
 	}
 	if err != nil {
@@ -210,7 +329,7 @@ func finishInferenceAttempt(ctx context.Context, resp *http.Response, err error)
 	}
 	// Preserve the rejection status even if its diagnostic body stalls or is cut short.
 	data, _ := streamwatch.ReadAndCloseErrorBody(ctx, resp.Body)
-	resp.Body = &bufferedErrorBody{bytes.NewBuffer(data)}
+	resp.Body = bufferedRejection(data)
 	resp.ContentLength = int64(len(data))
 	resp.Header.Del("Content-Length")
 	return resp, nil
@@ -246,9 +365,6 @@ func readInferenceAttempt(client *http.Client, req *http.Request, from protocol.
 	watch.Close()
 	if err != nil {
 		resp.Body.Close()
-		if req.Context().Err() != nil {
-			return nil, req.Context().Err()
-		}
 		var rejection *protocol.StreamHeadError
 		if errors.As(err, &rejection) {
 			resp.StatusCode = rejection.Status
@@ -257,6 +373,9 @@ func readInferenceAttempt(client *http.Client, req *http.Request, from protocol.
 			resp.Header.Del("Content-Length")
 			resp.ContentLength = int64(len(rejection.Body))
 			resp.Body = io.NopCloser(bytes.NewReader(rejection.Body))
+			if req.Context().Err() != nil {
+				resp.Body = bufferedRejection(rejection.Body)
+			}
 			var detail struct {
 				Error struct {
 					Type string `json:"type"`
@@ -266,6 +385,9 @@ func readInferenceAttempt(client *http.Client, req *http.Request, from protocol.
 				resp.Request = req.WithContext(context.WithValue(req.Context(), emptyReplyContextKey{}, true))
 			}
 			return resp, nil
+		}
+		if req.Context().Err() != nil {
+			return nil, req.Context().Err()
 		}
 		return nil, err
 	}

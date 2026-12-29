@@ -24,6 +24,21 @@ type directBody struct {
 	close func() error
 }
 
+type directUsageError struct{ usage protocol.Usage }
+
+func (e *directUsageError) Error() string {
+	return "Trae 专用端点已报告用量，未返回有效回答"
+}
+
+func directFailure(raw []byte, message string) error {
+	if bytes.Contains(raw, []byte("\"usage\"")) {
+		if usage, ok := protocol.ResponseUsage(protocol.Chat, raw); ok && usage.Consumed() {
+			return &directUsageError{usage}
+		}
+	}
+	return errors.New(message)
+}
+
 func (b *directBody) Close() error { return b.close() }
 
 func (r *Runtime) directAllowed(key string, config *upstream.DirectConfig) bool {
@@ -101,8 +116,8 @@ func (r *Runtime) openDirect(ctx context.Context, config *upstream.DirectConfig,
 	}
 	status := resp.StatusCode
 	if status < 200 || status >= 300 {
-		resp.Body.Close()
-		return nil, status, errors.New("Trae 专用端点拒绝请求")
+		raw, _ := streamwatch.ReadAndCloseErrorBody(ctx, resp.Body)
+		return nil, status, directFailure(raw, "Trae 专用端点拒绝请求")
 	}
 	watch := streamwatch.NewWatch(resp.Body, ctx, 0, 0)
 	closeBody := func() error { watch.Close(); return resp.Body.Close() }
@@ -115,15 +130,15 @@ func (r *Runtime) openDirect(ctx context.Context, config *upstream.DirectConfig,
 		}
 		var doc map[string]json.RawMessage
 		if readErr != nil || json.Unmarshal(raw, &doc) != nil || len(doc["error"]) > 0 || protocol.CompleteEmptyResponse(protocol.Chat, raw) {
-			return nil, status, errors.New("Trae 专用端点未返回有效响应")
+			return nil, status, directFailure(raw, "Trae 专用端点未返回有效响应")
 		}
 		var choices []map[string]json.RawMessage
 		if json.Unmarshal(doc["choices"], &choices) != nil || len(choices) == 0 {
-			return nil, status, errors.New("Trae 专用端点未返回有效回答")
+			return nil, status, directFailure(raw, "Trae 专用端点未返回有效回答")
 		}
 		for _, choice := range choices {
 			if len(choice["message"]) == 0 {
-				return nil, status, errors.New("Trae 专用端点未返回有效回答")
+				return nil, status, directFailure(raw, "Trae 专用端点未返回有效回答")
 			}
 			choice["delta"] = choice["message"]
 			delete(choice, "message")
@@ -146,6 +161,7 @@ func (r *Runtime) openDirect(ctx context.Context, config *upstream.DirectConfig,
 		var refusal *protocol.StreamHeadError
 		if errors.As(err, &refusal) {
 			status = refusal.Status
+			return nil, status, directFailure(refusal.Body, "Trae 专用端点在输出前返回异常")
 		}
 		return nil, status, errors.New("Trae 专用端点在输出前返回异常")
 	}
@@ -153,6 +169,9 @@ func (r *Runtime) openDirect(ctx context.Context, config *upstream.DirectConfig,
 	probe.Observe(prefix)
 	if probe.Done && probe.Empty {
 		closeBody()
+		if usage := probe.Usage(); usage.Consumed() {
+			return nil, status, &directUsageError{usage}
+		}
 		return nil, status, errors.New("Trae 专用端点返回空回答")
 	}
 	return &directBody{Reader: io.MultiReader(bytes.NewReader(prefix), buffered), close: closeBody}, status, nil

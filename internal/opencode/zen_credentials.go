@@ -154,9 +154,9 @@ func (rt *Runtime) doGoZenFree(ctx context.Context, route Route, bodies routeBod
 			*ids.AccountUID = ref.LocalID
 			sent++
 			streamwatch.StartAttempt(ctx)
-			resp, err := doCompatibleInferenceAttempt(&client, req, route.Protocol, time.Duration(rt.cfg.Performance.AttemptTimeoutSeconds)*time.Second, func() error {
+			resp, err := rt.relayAttempt(&client, req, route.Protocol, route.ID, attemptBody, &sent, rt.cfg.Retry.MaxAttempts-offset, func() error {
 				return provider.CheckDispatch(ctx, ref, model)
-			})
+			}, false)
 			var denied *dispatchRecheckError
 			if errors.As(err, &denied) {
 				err = denied.error
@@ -168,11 +168,15 @@ func (rt *Runtime) doGoZenFree(ctx context.Context, route Route, bodies routeBod
 		if err == nil && modelTierRejection(resp, TierZen, route.ID) {
 			rt.catalog.rejectModel(route.ID, TierZen, zenFreeOnGoScope)
 		}
-		if err != nil || resp == nil || offset+1 >= rt.cfg.Retry.MaxAttempts || !zenKeyRefused(resp.StatusCode) || ctx.Err() != nil {
+		if err != nil || resp == nil || offset+sent >= rt.cfg.Retry.MaxAttempts || !zenKeyRefused(resp.StatusCode) || ctx.Err() != nil || rejectionConsumed(resp) {
 			return resp, err, sent
 		}
 		public := provider.AccountRef{Provider: runtimeName, LocalID: "opencode:anonymous"}
 		next, nextErr := attempt(public, anonymousZenKey, "")
+		if errors.Is(nextErr, streamwatch.ErrResponseTooLarge) {
+			_ = resp.Body.Close()
+			return nil, nextErr, sent
+		}
 		if nextErr != nil || next == nil {
 			if next != nil {
 				_ = next.Body.Close()

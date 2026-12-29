@@ -23,6 +23,8 @@ const (
 // found it stays inert: Ready() is false, Models() is empty, and Serve()
 // returns an error.
 type Runtime struct {
+	relayMu        sync.RWMutex
+	relayIDs       map[relayKey]bool
 	reasoningMu    sync.Mutex
 	reasoningAll   map[string]time.Time
 	subscriptionMu sync.Mutex

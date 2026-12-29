@@ -1,7 +1,6 @@
 package opencode
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -538,7 +537,11 @@ func (rt *Runtime) doSubscriptionUpstream(ctx context.Context, route Route, bodi
 		}
 		streamwatch.StartAttempt(ctx)
 		attempts++
-		resp, err := doInferenceAttempt(&client, req, remote.Protocol, time.Duration(rt.cfg.Performance.AttemptTimeoutSeconds)*time.Second)
+		resp, err := rt.relayAttempt(&client, req, remote.Protocol, remote.ModelID, body, &attempts, attemptLimit, check, true)
+		var denied *dispatchRecheckError
+		if errors.As(err, &denied) {
+			return nil, denied.error, attempts
+		}
 		if resp != nil {
 			streamwatch.AttemptResult(ctx, resp.StatusCode)
 		}
@@ -553,7 +556,7 @@ func (rt *Runtime) doSubscriptionUpstream(ctx context.Context, route Route, bodi
 		} else if resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 400 {
 			proxy.healthy.Store(true)
 		}
-		if resp != nil && resp.StatusCode == 401 && attempts < attemptLimit {
+		if resp != nil && resp.StatusCode == 401 && attempts < attemptLimit && !rejectionConsumed(resp) {
 			resp.Body.Close()
 			continue
 		}
@@ -703,7 +706,7 @@ func sanitizeSubscriptionResponse(response *http.Response, credentials ...goauth
 		} else {
 			body = []byte(redactSubscriptionValue(string(body), credentials...))
 		}
-		response.Body = &bufferedErrorBody{bytes.NewBuffer(body)}
+		response.Body = bufferedRejection(body)
 		response.ContentLength = int64(len(body))
 		response.TransferEncoding = nil
 		response.Header.Del("Content-Length")
