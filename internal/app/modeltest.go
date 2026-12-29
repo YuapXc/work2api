@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"work2api/internal/core/provider"
 )
 
 // ---- 每模型一键测试 ----
@@ -129,12 +131,24 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 		writeAPIErr(w, aerr)
 		return
 	}
+	if principal.RouteModel == "" {
+		id := physicalModel(principal.EffectiveModel)
+		rt, _ := s.o.runtimes.Resolve(id)
+		if catalog, ok := rt.(provider.SelectedCatalog); ok {
+			for _, m := range catalog.SelectedModels(ctx, map[string]bool{id: true}) {
+				if physicalModel(m.ID) == id && !chatTestModel(m.Extra) {
+					writeAPIErr(w, errBody(400, "该模型不支持聊天测试，请使用对应的专用接口", "invalid_request_error"))
+					return
+				}
+			}
+		}
+	}
 	req, release, admitted := s.admitModel(w, req, principal)
 	if !admitted {
 		return
 	}
 	defer release()
-	rec := httptest.NewRecorder()
+	rec := &checkWriter{header: make(http.Header), cancel: cancel}
 
 	t0 := time.Now()
 	if !s.dispatchRuntimeTo(rec, req, "chat", chatBody, principal) {
@@ -143,21 +157,20 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 	}
 	latency := time.Since(t0).Milliseconds()
 
-	var payload testResponse
-	parseOK := json.Unmarshal(rec.Body.Bytes(), &payload) == nil
-
 	resp := map[string]any{
 		"ok":         false,
 		"model":      model,
 		"latency_ms": latency,
 	}
-	if ctx.Err() != nil {
-		resp["status"] = http.StatusGatewayTimeout
-		resp["error"] = "模型测试已超时或被取消"
+	if status, message := rec.failure(ctx); message != "" {
+		resp["status"] = status
+		resp["error"] = message
 		writeJSON(w, 200, resp)
 		return
 	}
-	if rec.Code >= 400 {
+	var payload testResponse
+	parseOK := json.Unmarshal(rec.body, &payload) == nil
+	if rec.code >= 400 {
 		msg := ""
 		if parseOK {
 			if e, ok := payload.Error.(map[string]any); ok {
@@ -166,7 +179,7 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 				if code := e["code"]; code != nil {
 					resp["code"] = code
 				}
-				if rec.Code == 429 && e["code"] == float64(4011) {
+				if rec.code == 429 && e["code"] == float64(4011) {
 					resp["source"] = "upstream"
 				} else if e["type"] == "account_cooldown" {
 					resp["source"] = "gateway_cooldown"
@@ -176,13 +189,13 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if msg == "" {
-			msg = fmt.Sprintf("HTTP %d", rec.Code)
+			msg = fmt.Sprintf("HTTP %d", rec.code)
 		}
 		if retry := rec.Header().Get("Retry-After"); retry != "" {
 			resp["retry_after"] = retry
 			msg += "（Retry-After: " + retry + "）"
 		}
-		resp["status"] = rec.Code
+		resp["status"] = rec.code
 		resp["error"] = msg
 		writeJSON(w, 200, resp)
 		return

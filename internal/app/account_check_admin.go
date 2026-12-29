@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -62,10 +63,25 @@ func canonicalCheckTarget(name, id string) string {
 // The diagnostic writer discards model text after validation; a bounded buffer
 // prevents an upstream ignoring the small requested budget from exhausting RAM.
 type checkWriter struct {
-	header http.Header
-	code   int
-	body   []byte
-	cancel context.CancelFunc
+	header   http.Header
+	code     int
+	body     []byte
+	cancel   context.CancelFunc
+	overflow bool
+}
+
+const maxDiagnosticBytes = 1 << 20
+
+func (w *checkWriter) failure(ctx context.Context) (int, string) {
+	switch {
+	case w.overflow:
+		return http.StatusBadGateway, "模型测试响应超过 1 MiB，无法确认生成结果"
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "模型测试已超时"
+	case ctx.Err() != nil:
+		return 499, "模型测试已取消"
+	}
+	return 0, ""
 }
 
 func (w *checkWriter) Header() http.Header { return w.header }
@@ -78,13 +94,55 @@ func (w *checkWriter) Write(p []byte) (int, error) {
 	if w.code == 0 {
 		w.code = 200
 	}
-	if len(w.body)+len(p) > 256<<10 {
+	if w.overflow || len(p) > maxDiagnosticBytes-len(w.body) {
+		w.overflow = true
+		w.body = nil
 		w.cancel()
 		return 0, io.ErrShortBuffer
 	}
 	w.body = append(w.body, p...)
 	return len(p), nil
 }
+func chatTestModel(extra map[string]any) bool {
+	switch extra["model_type"] {
+	case "image", "audio", "video", "decision":
+		return false
+	}
+	return extra["native_protocol"] != "systemone"
+}
+
+func accountTestModel(name, id string, m provider.CatalogModel) bool {
+	if m.ID == "" || !chatTestModel(m.Extra) {
+		return false
+	}
+	// Croli currently discovers one shared catalog using the active account.
+	if name == "croli" {
+		return true
+	}
+	target := canonicalCheckTarget(name, id)
+	switch uids := m.Extra["account_uids"].(type) {
+	case []string:
+		return slices.Contains(uids, target) || target != id && slices.Contains(uids, id)
+	case []any:
+		return slices.Contains(uids, any(target)) || target != id && slices.Contains(uids, any(id))
+	}
+	return true
+}
+
+func (s *Server) adminAccountTestModels(w http.ResponseWriter, r *http.Request) {
+	rt, _, id := s.checkTarget(w, r)
+	if rt == nil {
+		return
+	}
+	models := []map[string]string{}
+	for _, m := range rt.Models(r.Context()) {
+		if accountTestModel(rt.Name(), id, m) {
+			models = append(models, map[string]string{"id": m.ID, "name": m.Name})
+		}
+	}
+	writeJSON(w, 200, map[string]any{"models": models})
+}
+
 func (s *Server) adminAccountTest(w http.ResponseWriter, r *http.Request) {
 	rt, p, id := s.checkTarget(w, r)
 	if rt == nil {
@@ -102,16 +160,16 @@ func (s *Server) adminAccountTest(w http.ResponseWriter, r *http.Request) {
 	model := strings.TrimSpace(body.Model)
 	found := false
 	for _, m := range rt.Models(r.Context()) {
-		if physicalModel(m.ID) == physicalModel(model) {
+		if physicalModel(m.ID) == physicalModel(model) && accountTestModel(rt.Name(), id, m) {
 			found = true
 			break
 		}
 	}
 	if !found {
-		writeAPIErr(w, errBody(400, "请选择该渠道目录中的物理模型，不支持统一路由或别名", "invalid_request_error"))
+		writeAPIErr(w, errBody(400, "请选择该账号支持的聊天模型，不支持统一路由或别名", "invalid_request_error"))
 		return
 	}
-	payload := map[string]any{"model": model, "messages": []any{map[string]any{"role": "user", "content": "Reply OK."}}, "stream": false, "max_tokens": 64}
+	payload := map[string]any{"model": model, "messages": []any{map[string]any{"role": "user", "content": "Reply OK."}}, "stream": false, "max_tokens": testMaxTokens}
 	principal := &Principal{AppName: "model-test"}
 	if e := s.prepareModel(principal, payload); e != nil {
 		writeAPIErr(w, e)
@@ -149,8 +207,8 @@ func (s *Server) adminAccountTest(w http.ResponseWriter, r *http.Request) {
 	report, err := rt.Serve(ctx, provider.ServeRequest{Caller: caller, Protocol: provider.ProtocolChat, Payload: payload, Writer: rec, AppName: "account-test"})
 	result := provider.Checked("warning", "指定模型调用", "该账号未返回有效模型响应")
 	var response testResponse
-	if ctx.Err() != nil {
-		result.Message = "模型测试超时或取消"
+	if _, message := rec.failure(ctx); message != "" {
+		result.Message = message
 	} else if err == nil && report.Status != "error" && rec.code < 400 && json.Unmarshal(rec.body, &response) == nil && response.Error == nil && len(response.Choices) > 0 {
 		if message := response.Choices[0].warning(); message != "" {
 			result.Message = message

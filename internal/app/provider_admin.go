@@ -16,6 +16,7 @@ import (
 func (s *Server) mountProviderAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/account-checks", s.adminAccountCheckSnapshots)
 	mux.HandleFunc("POST /admin/providers/{name}/accounts/{id}/check", s.adminAccountCheck)
+	mux.HandleFunc("GET /admin/providers/{name}/accounts/{id}/test-models", s.adminAccountTestModels)
 	mux.HandleFunc("POST /admin/providers/{name}/accounts/{id}/test", s.adminAccountTest)
 	mux.HandleFunc("POST /admin/providers/{name}/accounts/{id}/renew", s.adminProviderRenew)
 	mux.HandleFunc("GET /admin/providers", s.adminProviders)

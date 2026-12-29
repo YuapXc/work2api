@@ -78,10 +78,10 @@ async function openAccountCheck(source: Record<string, any>) {
   modelTestResult.value = row.raw.account_test || null
   checkModels.value = []; checkModel.value = ''; checkOpen.value = true; modelsLoading.value = true
   try {
-    const detail = await api.getProvider(row.provider)
+    const { models } = await api.accountTestModels(row.provider, row.id)
     if (checkTarget.value?.key !== row.key || !checkOpen.value) return
-    checkModels.value = (detail.models || []).map((m: any) => ({ value: m.id, label: m.name ? `${m.name} · ${m.id}` : m.id }))
-  } finally { modelsLoading.value = false }
+    checkModels.value = models.map(m => ({ value: m.id, label: m.name && m.name !== m.id ? `${m.name} · ${m.id}` : m.id }))
+  } finally { if (checkTarget.value?.key === row.key) modelsLoading.value = false }
 }
 async function runAccountCheck() {
   const row = checkTarget.value; if (!row || checking.value || testing.value) return
@@ -1098,7 +1098,7 @@ async function saveConfig() {
         <section class="border-t border-line pt-4 space-y-3">
           <h3 class="text-small font-medium text-ink">指定模型真实测试</h3>
           <p class="text-small text-muted">仅测试这个账号，不换号。可能消耗额度；通过只代表所选模型本次调用成功。</p>
-          <WSelect v-model="checkModel" :options="[{ value: '', label: modelsLoading ? '读取模型目录…' : '请选择模型' }, ...checkModels]" :disabled="testing || checking || modelsLoading" />
+          <WSelect v-model="checkModel" :options="[{ value: '', label: modelsLoading ? '读取模型目录…' : checkModels.length ? '请选择聊天模型' : '暂无可测试的聊天模型' }, ...checkModels]" :disabled="testing || checking || modelsLoading || !checkModels.length" />
           <WButton :loading="testing" :disabled="checking || !checkModel || checkTarget?.raw.enabled === false" @click="runAccountTest">测试调用</WButton>
           <p v-if="checkTarget?.raw.enabled === false" class="text-micro text-faint">已手动停用的账号可做只读检查；实际调用需先由你启用。</p>
           <div v-if="modelTestResult" class="rounded-lg border border-line bg-bg/70 p-3 text-small" :class="modelTestResult.status === 'valid' ? 'text-live' : 'text-warn'">

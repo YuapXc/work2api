@@ -258,6 +258,7 @@ export const api = {
   accountIdentity: (name: string, id: string) => http.get<unknown, { profile: string; endpoint: string; headers: Record<string,string>; present: Record<string,boolean>; local_only: boolean }>(`/admin/providers/${encodeURIComponent(name)}/accounts/${encodeURIComponent(id)}/identity`),
   accountCheckSnapshots: () => http.get<unknown, { results: { provider: string; id: string; check: Record<string, any> | null; test: Record<string, any> | null }[] }>('/admin/account-checks'),
   checkAccount: (name: string, id: string) => http.post<unknown, Record<string, any>>(`/admin/providers/${encodeURIComponent(name)}/accounts/${encodeURIComponent(id)}/check`, {}, { timeout: 35000 }),
+  accountTestModels: (name: string, id: string) => http.get<unknown, { models: { id: string; name: string }[] }>(`/admin/providers/${encodeURIComponent(name)}/accounts/${encodeURIComponent(id)}/test-models`),
   testAccount: (name: string, id: string, model: string) => http.post<unknown, Record<string, any>>(`/admin/providers/${encodeURIComponent(name)}/accounts/${encodeURIComponent(id)}/test`, { model }, { timeout: 95000 }),
 
   // 自动签到 / 额度刷新 设置

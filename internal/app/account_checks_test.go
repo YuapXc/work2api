@@ -198,13 +198,53 @@ func TestAccountTestPinsIdentityAndValidatesInput(t *testing.T) {
 
 type diagnosticProbe struct {
 	*accountCheckerProbe
-	body   string
-	fault  *provider.APIError
-	status string
+	catalog []provider.CatalogModel
+	body    string
+	fault   *provider.APIError
+	status  string
 }
 
 func (p *diagnosticProbe) Models(context.Context) []provider.CatalogModel {
+	if p.catalog != nil {
+		return p.catalog
+	}
 	return []provider.CatalogModel{{ID: "trae/m", Extra: map[string]any{"account_uids": []string{"target"}}}}
+}
+
+func TestAccountTestCatalogAndDispatchAgree(t *testing.T) {
+	s, _ := defaultsFixture(t)
+	p := &diagnosticProbe{accountCheckerProbe: newAccountCheckerProbe(), catalog: []provider.CatalogModel{
+		{ID: "qoder/chat", Extra: map[string]any{"account_uids": []string{"qoder:target"}}},
+		{ID: "qoder/unknown"},
+		{ID: "qoder/other", Extra: map[string]any{"account_uids": []string{"qoder:someone"}}},
+		{ID: "qoder/audio", Extra: map[string]any{"model_type": "audio"}},
+		{ID: "qoder/image", Extra: map[string]any{"model_type": "image"}},
+		{ID: "qoder/video", Extra: map[string]any{"model_type": "video"}},
+		{ID: "qoder/decision", Extra: map[string]any{"native_protocol": "systemone"}},
+	}}
+	p.name, p.prefix = "qoder", "qoder/"
+	if err := s.o.runtimes.Register(p); err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, body string) *http.Request {
+		req := httptest.NewRequest(method, "/", strings.NewReader(body))
+		req.SetPathValue("name", p.name)
+		req.SetPathValue("id", "target")
+		return req
+	}
+	w := httptest.NewRecorder()
+	s.adminAccountTestModels(w, request("GET", ""))
+	var data struct{ Models []struct{ ID string } }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil || len(data.Models) != 2 || data.Models[0].ID != "qoder/chat" || data.Models[1].ID != "qoder/unknown" || strings.Contains(w.Body.String(), "account_uids") {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	for _, m := range p.catalog[2:] {
+		w = httptest.NewRecorder()
+		s.adminAccountTest(w, request("POST", `{"model":"`+m.ID+`"}`))
+		if w.Code != 400 {
+			t.Fatal("ineligible model", m.ID, w.Code)
+		}
+	}
 }
 
 func (p *diagnosticProbe) Serve(ctx context.Context, req provider.ServeRequest) (provider.UsageReport, error) {
@@ -242,6 +282,8 @@ func TestModelAndAccountDiagnosticResults(t *testing.T) {
 		fault                              *provider.APIError
 	}{
 		{"ok", `{"choices":[{"finish_reason":"stop","message":{"content":"OK"}}]}`, "", "", "", nil},
+		{"long", `{"choices":[{"finish_reason":"stop","message":{"content":"OK","reasoning_content":"` + strings.Repeat("a", 257<<10) + `"}}]}`, "", "", "", nil},
+		{"oversize", strings.Repeat("a", maxDiagnosticBytes+1), "超过 1 MiB", "", "", nil},
 		{"thinking", `{"choices":[{"finish_reason":"stop","message":{"reasoning_content":"private"}}]}`, "仅返回思考", "", "", nil},
 		{"length", `{"choices":[{"finish_reason":"length","message":{"content":"part"}}]}`, "预算耗尽", "", "", nil},
 		{"filtered", `{"choices":[{"finish_reason":"content-filter","message":{"content":"part"}}]}`, "未正常结束", "", "", nil},
@@ -272,7 +314,7 @@ func TestModelAndAccountDiagnosticResults(t *testing.T) {
 				t.Fatalf("%s pinned=%t HTTP %d %s", tc.name, pinned, w.Code, w.Body)
 			}
 			pass := result["ok"] == true || result["status"] == "valid"
-			if pass != (tc.name == "ok") || !strings.Contains(w.Body.String(), tc.message) || strings.Contains(w.Body.String(), "private") || strOr(result["source"], "") != tc.source || strOr(result["retry_after"], "") != tc.retry || strings.Contains(w.Body.String(), "4011") != (tc.name == "4011") {
+			if pass != (tc.name == "ok" || tc.name == "long") || !strings.Contains(w.Body.String(), tc.message) || strings.Contains(w.Body.String(), "private") || strOr(result["source"], "") != tc.source || strOr(result["retry_after"], "") != tc.retry || strings.Contains(w.Body.String(), "4011") != (tc.name == "4011") {
 				t.Errorf("%s pinned=%t result=%s", tc.name, pinned, w.Body)
 			}
 		}
