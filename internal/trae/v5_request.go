@@ -67,18 +67,9 @@ func v5Body(a *auth.Auth, info upstream.ModelInfo, body map[string]any, images *
 		model = "Doubao-Seed-Code"
 	}
 	agent["model_name"], agent["config_name"] = model, model
-	if info.UseMaxMode {
-		agent["mode_type"] = 2
-	}
+	v5Options(payload, info, body)
 	if !info.SoloAgent && info.Function != "" {
 		v5Function(agent, info.Function)
-	}
-	effort, _ := info.NativeEffort(protocol.ExplicitReasoningEffort(body))
-	switch effort {
-	case "max", "xhigh", "extra_high":
-		asBillingMap(payload["options"])["reasoning_effort_level"] = "extra_high"
-	case "light", "low", "minimal":
-		asBillingMap(payload["options"])["reasoning_effort_level"] = "light"
 	}
 	msg := asBillingMap(asBillingMap(payload["input"])["user_message"])
 	msg["messages"] = []any{map[string]string{"type": "text", "text_content": prompt}}
@@ -96,6 +87,40 @@ func v5Body(a *auth.Auth, info upstream.ModelInfo, body map[string]any, images *
 		cap["mcp_tools"], cap["mcp_tool_names"] = tools.wire(true)
 	}
 	return payload, tools, nil
+}
+
+func v5Options(payload map[string]any, info upstream.ModelInfo, body map[string]any) {
+	if info.UseMaxMode {
+		payload["after_compaction"] = true
+		if run := asBillingMap(payload["run_context"]); run != nil {
+			asBillingMap(run["agent"])["mode_type"] = 2
+		}
+	}
+	effort, _ := info.NativeEffort(protocol.ExplicitReasoningEffort(body))
+	switch effort {
+	case "max", "xhigh", "extra_high":
+		asBillingMap(payload["options"])["reasoning_effort_level"] = "extra_high"
+	case "light", "low", "minimal":
+		asBillingMap(payload["options"])["reasoning_effort_level"] = "light"
+	}
+}
+
+func v5DeltaBody(prev *v5Session, input map[string]any, info upstream.ModelInfo, body map[string]any) (map[string]any, error) {
+	defaults, err := v5Defaults()
+	if err != nil {
+		return nil, err
+	}
+	payload := make(map[string]any, len(defaults))
+	for k, v := range defaults {
+		if k != "run_context" && k != "input" {
+			payload[k] = v
+		}
+	}
+	payload["options"] = jsonutil.CloneMap(asBillingMap(payload["options"]))
+	payload["turn"] = map[string]string{"user_message_id": prev.turn["user_message_id"], "conversation_id": prev.turn["conversation_id"], "agent_run_id": prev.turn["agent_run_id"], "session_id": prev.turn["conversation_id"]}
+	payload["context_id"], payload["history_id_list"], payload["input"] = prev.contextID, prev.history, input
+	v5Options(payload, info, body)
+	return payload, nil
 }
 
 func v5Function(agent map[string]any, fn string) {

@@ -341,6 +341,14 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			}
 		}
 		useV5 := v5Eligible(identity, identityInfo)
+		var via taskRoute
+		var tryConsoleV3 bool
+		if useV5 && consoleRoute {
+			r.mu.Lock()
+			via = a.consoleV3[identityModel]
+			r.mu.Unlock()
+			useV5 = via.identity != identity || !time.Now().Before(via.until)
+		}
 		if !useV5 {
 			err = provider.CheckDispatch(ctx, ref, "trae/"+model)
 		} else if image {
@@ -468,7 +476,11 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			}
 			report.EffectiveLimits = map[string]int{}
 			asked := r.rateAsked(ref.LocalID, identity)
-			turn, first, fail, openErr := r.startV5(ctx, identity, identityInfo, body, ref, model, &attempt)
+			scope := session
+			if image || invocation.Diagnostic || settledUsage && !consoleRoute {
+				scope = ""
+			}
+			turn, first, fail, openErr := r.startV5(ctx, identity, identityInfo, body, ref, model, scope, &attempt)
 			if fail != nil {
 				report.NoRouteReplay = !fail.canReplay
 			}
@@ -476,15 +488,19 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				return report, openErr
 			}
 			if turn != nil {
-				defer turn.closeBody()
+				defer r.endV5(ctx, turn)
 				report.NoRouteReplay = true
 				if settledUsage && !consoleRoute && turn.messageID != "" {
 					billSession = turn.messageID
 					settlement = &settlementLease{r: r, fresh: true}
 				}
-				return deliver(turn, &eventReader{v5: turn}, first, nil)
+				out, err := deliver(turn, &eventReader{v5: turn}, first, nil)
+				r.finishV5Session(turn, err == nil && out.Status == "ok" && ctx.Err() == nil)
+				return out, err
 			}
-			if fail != nil {
+			if fail != nil && fail.consoleV3 {
+				tryConsoleV3 = true
+			} else if fail != nil {
 				if consoleRoute && fail.code == 4245 && fail.canReplay && attempt < 2 && ctx.Err() == nil && r.fallbackEnterprise(ctx, ref.LocalID, identity) {
 					return report, provider.NewAPIError(403, "Trae 企业控制台不可用，已切换到个人网关，请重新选择可用模型", "model_unavailable")
 				}
@@ -517,6 +533,17 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 		}
 		if err := encodeChat(); err != nil {
 			return report, err
+		}
+		seatRefused := func(kind upstream.ErrKind) bool {
+			if !consoleRoute || kind != upstream.ErrSessionDead || upstream.IsIntlVariant(identity.Variant) || ctx.Err() != nil || !identity.UsesEnterpriseConsole() {
+				return false
+			}
+			if !r.client(ctx).SeatSignedIn(ctx, identity) {
+				return false
+			}
+			lastRejection = provider.NewAPIError(403, "Trae 企业账号登录有效，但该席位的聊天请求被拒绝，请检查席位权限", "account_unavailable")
+			lastRetryDelay = 0
+			return true
 		}
 		prepared, limits := upstream.PrepareBodyResolvedWithLimits(encoded, identity.Variant, identityModel, identityInfo)
 		report.EffectiveLimits = limits
@@ -551,7 +578,16 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				delete(tried, ref.LocalID)
 				continue
 			}
+			if via.identity == identity {
+				r.setConsoleV3(a, identityModel, via, nil)
+			}
 			kind := upstream.Classify(status, string(errorBody))
+			if seatRefused(kind) {
+				if attempt < 2 {
+					continue
+				}
+				return returnRejection()
+			}
 			if kind == upstream.ErrSessionDead && !refreshed[identity] && identity.RefreshTokenValue() != "" && attempt < 2 {
 				refreshed[identity] = true
 				if refreshErr := r.forceRefresh(ctx, ref.LocalID, identity); refreshErr == nil {
@@ -640,7 +676,20 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 					delete(tried, ref.LocalID)
 					continue
 				}
+				if via.identity == identity {
+					r.setConsoleV3(a, identityModel, via, nil)
+				}
 				kind := rejection.Kind()
+				if consoleRoute && rejection.Code == 1001 {
+					kind = upstream.ErrSessionDead
+				}
+				if !report.NoRouteReplay && seatRefused(kind) {
+					watch.Close()
+					if attempt < 2 {
+						continue
+					}
+					return returnRejection()
+				}
 				if !report.NoRouteReplay && kind == upstream.ErrSoftRate && rejection.Code == 4011 {
 					watch.Close()
 					task.preferred = false
@@ -674,7 +723,11 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			log.Printf("trae rejection stage=first_event model=%q reason=%s error_type=%T", model, firstEventFailure(err), err)
 			return report, err
 		}
-		return deliver(stream, events, first, initialUsage)
+		out, err := deliver(stream, events, first, initialUsage)
+		if tryConsoleV3 && err == nil && out.Status == "ok" && ctx.Err() == nil {
+			r.setConsoleV3(a, identityModel, via, identity)
+		}
+		return out, err
 	}
 	if lastRejection != nil {
 		return returnRejection()

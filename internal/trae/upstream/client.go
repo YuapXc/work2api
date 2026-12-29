@@ -1630,6 +1630,40 @@ type EnterpriseQuota struct {
 	Partial               bool
 }
 
+const seatPath = "/trae/gtm/tob/api/v1/config/"
+
+// Probe only the seat's quota, not the four requests used to refresh its dashboard.
+func (c *Client) SeatSignedIn(ctx context.Context, a *auth.Auth) bool {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.EnterpriseHost+seatPath+"get_personal_quota", strings.NewReader("{}"))
+	if err != nil {
+		return false
+	}
+	SOLOHeaders(req, a, false)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	data, err := streamwatch.ReadBody(ctx, resp.Body, 1<<20)
+	var result map[string]any
+	if err != nil || json.Unmarshal(data, &result) != nil || len(result) == 0 || result["error"] != nil {
+		return false
+	}
+	for _, key := range []string{"code", "Code"} {
+		if value, ok := result[key]; ok {
+			if code, valid := enterpriseNumber(value); !valid || code != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (c *Client) EnterpriseUsage(ctx context.Context, a *auth.Auth) (*EnterpriseQuota, error) {
 	ask := func(path string) (map[string]any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -1657,7 +1691,6 @@ func (c *Client) EnterpriseUsage(ctx context.Context, a *auth.Auth) (*Enterprise
 		}
 		return v, nil
 	}
-	const seatPath = "/trae/gtm/tob/api/v1/config/"
 	quota, err := ask(seatPath + "get_personal_quota")
 	if err != nil {
 		return nil, err

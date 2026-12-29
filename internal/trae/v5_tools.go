@@ -44,45 +44,85 @@ func (c *v5Call) arguments() (map[string]any, error) {
 		if obj == nil {
 			return nil, errors.New("Trae 返回的工具参数不完整")
 		}
-		mergeArguments(result, obj)
+		mergeArgument(result, obj)
 	}
-	finishArguments(result)
+	finishArgument(result)
 	return result, nil
 }
-func mergeArguments(dst, src map[string]any) {
-	for key, value := range src {
-		switch x := value.(type) {
+
+// A complete JSON delta may contain sparse arrays, with placeholders for earlier items.
+func mergeArgument(old, delta any) any {
+	if old == nil {
+		return delta
+	}
+	switch x := delta.(type) {
+	case nil:
+		return old
+	case string:
+		var b *strings.Builder
+		switch prev := old.(type) {
 		case string:
-			b, _ := dst[key].(*strings.Builder)
-			if b == nil {
-				b = &strings.Builder{}
-				dst[key] = b
+			if x == "" {
+				return prev
 			}
+			if strings.HasPrefix(x, prev) {
+				return x
+			}
+			b = &strings.Builder{}
+			b.Grow(len(prev) + len(x))
+			b.WriteString(prev)
+		case *strings.Builder:
+			b = prev
 			if strings.HasPrefix(x, b.String()) {
 				x = x[b.Len():]
 			}
-			b.WriteString(x)
-		case map[string]any:
-			child := asBillingMap(dst[key])
-			if child == nil {
-				child = map[string]any{}
-				dst[key] = child
-			}
-			mergeArguments(child, x)
 		default:
-			dst[key] = value
+			return x
 		}
+		b.WriteString(x)
+		return b
+	case map[string]any:
+		if len(x) == 0 {
+			return old
+		}
+		dst, ok := old.(map[string]any)
+		if !ok {
+			return x
+		}
+		for k, v := range x {
+			dst[k] = mergeArgument(dst[k], v)
+		}
+		return dst
+	case []any:
+		dst, ok := old.([]any)
+		if !ok {
+			return x
+		}
+		for i := 0; i < min(len(dst), len(x)); i++ {
+			dst[i] = mergeArgument(dst[i], x[i])
+		}
+		if len(x) > len(dst) {
+			dst = append(dst, x[len(dst):]...)
+		}
+		return dst
 	}
+	return delta
 }
-func finishArguments(obj map[string]any) {
-	for k, val := range obj {
-		switch x := val.(type) {
-		case *strings.Builder:
-			obj[k] = x.String()
-		case map[string]any:
-			finishArguments(x)
+
+func finishArgument(v any) any {
+	switch x := v.(type) {
+	case *strings.Builder:
+		return x.String()
+	case map[string]any:
+		for k, item := range x {
+			x[k] = finishArgument(item)
+		}
+	case []any:
+		for i, item := range x {
+			x[i] = finishArgument(item)
 		}
 	}
+	return v
 }
 
 func (tools taskTools) find(name string, loose bool) map[string]any {

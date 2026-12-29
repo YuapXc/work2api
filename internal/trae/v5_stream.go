@@ -25,34 +25,39 @@ type v5Call struct {
 }
 
 type v5Turn struct {
-	ctx          context.Context
-	cancel       context.CancelFunc
-	client       *http.Client
-	url          string
-	messageID    string
-	identity     *auth.Auth
-	continuation map[string]any
-	tools        taskTools
-	check        func() error
-	reader       *eventReader
-	body         io.ReadCloser
-	watch        *streamwatch.Watch
-	history      []string
-	contextID    string
-	calls        map[string]*v5Call
-	order        []*v5Call
-	size         int
-	usage        map[string]any
-	pending      []*upstream.SOLOEvent
-	output       bool
-	reasoned     bool
-	refused      string
-	continued    bool
-	historySeen  map[string]bool
+	ctx            context.Context
+	cancel         context.CancelFunc
+	client         *http.Client
+	url            string
+	messageID      string
+	identity       *auth.Auth
+	continuation   map[string]any
+	tools          taskTools
+	check          func() error
+	reader         *eventReader
+	body           io.ReadCloser
+	watch          *streamwatch.Watch
+	history        []string
+	contextID      string
+	calls          map[string]*v5Call
+	order          []*v5Call
+	size           int
+	usage          map[string]any
+	pending        []*upstream.SOLOEvent
+	output         bool
+	reasoned       bool
+	refused        string
+	continued      bool
+	generating     bool
+	completed      bool
+	exchange       *v5Exchange
+	historyBytes   int
+	historyUpdated bool
+	historySeen    map[string]bool
 }
 
 func (v *v5Turn) canReplay() bool {
-	return v.usage == nil && !v.continued && !v.output && !v.reasoned && len(v.order) == 0
+	return !v.completed && v.usage == nil && !v.continued && !v.output && !v.reasoned && len(v.order) == 0
 }
 
 func (v *v5Turn) closeBody() {
@@ -76,12 +81,14 @@ func (v *v5Turn) open(payload map[string]any) (int, http.Header, []byte, error) 
 		return 0, nil, nil, err
 	}
 	streamwatch.StartAttempt(v.ctx)
+	v.generating = true
 	resp, err := v.client.Do(req.WithContext(v.ctx))
 	streamwatch.AttemptHTTP(v.ctx, resp)
 	if err != nil {
 		return 0, nil, nil, err
 	}
 	if resp.StatusCode/100 != 2 || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+		v.generating = false
 		raw, err := streamwatch.ReadAndCloseErrorBody(v.ctx, resp.Body)
 		if err == nil && resp.StatusCode/100 == 2 && upstream.BusinessCode(raw) == 0 {
 			err = errTraeEmptyReply
@@ -133,6 +140,25 @@ func (v *v5Turn) parse(name, data string) (*upstream.SOLOEvent, error) {
 		}
 	case "history":
 		history := asBillingMap(d["history"])
+		replaced := taskList(d["replaces_history_ids"])
+		if replaced == nil {
+			replaced = taskList(history["replaces_history_ids"])
+		}
+		if len(replaced) > 0 {
+			for _, raw := range replaced {
+				delete(v.historySeen, text(raw))
+			}
+			kept := v.history[:0]
+			for _, id := range v.history {
+				if v.historySeen[id] {
+					kept = append(kept, id)
+				} else {
+					v.historyBytes -= len(id)
+				}
+			}
+			clear(v.history[len(kept):])
+			v.history = kept
+		}
 		src := strings.TrimSpace(text(history["source"]))
 		if len(v.tools) != 0 && v.refused == "" && src != "" && history["messages"] != nil &&
 			v5ToolRefusal.MatchString(data) && v5ToolRefusal.MatchString(taskJSON(history["messages"])) {
@@ -143,13 +169,15 @@ func (v *v5Turn) parse(name, data string) (*upstream.SOLOEvent, error) {
 				v.historySeen = map[string]bool{}
 			}
 			v.historySeen[id] = true
-			if len(v.history) >= 4096 || v.size+len(id) > streamwatch.DefaultMaxEventBytes {
+			if len(v.history) >= 4096 || v.size+v.historyBytes+len(id) > streamwatch.DefaultMaxEventBytes {
 				return nil, streamwatch.ErrSSEEventTooLarge
 			}
-			v.size += len(id)
+			v.historyUpdated = true
+			v.historyBytes += len(id)
 			v.history = append(v.history, id)
 		}
 	case "error":
+		v.generating = false
 		e.Event = "error"
 		if detail := asBillingMap(d["error"]); detail != nil {
 			if d["code"] == nil {
@@ -173,6 +201,9 @@ func (v *v5Turn) parse(name, data string) (*upstream.SOLOEvent, error) {
 				v.reasoned = true
 			} else {
 				e.Response = delta
+				if v.exchange != nil {
+					io.WriteString(v.exchange.output, delta)
+				}
 				v.output = v.output || strings.TrimSpace(delta) != ""
 			}
 		}
@@ -184,7 +215,7 @@ func (v *v5Turn) parse(name, data string) (*upstream.SOLOEvent, error) {
 			return e, nil
 		}
 		v.size += len(data)
-		if v.size > streamwatch.DefaultMaxEventBytes {
+		if v.size+v.historyBytes > streamwatch.DefaultMaxEventBytes {
 			return nil, streamwatch.ErrSSEEventTooLarge
 		}
 		v.watch.Touch()
@@ -220,6 +251,7 @@ func (v *v5Turn) parse(name, data string) (*upstream.SOLOEvent, error) {
 			c.pieces = append(c.pieces, piece)
 		}
 	case "request_completion":
+		v.generating = false
 		e.Event = "completion"
 		e.FinishReason = taskField(d, "finish_reason", "stop_reason")
 		switch e.FinishReason {
@@ -234,7 +266,11 @@ func (v *v5Turn) parse(name, data string) (*upstream.SOLOEvent, error) {
 			if !v5StatusName.MatchString(status) {
 				status = "unknown"
 			}
-			err := provider.NewAPIError(502, "Trae v5 本轮终止，状态："+status, "upstream_error")
+			httpStatus, kind, message := 502, "upstream_error", "Trae v5 本轮终止，状态："+status
+			if status == "compaction_required" {
+				httpStatus, kind, message = 400, "context_length_exceeded", "Trae 上下文已满，请缩短历史或开启新会话"
+			}
+			err := provider.NewAPIError(httpStatus, message, kind)
 			err.Body["error"].(map[string]any)["code"] = "V5_" + strings.ToUpper(status)
 			return nil, err
 		}
@@ -326,7 +362,9 @@ func (v *v5Turn) complete(finish string) error {
 			}
 			continue
 		}
-		calls = append(calls, map[string]any{"id": call.id, "type": "function", "function": map[string]string{"name": text(fn["name"]), "arguments": taskJSON(args)}})
+		encoded := taskJSON(args)
+		v.rememberTool(call, text(fn["name"]), encoded)
+		calls = append(calls, map[string]any{"id": call.id, "type": "function", "function": map[string]string{"name": text(fn["name"]), "arguments": encoded}})
 	}
 	if len(calls) == 0 && finish == "tool_calls" && len(searches) > 0 {
 		if v.contextID == "" {
@@ -366,6 +404,7 @@ func (v *v5Turn) complete(finish string) error {
 	if v.usage != nil {
 		v.pending = append(v.pending, &upstream.SOLOEvent{Event: "token_usage", Usage: v.usage})
 	}
+	v.completed = true
 	v.pending = append(v.pending, &upstream.SOLOEvent{Event: "done", FinishReason: finish})
 	return nil
 }

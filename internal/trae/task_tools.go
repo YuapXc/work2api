@@ -152,8 +152,11 @@ func agentPromptParts(body map[string]any, images *[]string) ([]string, []string
 	if len(blocks) == 0 {
 		return nil, nil, nil
 	}
-	var tools taskTools
+	return blocks, system, agentTools(body)
+}
 
+func agentTools(body map[string]any) taskTools {
+	var tools taskTools
 	only := text(asBillingMap(asBillingMap(body["tool_choice"])["function"])["name"])
 	if body["tool_choice"] != "none" {
 		seen := map[string]bool{}
@@ -168,7 +171,7 @@ func agentPromptParts(body map[string]any, images *[]string) ([]string, []string
 		}
 	}
 
-	return blocks, system, tools
+	return tools
 }
 
 func (tools taskTools) wire(v5 bool) ([]any, map[string][]string) {

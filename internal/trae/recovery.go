@@ -195,6 +195,35 @@ func (r *Runtime) forceRefresh(ctx context.Context, id string, identity *auth.Au
 	return err
 }
 
+func (r *Runtime) setConsoleV3(a *accountState, model string, before taskRoute, identity *auth.Auth) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if a.consoleV3[model] != before {
+		return
+	}
+	if identity == nil {
+		delete(a.consoleV3, model)
+		return
+	}
+	if a.Identities[identity.Variant] != identity {
+		return
+	}
+	if a.consoleV3 == nil {
+		a.consoleV3 = make(map[string]taskRoute)
+	}
+	now := time.Now()
+	if len(a.consoleV3) >= 256 {
+		for k, route := range a.consoleV3 {
+			if !now.Before(route.until) {
+				delete(a.consoleV3, k)
+			}
+		}
+	}
+	if len(a.consoleV3) < 256 {
+		a.consoleV3[model] = taskRoute{identity, now.Add(time.Hour)}
+	}
+}
+
 func (r *Runtime) fallbackEnterprise(ctx context.Context, id string, identity *auth.Auth) bool {
 	if !r.switchToConsumer(identity) {
 		return false

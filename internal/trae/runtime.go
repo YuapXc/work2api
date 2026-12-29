@@ -32,6 +32,7 @@ type accountState struct {
 	Catalogs                 map[string][]upstream.ModelInfo
 	CatalogTimes             map[string]time.Time
 	CatalogErrors            map[string]bool
+	consoleV3                map[string]taskRoute
 	PreferredProduct         string
 	Enabled                  bool
 	Alias                    string
@@ -79,6 +80,8 @@ type Runtime struct {
 	logins            map[string]*loginState
 	lastMaintenance   time.Time
 	checkinPermit     chan struct{}
+	stopPermit        chan struct{}
+	v5Sessions        map[v5SessionKey]*v5Session
 }
 
 // One upstream UID is one ownership/quota/concurrency resource. Product
@@ -140,7 +143,7 @@ func New(dataDir string, db *store.DB) (*Runtime, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	r := &Runtime{dir: dir, db: db, accounts: map[string]*accountState{}, affinities: map[string]string{}, affinityUsed: map[string]time.Time{}, logins: map[string]*loginState{}}
+	r := &Runtime{dir: dir, db: db, stopPermit: make(chan struct{}, 16), accounts: map[string]*accountState{}, affinities: map[string]string{}, affinityUsed: map[string]time.Time{}, logins: map[string]*loginState{}}
 	r.transport = &http.Transport{Proxy: http.ProxyFromEnvironment, MaxIdleConns: 64, MaxIdleConnsPerHost: 8, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 120 * time.Second}
 	if _, err := os.Stat(filepath.Join(dir, ".maintenance.json")); err == nil {
 		r.authGuard()

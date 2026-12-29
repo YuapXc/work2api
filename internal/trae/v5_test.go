@@ -389,6 +389,116 @@ func TestV5EnterpriseConsole(t *testing.T) {
 	}
 }
 
+func TestV5SeatRefusal(t *testing.T) {
+	for _, mode := range []string{"recovered", "signed-in", "expired", "consumed", "revoked", "sse", "invalidated", "solo"} {
+		t.Run(mode, func(t *testing.T) {
+			var five, three, probe atomic.Int32
+			r, a := v5Fixture(t, func(w http.ResponseWriter, q *http.Request) {
+				if q.Host != "console.enterprise.trae.cn" || q.Header.Get("X-Ide-Token") != "fixture" {
+					t.Error("unexpected seat or host")
+				}
+				switch q.URL.Path {
+				case v5Path:
+					five.Add(1)
+					if mode == "consumed" {
+						io.WriteString(w, "event: token_usage\ndata: {\"prompt_tokens\":4}\n\nevent: error\ndata: {\"code\":401}\n\n")
+						return
+					}
+					if mode == "sse" {
+						io.WriteString(w, "event: error\ndata: {\"code\":1001}\n\n")
+						return
+					}
+				case upstream.EpChat:
+					three.Add(1)
+					if mode == "recovered" || mode == "invalidated" && three.Load() != 2 {
+						io.WriteString(w, "event: output\ndata: {\"response\":\"ok\"}\n\nevent: done\ndata: {}\n\n")
+						return
+					}
+					if mode == "sse" {
+						io.WriteString(w, "event: error\ndata: {\"code\":401}\n\n")
+						return
+					}
+				case "/trae/gtm/tob/api/v1/config/get_personal_quota":
+					probe.Add(1)
+					if mode != "expired" {
+						io.WriteString(w, `{"code":0,"data":{"quota":42}}`)
+						return
+					}
+				default:
+					t.Error(q.URL.Path)
+				}
+				w.WriteHeader(401)
+				io.WriteString(w, `{"code":1001}`)
+			})
+			a.Auth.EnterpriseConsole = true
+			a.Auth.EnterpriseID = "tenant"
+			if mode == "solo" {
+				a.Auth.Variant = "solo"
+				a.Identities = map[string]*auth.Auth{"solo": a.Auth}
+				a.Catalogs = map[string][]upstream.ModelInfo{"solo": a.Catalogs["cn"]}
+			}
+			m := &a.Catalogs[a.Auth.Variant][0]
+			m.ConsoleRoute = true
+			m.Enterprise = &upstream.EnterpriseModel{Provider: "tenant", ModelName: "physical"}
+			ctx := t.Context()
+			if mode == "revoked" {
+				ctx = provider.WithInvocation(ctx, provider.Invocation{Check: func(context.Context, provider.AccountRef, string) error {
+					if five.Load() > 0 {
+						return provider.ErrMaintenancePaused
+					}
+					return nil
+				}})
+			}
+			rep, err := r.Serve(ctx, taskInput("m", false))
+			if five.Load() != 1 {
+				t.Fatal(five.Load())
+			}
+			switch mode {
+			case "consumed", "revoked":
+				if err == nil || three.Load() != 0 || probe.Load() != 0 || mode == "consumed" && !rep.NoRouteReplay {
+					t.Fatal(rep, err, three.Load(), probe.Load())
+				}
+			case "invalidated":
+				if err != nil || len(a.consoleV3) != 1 {
+					t.Fatal(err)
+				}
+				if _, err = r.Serve(ctx, taskInput("m", false)); err == nil || len(a.consoleV3) != 0 || five.Load() != 1 {
+					t.Fatal(err, five.Load())
+				}
+				if _, err = r.Serve(ctx, taskInput("m", false)); err != nil || five.Load() != 2 {
+					t.Fatal(err, five.Load())
+				}
+			case "recovered":
+				if err != nil || rep.Status != "ok" {
+					t.Fatal(rep, err)
+				}
+				if _, err = r.Serve(ctx, taskInput("m", true)); err != nil || five.Load() != 1 || three.Load() != 2 || probe.Load() != 0 {
+					t.Fatal(err, five.Load(), three.Load(), probe.Load())
+				}
+				for k, entry := range a.consoleV3 {
+					entry.until = time.Now().Add(-time.Minute)
+					a.consoleV3[k] = entry
+				}
+				if _, err = r.Serve(ctx, taskInput("m", false)); err != nil || five.Load() != 2 || three.Load() != 3 {
+					t.Fatal(err, five.Load(), three.Load())
+				}
+			default:
+				var api *provider.APIError
+				if !errors.As(err, &api) || three.Load() != 1 || probe.Load() != 1 {
+					t.Fatal(err, three.Load(), probe.Load())
+				}
+				if mode == "expired" {
+					if api.Status != 503 {
+						t.Fatal(api.Status)
+					}
+				} else if api.Status != 403 || !a.Cooldown.IsZero() {
+					t.Fatal(api.Status, a.Cooldown)
+				}
+			}
+		})
+	}
+}
+
 func TestV5IndependentRequests(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 16 {
@@ -408,7 +518,7 @@ func TestV5IndependentRequests(t *testing.T) {
 			agent := asBillingMap(run["agent"])
 			hasTools := len(taskList(asBillingMap(run["capabilities"])["mcp_tools"])) > 0
 			content := taskList(asBillingMap(asBillingMap(p["input"])["user_message"])["messages"])[0].(map[string]string)["text_content"]
-			if agent["config_name"] != model || (agent["mode_type"] == 2) != (i%2 == 0) || hasTools != (i%2 == 0) ||
+			if agent["config_name"] != model || (agent["mode_type"] == 2) != (i%2 == 0) || (p["after_compaction"] == true) != (i%2 == 0) || hasTools != (i%2 == 0) ||
 				!strings.HasPrefix(content, "User: "+model) || strings.Contains(content, "ToolSearch") != hasTools || strings.Contains(content, "DeferExecuteTool") != hasTools {
 				t.Error("request state leaked", i)
 			}
@@ -523,6 +633,22 @@ data: {}
 	tools := taskTools{{"name": "Agent"}, {"name": "client_Agent"}}
 	if name, _ := tools.resolve("client_client_Agent", nil); name != "Agent" {
 		t.Fatal(name)
+	}
+}
+
+func TestV5SparseArguments(t *testing.T) {
+	for _, tc := range []struct {
+		pieces []string
+		want   string
+	}{
+		{[]string{`{"tool_names":["read"]}`, `{"tool_names":["","edit"]}`, `{"tool_names":["","","write"]}`, `{"tool_names":["","","","bash"]}`}, `{"tool_names":["read","edit","write","bash"]}`},
+		{[]string{`{"params":{"rows":[["na"]],"sizes":[1],"on":true}}`, `{"params":{"rows":[["me","a"]],"sizes":[null,2]}}`, `{"params":{"rows":[[],["b"]]}}`, `{"params":{"rows":[[],["",{"deep":["c"]}]],"on":null}}`, `{"params":{"rows":[{},["",{"deep":["","d"]}]]},"toolName":"plot"}`}, `{"params":{"on":true,"rows":[["name","a"],["b",{"deep":["c","d"]}]],"sizes":[1,2]},"toolName":"plot"}`},
+		{[]string{`{"params":{"questions":[{"header":"A","label":"5到"},{"key":9007199254740993}]}}`, `{"params":{"questions":[{"label":"10"},{"x":"b"}]}}`, `{"params":{"questions":[{"label":"5到10小时"},{}]}}`}, `{"params":{"questions":[{"header":"A","label":"5到10小时"},{"key":9007199254740993,"x":"b"}]}}`},
+	} {
+		got, err := (&v5Call{pieces: tc.pieces}).arguments()
+		if err != nil || taskJSON(got) != tc.want {
+			t.Fatal(taskJSON(got), err)
+		}
 	}
 }
 
