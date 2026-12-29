@@ -48,6 +48,7 @@ type Account struct {
 	CooldownUntil               float64
 	otherCooldown               float64
 	creditRevision              uint64
+	freeWindows                 map[string]freeWindow
 	FailureCount                int
 	CreditsRemain               *float64
 	CreditsTotal                *float64
@@ -101,8 +102,15 @@ func (a *Account) CallableFor(free bool) bool {
 	return a.Enabled && (free || a.CreditsRemain == nil || *a.CreditsRemain > 0)
 }
 
+func (a *Account) CooldownFor(free bool) float64 {
+	if free && a.creditRevision != 0 {
+		return a.otherCooldown
+	}
+	return a.CooldownUntil
+}
+
 func (a *Account) HealthyFor(now float64, free bool) bool {
-	return a.CallableFor(free) && a.CooldownUntil <= now
+	return a.CallableFor(free) && a.CooldownFor(free) <= now
 }
 
 func (a *Account) markFailure(cooldownSeconds float64, credit bool) {
@@ -188,6 +196,10 @@ func (p *Pool) Pick(allowed map[string]bool, costByUID map[string]float64, expir
 // PickFor uses request-specific, verified free accounts independently of the
 // cost-preference setting. The remaining selection policy is unchanged.
 func (p *Pool) PickFor(allowed map[string]bool, costByUID map[string]float64, expiryWindowDays float64, freeUIDs map[string]bool) *Account {
+	return p.PickForModel("", allowed, costByUID, expiryWindowDays, freeUIDs)
+}
+
+func (p *Pool) PickForModel(model string, allowed map[string]bool, costByUID map[string]float64, expiryWindowDays float64, freeUIDs map[string]bool) *Account {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if expiryWindowDays <= 0 {
@@ -204,15 +216,18 @@ func (p *Pool) PickFor(allowed map[string]bool, costByUID map[string]float64, ex
 		var best *Account
 		bestExpiry := math.Inf(1)
 		for _, a := range p.accounts {
-			if (allowed == nil || allowed[a.UID]) && a.CallableFor(freeUIDs[a.UID]) && a.CooldownUntil < bestExpiry {
+			if (allowed == nil || allowed[a.UID]) && a.CallableFor(freeUIDs[a.UID]) && a.CooldownFor(freeUIDs[a.UID]) < bestExpiry {
 				best = a
-				bestExpiry = a.CooldownUntil
+				bestExpiry = a.CooldownFor(freeUIDs[a.UID])
 			}
 		}
 		if best != nil {
 			best.LastUsed = now
 		}
 		return best
+	}
+	if costByUID != nil && len(candidates) > 1 && len(freeUIDs) > 0 {
+		candidates = firstFreeReset(candidates, model, freeUIDs, now)
 	}
 	choices := make([]provider.Candidate, 0, len(candidates))
 	for _, a := range candidates {
@@ -549,7 +564,10 @@ func (p *Pool) addAccount(uid string, mgr Credential, disabled bool) bool {
 				a.DisabledReason = "贡献验证中"
 			}
 			a.Mgr = mgr
-			a.Profile = safeProfile(mgr)
+			if profile := safeProfile(mgr); profile != a.Profile {
+				a.Profile = profile
+				a.freeWindows = nil
+			}
 			if s := mgr.Summary(); s != nil {
 				if nick, ok := s["nickname"].(string); ok {
 					a.Nickname = nick
@@ -662,6 +680,28 @@ func (p *Pool) accountSource(a *Account) string {
 	return "local"
 }
 
+// RoutingAccount contains only the mutable pool state needed before admission.
+type RoutingAccount struct {
+	UID, Profile                     string
+	Enabled, Exhausted               bool
+	CooldownUntil, FreeCooldownUntil float64
+}
+
+func (p *Pool) RoutingAccounts(dst []RoutingAccount) ([]RoutingAccount, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	changed := len(dst) != len(p.accounts)
+	if cap(dst) < len(p.accounts) {
+		dst = make([]RoutingAccount, len(p.accounts))
+	}
+	dst = dst[:len(p.accounts)]
+	for i, a := range p.accounts {
+		changed = changed || dst[i].UID != a.UID || dst[i].Profile != a.Profile
+		dst[i] = RoutingAccount{UID: a.UID, Profile: a.Profile, Enabled: a.Enabled, Exhausted: a.Enabled && !a.Callable(), CooldownUntil: a.CooldownUntil, FreeCooldownUntil: a.CooldownFor(true)}
+	}
+	return dst, changed
+}
+
 // Accounts returns the raw account list (caller must not mutate).
 func (p *Pool) Accounts() []*Account {
 	p.mu.Lock()
@@ -669,6 +709,13 @@ func (p *Pool) Accounts() []*Account {
 	out := make([]*Account, len(p.accounts))
 	copy(out, p.accounts)
 	return out
+}
+
+// Snapshot reads mutable routing fields under the same lock as balance and cooldown updates.
+func (p *Pool) Snapshot(a *Account) Account {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return *a
 }
 
 // Get returns the account with the given UID, or nil. Avoids copying the whole

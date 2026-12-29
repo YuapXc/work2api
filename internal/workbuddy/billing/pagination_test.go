@@ -8,6 +8,25 @@ import (
 	"testing"
 )
 
+func TestBillingRejectsBrokenSecondPage(t *testing.T) {
+	for _, second := range []string{`{"code":0,"data":{"Accounts":[{"index":1}]}}`, `{"code":0,"data":{"Accounts":[]}}`, `{"code":12153}`} {
+		calls := 0
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls == 1 {
+				_, _ = w.Write([]byte(`{"data":{"TotalCount":2,"Accounts":[{"index":1}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(second))
+		}))
+		rows, err := pagedAccounts(t.Context(), checkinCredential{s.URL}, s.URL, map[string]any{"PageSize": 100})
+		s.Close()
+		if err == nil || rows != nil || calls != 2 {
+			t.Fatal("broken page accepted", rows, calls, err)
+		}
+	}
+}
+
 func TestBillingPaginationPreservesAllRows(t *testing.T) {
 	calls := 0
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

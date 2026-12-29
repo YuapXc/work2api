@@ -280,6 +280,40 @@ func (d *DB) LogUsageWithID(p UsageParams) (id int64, resultErr error) {
 	return result.LastInsertId()
 }
 
+type FreeTokenSample struct {
+	AccountUID, Model string
+	At                float64
+	Tokens            int64
+}
+
+// RecentFreeTokens reads only usage counters, once at startup, newest first.
+func (d *DB) RecentFreeTokens(now float64, domain, first, second string) ([]FreeTokenSample, error) {
+	db, release := d.analyticsReader()
+	defer release()
+	rows, err := db.Query(`SELECT account_uid,model,ts,total_tokens FROM (
+		SELECT account_uid,model,ts,total_tokens,status,tokens_known,credits,diagnostics
+		FROM usage_logs INDEXED BY idx_usage_ts WHERE ts>? AND ts<=? ORDER BY ts DESC LIMIT 32768
+		) WHERE model IN (?,?) AND account_uid IS NOT NULL
+		AND status IN ('ok','incomplete') AND tokens_known=1 AND total_tokens>0 AND (credits IS NULL OR credits=0)
+		AND CASE WHEN json_valid(diagnostics) THEN
+			json_extract(diagnostics,'$.billing_domain')=? AND json_extract(diagnostics,'$.billing_coefficient')=0
+			AND COALESCE(json_extract(diagnostics,'$.invalid_tokens'),0)=0 END
+		ORDER BY ts DESC`, now-48*3600, now, first, second, domain)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var samples []FreeTokenSample
+	for rows.Next() {
+		var s FreeTokenSample
+		if err := rows.Scan(&s.AccountUID, &s.Model, &s.At, &s.Tokens); err != nil {
+			return nil, err
+		}
+		samples = append(samples, s)
+	}
+	return samples, rows.Err()
+}
+
 // UsageRowCount returns the exact usage_logs row count (O(n); avoid on hot path).
 func (d *DB) UsageRowCount() (int, error) {
 	d.mu.Lock()

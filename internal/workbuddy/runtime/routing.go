@@ -23,17 +23,18 @@ type apiError = provider.APIError
 var errBody = provider.NewAPIError
 
 func (o *Runtime) ModelCooldownUntil(uid, model string) float64 {
+	return o.modelCooldown(uid, model).Until
+}
+
+func (o *Runtime) modelCooldown(uid, model string) CooldownEntry {
 	o.CooldownMu.Lock()
 	defer o.CooldownMu.Unlock()
 	e, ok := o.Cooldowns[uid+"|"+model]
-	if !ok {
-		return 0
-	}
-	if e.Until <= nowSec() {
+	if ok && e.Until <= nowSec() {
 		delete(o.Cooldowns, uid+"|"+model)
-		return 0
+		return CooldownEntry{}
 	}
-	return e.Until
+	return e
 }
 
 func (o *Runtime) MarkDailyModelLimit(acc *pool.Account, model string, raw []byte) bool {
@@ -44,6 +45,9 @@ func (o *Runtime) MarkDailyModelLimit(acc *pool.Account, model string, raw []byt
 	o.CooldownMu.Lock()
 	o.Cooldowns[acc.UID+"|"+model] = CooldownEntry{Until: reset, Reason: reason}
 	o.CooldownMu.Unlock()
+	if o.Pool != nil {
+		o.Pool.SetFreeReset(acc, model, reset)
+	}
 	_ = o.db.SetModelCooldown(acc.UID, model, reset, reason)
 	return true
 }
@@ -54,18 +58,30 @@ func (o *Runtime) MarkDailyModelLimit(acc *pool.Account, model string, raw []byt
 // 这是账号池处罚的**唯一权威点**：handler 侧的错误日志一律 updatePool:false。
 
 func (o *Runtime) PenalizeAccount(acc *pool.Account, model string, ue *upstream.UpstreamError) ErrAction {
-	return o.penalizeAccount(acc, model, ue, o.Manager(acc.UID))
+	return o.penalizeAccount(acc, model, ue, o.Manager(acc.UID), o.ModelFree(acc, model))
 }
 
-func (o *Runtime) penalizeAccount(acc *pool.Account, model string, ue *upstream.UpstreamError, mgr *credentials.Manager) ErrAction {
-	// 6004 每日模型上限：上游给了明确重置时间，按 (账号,模型) 冷却到该时刻。
-	if o.MarkDailyModelLimit(acc, model, ue.Raw) {
-		return ErrAction{Rotate: true, ModelScoped: true, Reason: "该模型今日已达上限"}
-	}
+func (o *Runtime) penalizeAccount(acc *pool.Account, model string, ue *upstream.UpstreamError, mgr *credentials.Manager, free bool) ErrAction {
 	now := nowSec()
 	kind := ClassifyUpstream(ue.StatusCode, ue.Raw, ue.Header)
 	act := ActionFor(kind, ue.Raw, ue.Header, now)
-	if kind == ErrModelOffline && o.Catalog != nil && o.Manager(acc.UID) == mgr {
+	if kind == ErrHardCredit && free {
+		act.ModelScoped = true
+		act.Cooldown = SoftRateCooldown(string(ue.Raw), ue.Header, now)
+		act.Reason = "上游拒绝该模型的免费额度，请稍后重试"
+	}
+	if !act.Disable && !act.Offline && act.Cooldown <= 0 {
+		return act
+	}
+	o.AccountMu.Lock()
+	defer o.AccountMu.Unlock()
+	if o.Manager(acc.UID) != mgr {
+		return act
+	}
+	if kind == ErrModelRate && o.MarkDailyModelLimit(acc, model, ue.Raw) {
+		return ErrAction{Rotate: true, ModelScoped: true, Reason: "该模型今日已达上限"}
+	}
+	if kind == ErrModelOffline && o.Catalog != nil {
 		retired, _, _ := upstream.OfflineModel(ue.Raw)
 		if retired == "" {
 			retired = model
@@ -78,29 +94,21 @@ func (o *Runtime) penalizeAccount(acc *pool.Account, model string, ue *upstream.
 			o.Pool.SetEnabled(acc.UID, false, act.Reason)
 		}
 	case act.ModelScoped && act.Cooldown > 0:
-		o.AccountMu.Lock()
-		defer o.AccountMu.Unlock()
-		if o.Manager(acc.UID) != mgr {
+		until := now + act.Cooldown
+		if o.ModelCooldownUntil(acc.UID, model) >= until {
 			return act
 		}
-		until := now + act.Cooldown
 		o.CooldownMu.Lock()
 		o.Cooldowns[acc.UID+"|"+model] = CooldownEntry{Until: until, Reason: act.Reason}
 		o.CooldownMu.Unlock()
 		_ = o.db.SetModelCooldown(acc.UID, model, until, act.Reason)
-	case act.FailFast:
-		// 请求自身的问题：不罚号、不换号，透传原文
 	case kind == ErrHardCredit && act.Cooldown > 0:
-		if o.Manager(acc.UID) == mgr {
-			revision := o.Pool.OnCreditExhaustion(acc.UID, act.Cooldown)
-			if ue.StatusCode == 402 || BusinessCode(string(ue.Raw), "14018") {
-				o.queueCreditRecheck(acc, mgr, revision)
-			}
+		revision := o.Pool.OnCreditExhaustion(acc.UID, act.Cooldown)
+		if ue.StatusCode == 402 || BusinessCode(string(ue.Raw), "14018") {
+			o.queueCreditRecheck(acc, mgr, revision)
 		}
 	case act.Cooldown > 0:
 		o.Pool.OnFailure(acc.UID, act.Cooldown)
-	default:
-		// client / none：只换号不罚
 	}
 	return act
 }
@@ -117,13 +125,14 @@ func (o *Runtime) ModelAccountUIDs(model string) (map[string]bool, *apiError) {
 }
 
 func (o *Runtime) ModelEntryAccountUIDs(entry map[string]any) map[string]bool {
-	out := map[string]bool{}
 	if uids, ok := entry["account_uids"].([]string); ok {
+		out := make(map[string]bool, len(uids))
 		for _, u := range uids {
 			out[u] = true
 		}
 		return out
 	}
+	out := map[string]bool{}
 	profiles := map[string]bool{}
 	if ps, ok := entry["profiles"].([]string); ok {
 		for _, p := range ps {
@@ -197,18 +206,19 @@ func (o *Runtime) PickAccountExcludingIn(model, sessionKey string, tried map[str
 	if sessionKey != "" {
 		if uid := o.Sessions.Lookup(sessionKey); uid != "" && !tried[uid] {
 			if ready[uid] {
-				if a := o.Pool.Get(uid); a != nil && o.ModelCallable(a, model) && a.CooldownUntil-now <= SessionStickyMaxCooldown {
+				if a := o.Pool.Get(uid); o.canDispatch(a, model, now, o.ModelFree(a, model)) {
 					return o.PreferDomesticSession(model, sessionKey, a, ready, o.ModelCostByUID(model, ready), o.ExpiryWindowDays()), nil
 				}
 			}
 			o.Sessions.Unbind(sessionKey)
 		}
 	}
-	acc := o.pickModel(model, ready, o.ModelCostByUID(model, ready), o.ExpiryWindowDays())
+	accounts, _ := o.Pool.RoutingAccounts(nil)
+	acc := o.pickReadyAccount(model, ready, accounts)
 	if acc == nil {
 		return nil, o.accountUnavailable(model, allowed, tried)
 	}
-	if acc.CooldownUntil-now > SessionStickyMaxCooldown {
+	if !o.canDispatch(acc, model, now, o.ModelFree(acc, model)) {
 		return nil, o.accountUnavailable(model, allowed, tried)
 	}
 	if sessionKey != "" {
@@ -234,16 +244,12 @@ func (o *Runtime) PickInScope(model, sessionKey string, tried map[string]bool, s
 			delete(allowed, uid)
 		}
 	}
-	ready := map[string]bool{}
+	accounts, _ := o.Pool.RoutingAccounts(nil)
+	ready := make(map[string]bool, len(allowed))
 	now := nowSec()
-	for uid := range allowed {
-		if tried[uid] || !scope[uid] {
-			continue
-		}
-		if account := o.Pool.Get(uid); account == nil || !account.Enabled || o.authorizationInvalid(uid) {
-			continue
-		}
-		if o.ModelCooldownUntil(uid, model) <= now {
+	for _, a := range accounts {
+		uid := a.UID
+		if allowed[uid] && !tried[uid] && a.Enabled && !o.authorizationInvalid(uid) && o.ModelCooldownUntil(uid, model) <= now {
 			ready[uid] = true
 		}
 	}
@@ -254,18 +260,18 @@ func (o *Runtime) PickInScope(model, sessionKey string, tried map[string]bool, s
 	if sessionKey != "" {
 		if uid := o.Sessions.Lookup(sessionKey); uid != "" {
 			if ready[uid] {
-				if a := o.Pool.Get(uid); a != nil && o.ModelCallable(a, model) && a.CooldownUntil-now <= SessionStickyMaxCooldown {
+				if a := o.Pool.Get(uid); o.canDispatch(a, model, now, o.ModelFree(a, model)) {
 					return o.PreferDomesticSession(model, sessionKey, a, ready, o.ModelCostByUID(model, ready), o.ExpiryWindowDays()), nil
 				}
 			}
 			o.Sessions.Unbind(sessionKey)
 		}
 	}
-	acc := o.pickModel(model, ready, o.ModelCostByUID(model, ready), o.ExpiryWindowDays())
+	acc := o.pickReadyAccount(model, ready, accounts)
 	if acc == nil {
 		return nil, o.accountUnavailable(model, allowed, nil)
 	}
-	if acc.CooldownUntil-now > SessionStickyMaxCooldown {
+	if !o.canDispatch(acc, model, now, o.ModelFree(acc, model)) {
 		return nil, o.accountUnavailable(model, allowed, tried)
 	}
 	if sessionKey != "" {
@@ -274,40 +280,32 @@ func (o *Runtime) PickInScope(model, sessionKey string, tried map[string]bool, s
 	return acc, nil
 }
 
-// ModelCostByUID uses each account's own quote, retaining unknown costs as
-// unknown. Disabling cost preference does not revoke a free entitlement.
-func (o *Runtime) ModelCostByUID(model string, ready map[string]bool) map[string]float64 {
+func (o *Runtime) routingPolicy() (bool, float64) {
 	settings, _ := o.db.GetSettings()
-	if v, ok := settings["cost_aware_routing"]; ok && v != "1" {
-		return nil
+	v, ok := settings["cost_aware_routing"]
+	costAware := !ok || v == "1"
+	d, err := strconv.ParseFloat(strings.TrimSpace(settings["expiry_priority_days"]), 64)
+	if err != nil || d <= 0 || math.IsNaN(d) || math.IsInf(d, 0) {
+		d = pool.DefaultExpiryWindowDays
 	}
-	out := map[string]float64{}
-	for _, a := range o.Pool.Accounts() {
-		if !ready[a.UID] {
-			continue
-		}
-		if c := o.Catalog.AccountCost(a.Profile, a.UID, model); c != nil {
-			out[a.UID] = *c
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	return costAware, d
 }
 
-// ExpiryWindowDays is the configured look-ahead (setting expiry_priority_days)
-// for soon-to-expire credit prioritization in Pick; falls back to the pool
-// default on a missing/invalid value. Cheap now that GetSettings is memoized.
+func (o *Runtime) ModelCostByUID(model string, ready map[string]bool) map[string]float64 {
+	if aware, _ := o.routingPolicy(); !aware {
+		return nil
+	}
+	accounts, _ := o.Pool.RoutingAccounts(nil)
+	prices := o.Catalog.ModelQuotes(model, accounts, ready)
+	if len(prices) == 0 {
+		return nil
+	}
+	return prices
+}
 
 func (o *Runtime) ExpiryWindowDays() float64 {
-	settings, _ := o.db.GetSettings()
-	if v, ok := settings["expiry_priority_days"]; ok {
-		if d, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && d > 0 {
-			return d
-		}
-	}
-	return pool.DefaultExpiryWindowDays
+	_, window := o.routingPolicy()
+	return window
 }
 
 func (o *Runtime) EnhanceBody(body map[string]any) map[string]any { return o.enhanceBody(body) }
@@ -324,12 +322,17 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 				copyErr.Raw = []byte(`{"error":{"message":"共享上游暂不可用，请稍后重试","type":"upstream_error"}}`)
 				if IsChannelDenied(ue.StatusCode, string(ue.Raw)) {
 					copyErr.Raw = []byte(`{"code":11128,"error":{"message":"上游未接受本次请求，兼容恢复未成功，请调整请求或稍后重试","type":"channel_rejected","code":11128}}`)
+				} else if ue.StatusCode == 400 && BusinessCode(string(ue.Raw), "11158") {
+					copyErr.Raw = []byte(`{"code":11158,"error":{"message":"当前授权范围内没有可用账号，账号套餐不支持此模型，请切换模型","type":"model_not_allowed","code":11158}}`)
 				}
 
 				callErr = &copyErr
 			}
 		}
 	}()
+	if requestdiag.Diagnostic(ctx) == nil {
+		ctx = context.WithValue(ctx, requestdiag.RequestDiagnosticsKey{}, &requestdiag.RequestDiagnostics{})
+	}
 	const maxFailoverAttempts = 5
 	ctx = context.WithValue(ctx, recoveryBudgetKey{}, &recoveryBudget{remaining: maxFailoverAttempts})
 	tried := map[string]bool{}
@@ -451,6 +454,12 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 						continue
 					}
 				}
+				if selection.quoteRevision != o.Catalog.RoutingRevision() {
+					if revisionRetry >= 3 {
+						return acc, errBody(503, "模型目录已变更，请重试", "model_unavailable")
+					}
+					continue
+				}
 				if o.Sessions.Commit(selection, acc.UID) {
 					break
 				}
@@ -465,7 +474,9 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 		}
 		// A balance or catalog refresh may have revoked the free entitlement
 		// since selection. Never dispatch an exhausted account on a paid model.
-		if !o.ModelCallable(acc, model) {
+		price := o.modelPrice(acc, model)
+		free := price != nil && *price == 0
+		if !o.canDispatch(acc, model, nowSec(), free) {
 			return acc, errBody(503, "账号当前无法调用此模型，请刷新账号或模型状态后重试", "model_unavailable")
 		}
 		SessionPhase(ctx, true)
@@ -497,12 +508,13 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 			d.EffectiveLimits = requestdiag.OutputLimits(attemptBody)
 			d.Compatibility = CompatibilityName(level)
 			d.BillingDomain = siterouting.ProfileSite(acc.Profile)
-			d.BillingCoefficient = o.Catalog.AccountCost(acc.Profile, acc.UID, model)
+			d.BillingCoefficient = price
 		}
 		attemptManager := o.Manager(acc.UID)
 		started, err := o.RunOnce(ctx, acc, attemptBody, sink)
 		if d := requestdiag.Diagnostic(ctx); d != nil {
 			d.ErrorKind = DiagnosticErrorKind(ctx, err)
+			free = d.BillingCoefficient != nil && *d.BillingCoefficient == 0
 		}
 		if err == nil {
 			saved := ""
@@ -535,7 +547,7 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return acc, err
 		}
-		if aerr, ok := err.(*apiError); ok && (aerr.Status == 429 || aerr.Status == 401 || aerr.Status == 403) {
+		if aerr, ok := err.(*apiError); ok && (aerr.Status == 429 || aerr.Status == 401 || aerr.Status == 403 || aerr.Status == 503) {
 			return acc, err
 		}
 		if upstreamErr && ue.StatusCode == 429 && ClassifyUpstream(ue.StatusCode, ue.Raw, ue.Header) == ErrModelQueue {
@@ -562,8 +574,8 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 				switch ClassifyUpstream(ue.StatusCode, ue.Raw, ue.Header) {
 				case ErrEmptyText, ErrModelState, ErrImageInvalid:
 					return acc, err
-				case ErrModelBlocked, ErrModelProvider, ErrModelRate, ErrModelOffline:
-					o.penalizeAccount(acc, model, ue, attemptManager)
+				case ErrModelBlocked, ErrModelDenied, ErrModelProvider, ErrModelRate, ErrModelOffline, ErrHardCredit:
+					o.penalizeAccount(acc, model, ue, attemptManager, free)
 					return acc, err
 				}
 				if denied || (nativeMessagesEndpoint(acc.Profile, model) != "" && BusinessCode(string(ue.Raw), "11159")) {
@@ -637,7 +649,7 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 		}
 
 		// 分类并对该账号施加处罚（禁用/负缓存/冷却/不罚），返回是否应换号。
-		act := o.penalizeAccount(acc, model, ue, attemptManager)
+		act := o.penalizeAccount(acc, model, ue, attemptManager, free)
 		if act.FailFast || !act.Rotate {
 			return acc, err
 		}
@@ -676,6 +688,7 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 // The selector is synchronous and does not perform network or database I/O.
 
 func (o *Runtime) AccountSelector(model, preferred string, tried map[string]bool, scope map[string]bool, routing ...*SessionSelection) (func(map[string]bool) (*pool.Account, *apiError), *apiError) {
+	revision := o.Catalog.RoutingRevision()
 	allowed, aerr := o.ModelAccountUIDs(model)
 	if aerr != nil {
 		return nil, aerr
@@ -702,20 +715,65 @@ func (o *Runtime) AccountSelector(model, preferred string, tried map[string]bool
 	for uid := range tried {
 		delete(allowed, uid)
 	}
-	cost := o.ModelCostByUID(model, allowed)
-	window := o.ExpiryWindowDays()
+	aware, window := o.routingPolicy()
+	var accounts []pool.RoutingAccount
+	var quotes map[string]float64
+	eligible := allowed
+	available := make(map[string]bool, len(allowed))
 	var migrationFrom, migrationTarget string
 	return func(busy map[string]bool) (*pool.Account, *apiError) {
-		ready := map[string]bool{}
+		var changed bool
+		accounts, changed = o.Pool.RoutingAccounts(accounts)
+		if current := o.Catalog.RoutingRevision(); current != revision {
+			live, e := o.ModelAccountUIDs(model)
+			if e != nil {
+				return nil, e
+			}
+			for uid := range live {
+				if !allowed[uid] {
+					delete(live, uid)
+				}
+			}
+			eligible = live
+			quotes = nil
+			revision = current
+		}
+		if quotes == nil || changed {
+			migrationFrom, migrationTarget = "", ""
+			quotes = o.Catalog.ModelQuotes(model, accounts, eligible)
+		}
+		cost := quotes
+		if !aware {
+			cost = nil
+		}
+		if len(routing) > 0 {
+			routing[0].quoteRevision = revision
+		}
+		clear(available)
+		ready := available
+		minimum := math.Inf(1)
 		now := nowSec()
-		for _, candidate := range o.Pool.Accounts() {
-			// Keep the original selected account's short account-cooldown grace;
-			// model cooldown remains a strict exclusion as in the original picker.
-			preferredGrace := candidate.UID == preferred && o.ModelCallable(candidate, model) && candidate.CooldownUntil-now <= SessionStickyMaxCooldown
-			if !allowed[candidate.UID] || (!o.ModelHealthy(candidate, model, now) && !preferredGrace) || o.ModelCooldownUntil(candidate.UID, model) > now {
+		for _, a := range accounts {
+			if !eligible[a.UID] || !a.Enabled {
 				continue
 			}
-			ready[candidate.UID] = true
+			price, known := quotes[a.UID]
+			until := a.CooldownUntil
+			if known && price == 0 {
+				until = a.FreeCooldownUntil
+			} else if a.Exhausted {
+				continue
+			}
+			if until > now && (a.UID != preferred || until-now > SessionStickyMaxCooldown) {
+				continue
+			}
+			if o.authorizationInvalid(a.UID) || o.ModelCooldownUntil(a.UID, model) > now {
+				continue
+			}
+			ready[a.UID] = true
+			if known && until <= now {
+				minimum = min(minimum, price)
+			}
 		}
 		if len(ready) == 0 {
 			return nil, o.accountUnavailable(model, diagnosticAllowed, tried)
@@ -724,6 +782,10 @@ func (o *Runtime) AccountSelector(model, preferred string, tried map[string]bool
 		// must not lose affinity or cost/expiry preference merely to fill slots.
 
 		routePreferred := preferred
+		// A preselection is not a binding. A real session or pending control wins below.
+		if price, known := cost[preferred]; aware && !math.IsInf(minimum, 1) && (!known || price > minimum+1e-9) {
+			routePreferred = ""
+		}
 		if len(routing) > 0 && routing[0].Key != "" {
 			selection := routing[0]
 			uid, action, target, baseline, version := o.Sessions.Route(selection.Key)
@@ -761,7 +823,6 @@ func (o *Runtime) AccountSelector(model, preferred string, tried map[string]bool
 		}
 		var selected *pool.Account
 		if ready[routePreferred] {
-
 			selected = o.Pool.Get(routePreferred)
 			if len(routing) == 0 || routing[0].Action == "" {
 				key := func() string {
@@ -782,7 +843,7 @@ func (o *Runtime) AccountSelector(model, preferred string, tried map[string]bool
 				}
 			}
 		} else {
-			selected = o.pickModel(model, ready, cost, window)
+			selected = o.pickModel(model, ready, quotes, aware, window)
 			if selected != nil {
 				preferred = selected.UID
 			}
@@ -823,7 +884,7 @@ func (o *Runtime) PreferDomesticSession(model, key string, current *pool.Account
 	for _, candidate := range o.Pool.Accounts() {
 		cost, ok := costs[candidate.UID]
 		if ready[candidate.UID] && o.ModelHealthy(candidate, model, nowSec()) && siterouting.ProfileSite(candidate.Profile) == siterouting.Domestic && ok && math.Abs(cost-minimum) <= 1e-9 {
-			if selected := o.pickModel(model, ready, costs, window); selected != nil {
+			if selected := o.pickModel(model, ready, costs, true, window); selected != nil {
 				return selected
 			}
 		}
@@ -849,38 +910,50 @@ func (o *Runtime) accountUnavailable(model string, allowed, tried map[string]boo
 		}
 		eligible++
 		a := o.Pool.Get(uid)
+		var state pool.Account
+		if a != nil {
+			state = o.Pool.Snapshot(a)
+		}
+		free := a != nil && o.ModelFree(&state, model)
 		reason := "unavailable"
 		switch {
 		case tried[uid]:
 			reason = "attempted"
 		case a == nil:
 			reason = "removed"
-		case !a.Enabled:
+		case !state.Enabled:
 			reason = "disabled"
 		case o.authorizationInvalid(uid):
 			reason = "authorization_invalid"
-		case !a.CallableFor(o.ModelFree(a, model)):
+		case !state.CallableFor(free):
 			reason = "quota_exhausted"
 		default:
-			modelUntil := o.ModelCooldownUntil(uid, model)
-			if modelUntil > now {
+			coolUntil := state.CooldownFor(free)
+			entry := o.modelCooldown(uid, model)
+			modelUntil := entry.Until
+			if modelUntil > now && entry.Reason == modelDeniedReason {
+				reason = "model_not_allowed"
+			} else if modelUntil > now {
 				reason = "model_cooldown"
-			} else if a.CooldownUntil > now {
+			} else if coolUntil > now {
 				reason = "account_cooldown"
 			}
-			if until := max(modelUntil, a.CooldownUntil); until > now {
+			if until := max(modelUntil, coolUntil); until > now {
 				earliest = min(earliest, until)
 			}
 		}
 		counts[reason]++
 	}
 	status, kind := 503, "account_unavailable"
-	cooldown := counts["model_cooldown"] + counts["account_cooldown"]
+	cooldown := counts["model_cooldown"] + counts["account_cooldown"] + counts["model_not_allowed"]
 	if len(tried) == 0 && cooldown > 0 && cooldown == eligible {
 		status, kind = 429, "rate_limit_error"
+		if counts["model_not_allowed"] == eligible {
+			kind = "model_not_allowed"
+		}
 	}
 	parts := []string{}
-	for _, item := range [][2]string{{"disabled", "已停用"}, {"authorization_invalid", "授权失效"}, {"quota_exhausted", "额度不可用"}, {"model_cooldown", "模型冷却"}, {"account_cooldown", "账号冷却"}, {"attempted", "本次已尝试"}, {"removed", "账号已移除"}, {"unavailable", "暂不可用"}} {
+	for _, item := range [][2]string{{"disabled", "已停用"}, {"authorization_invalid", "授权失效"}, {"quota_exhausted", "额度不可用"}, {"model_not_allowed", "套餐不支持该模型（11158）"}, {"model_cooldown", "模型冷却"}, {"account_cooldown", "账号冷却"}, {"attempted", "本次已尝试"}, {"removed", "账号已移除"}, {"unavailable", "暂不可用"}} {
 		if n := counts[item[0]]; n > 0 {
 			parts = append(parts, item[1]+" "+strconv.Itoa(n))
 		}
@@ -903,11 +976,15 @@ func (o *Runtime) accountUnavailable(model string, allowed, tried map[string]boo
 
 // Free entitlement comes only from this account's own model quote. Regional
 // aggregates, display promotions and routing preferences cannot grant it.
-func (o *Runtime) ModelFree(a *pool.Account, model string) bool {
+func (o *Runtime) modelPrice(a *pool.Account, model string) *float64 {
 	if a == nil || o.Catalog == nil {
-		return false
+		return nil
 	}
-	cost := o.Catalog.AccountCost(a.Profile, a.UID, model)
+	return o.Catalog.AccountCost(a.Profile, a.UID, model)
+}
+
+func (o *Runtime) ModelFree(a *pool.Account, model string) bool {
+	cost := o.modelPrice(a, model)
 	return cost != nil && *cost == 0
 }
 
@@ -915,46 +992,71 @@ func (o *Runtime) ModelCallable(a *pool.Account, model string) bool {
 	return a != nil && !o.authorizationInvalid(a.UID) && a.CallableFor(o.ModelFree(a, model))
 }
 
+func (o *Runtime) canDispatch(a *pool.Account, model string, now float64, free bool) bool {
+	if a == nil || o.authorizationInvalid(a.UID) || o.ModelCooldownUntil(a.UID, model) > now {
+		return false
+	}
+	state := o.Pool.Snapshot(a)
+	return state.CallableFor(free) && state.CooldownFor(free)-now <= SessionStickyMaxCooldown
+}
+
 func (o *Runtime) ModelHealthy(a *pool.Account, model string, now float64) bool {
-	return a != nil && !o.authorizationInvalid(a.UID) && a.HealthyFor(now, o.ModelFree(a, model))
+	if a == nil || o.authorizationInvalid(a.UID) {
+		return false
+	}
+	state := o.Pool.Snapshot(a)
+	return state.HealthyFor(now, o.ModelFree(&state, model))
 }
 
 // AccountHealthy reports whether at least one model can use this account.
 // Per-model rows must use ModelHealthy instead of this aggregate status.
 func (o *Runtime) AccountHealthy(a *pool.Account, now float64) bool {
-	if a == nil || !a.Enabled || o.authorizationInvalid(a.UID) || a.CooldownUntil > now {
+	if a == nil || o.authorizationInvalid(a.UID) {
 		return false
 	}
-	if a.Callable() {
+	state := o.Pool.Snapshot(a)
+	if !state.Enabled || state.CooldownFor(true) > now {
+		return false
+	}
+	if state.Healthy(now) {
 		return true
 	}
 	if o.Catalog == nil {
 		return false
 	}
-	for _, cost := range o.Catalog.AccountCosts(a.Profile, a.UID) {
-		if cost == 0 {
+	for id, cost := range o.Catalog.AccountCosts(state.Profile, state.UID) {
+		if cost == 0 && o.ModelCooldownUntil(a.UID, id) <= now {
 			return true
 		}
 	}
 	return false
 }
 
-func (o *Runtime) pickModel(model string, ready map[string]bool, costs map[string]float64, window float64) *pool.Account {
-	free := map[string]bool{}
-	// Filter a private copy: caller scopes and session preferences remain intact.
-	eligible := map[string]bool{}
+func (o *Runtime) pickReadyAccount(model string, ready map[string]bool, accounts []pool.RoutingAccount) *pool.Account {
+	aware, window := o.routingPolicy()
+	quotes := o.Catalog.ModelQuotes(model, accounts, ready)
+	return o.pickModel(model, ready, quotes, aware, window)
+}
+
+func (o *Runtime) pickModel(model string, ready map[string]bool, quotes map[string]float64, aware bool, window float64) *pool.Account {
+	var free map[string]bool
+	eligible := make(map[string]bool, len(ready))
 	for uid, ok := range ready {
-		if ok && !o.authorizationInvalid(uid) {
-			eligible[uid] = true
+		if !ok || o.authorizationInvalid(uid) {
+			continue
+		}
+		eligible[uid] = true
+		if price, known := quotes[uid]; known && price == 0 {
+			if free == nil {
+				free = make(map[string]bool, len(ready))
+			}
+			free[uid] = true
 		}
 	}
-	ready = eligible
-	for _, a := range o.Pool.Accounts() {
-		if ready[a.UID] && o.ModelFree(a, model) {
-			free[a.UID] = true
-		}
+	if !aware || len(quotes) == 0 {
+		quotes = nil
 	}
-	return o.Pool.PickFor(ready, costs, window, free)
+	return o.Pool.PickForModel(model, eligible, quotes, window, free)
 }
 
 func (o *Runtime) authorizationInvalid(uid string) bool {

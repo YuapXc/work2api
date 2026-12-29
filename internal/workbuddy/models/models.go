@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"net/http"
 	stdurl "net/url"
@@ -93,6 +94,8 @@ type Registry struct {
 	// 不砍掉另一来源的专属模型（上游 0.6.3 _catalog_cache 同款）。
 	catalogCache map[[3]string][]fetchedModel
 	offline      map[string]map[string]int64
+
+	routingRevision uint64
 }
 
 // New builds a Registry over an account pool.
@@ -433,6 +436,27 @@ func (r *Registry) AccountCosts(profile, uid string) map[string]float64 {
 	return out
 }
 
+// ModelQuotes takes one consistent view of per-account prices, including zero.
+func (r *Registry) ModelQuotes(model string, accounts []pool.RoutingAccount, allowed map[string]bool) map[string]float64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	quotes := make(map[string]float64, len(allowed))
+	for _, a := range accounts {
+		if allowed[a.UID] {
+			if price, ok := r.accountCosts[[2]string{a.Profile, a.UID}][model]; ok {
+				quotes[a.UID] = price
+			}
+		}
+	}
+	return quotes
+}
+
+func (r *Registry) RoutingRevision() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.routingRevision
+}
+
 func (r *Registry) AccountCost(profile, uid, model string) *float64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -499,6 +523,7 @@ func (r *Registry) RefreshWithStatus(ctx context.Context) ([]map[string]any, err
 		return r.catalogViewLocked(), ErrRefreshFailed
 	}
 	r.models = nil
+	r.routingRevision++
 	r.modelIndex = nil
 	r.reasoning = map[string]map[string]any{}
 	for _, f := range fetched {
@@ -923,6 +948,7 @@ func (r *Registry) RefreshAccount(ctx context.Context, uid string) bool {
 		}
 	}
 	r.models = updated
+	r.routingRevision++
 	r.modelIndex = nil
 	r.source = "dynamic"
 	r.lastFail = 0
@@ -1064,7 +1090,11 @@ func (r *Registry) fetchOneContext(ctx context.Context, account *pool.Account) [
 	if r.accountCosts == nil {
 		r.accountCosts = map[[2]string]map[string]float64{}
 	}
-	r.accountCosts[[2]string{account.Profile, account.UID}] = costs
+	key := [2]string{account.Profile, account.UID}
+	if !maps.Equal(r.accountCosts[key], costs) {
+		r.accountCosts[key] = costs
+		r.routingRevision++
+	}
 	if r.mediaAccounts == nil {
 		r.mediaAccounts = map[string]map[string]map[string]any{}
 	}

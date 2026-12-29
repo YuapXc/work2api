@@ -45,6 +45,7 @@ type Runtime struct {
 	maintenanceGuard *provider.MaintenanceGuard
 	creditStates     map[string]creditState
 	creditRefresh    map[string]*provider.RefreshGate
+	creditSlots      chan struct{}
 	creditRechecks   creditRecheckQueue
 	creditQuery      func(context.Context, billing.Credential) (*billing.Credit, error)
 	modelRefresh     provider.RefreshGate
@@ -158,8 +159,39 @@ func New(cfg *config.Config, db *store.DB) (*Runtime, error) {
 	}
 	r.Catalog = models.New(r.Pool, db)
 	r.Configure(cfg, db, NewSessionRouter())
+	r.restoreFreeWindows()
 
 	return r, nil
+}
+
+func (r *Runtime) restoreFreeWindows() {
+	accounts := map[string]*pool.Account{}
+	for _, a := range r.Pool.Accounts() {
+		if a.Profile == "intl-work" {
+			accounts[a.UID] = a
+		}
+	}
+	if len(accounts) == 0 {
+		return
+	}
+	rows, err := r.db.RecentFreeTokens(nowSec(), siterouting.International, pool.FreeDeepSeek, pool.FreeKimi)
+	if err != nil {
+		log.Print("WorkBuddy 免费用量历史读取失败，改从本次启动开始估算")
+		return
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		s := rows[i]
+		if a := accounts[s.AccountUID]; a != nil {
+			r.Pool.ObserveFree(a, s.Model, s.At, s.Tokens)
+		}
+	}
+	for uid, a := range accounts {
+		for _, model := range []string{pool.FreeDeepSeek, pool.FreeKimi} {
+			if entry := r.modelCooldown(uid, model); entry.Until > 0 && LimitResetRe.MatchString(entry.Reason) {
+				r.Pool.SetFreeReset(a, model, entry.Until)
+			}
+		}
+	}
 }
 
 func (r *Runtime) Manager(uid string) *credentials.Manager {
@@ -192,14 +224,16 @@ func (r *Runtime) SetManager(uid string, mgr *credentials.Manager) {
 	}
 	r.CooldownMu.Lock()
 	for key, entry := range r.Cooldowns {
-		if entry.Reason == modelBlockedReason && strings.HasPrefix(key, uid+"|") {
+		if (entry.Reason == modelBlockedReason || entry.Reason == modelDeniedReason) && strings.HasPrefix(key, uid+"|") {
 			delete(r.Cooldowns, key)
 		}
 	}
 	r.CooldownMu.Unlock()
 	if r.db != nil {
-		if err := r.db.ClearModelCooldownsByReason(uid, modelBlockedReason); err != nil {
-			log.Printf("WorkBuddy 重新授权后清除模型不可用记录失败: %v", err)
+		for _, reason := range []string{modelBlockedReason, modelDeniedReason} {
+			if err := r.db.ClearModelCooldownsByReason(uid, reason); err != nil {
+				log.Printf("WorkBuddy 重新授权后清除模型不可用记录失败: %v", err)
+			}
 		}
 	}
 }
@@ -505,21 +539,32 @@ func (r *Runtime) refreshCreditsFor(ctx context.Context, db *store.DB, acc *pool
 	return nil
 }
 
-// refreshAllCredits refreshes every account's credits concurrently. Done in
-// parallel because each account issues several sequential upstream billing
-// calls (~seconds each); refreshing serially made the manual "刷新额度" button
-// exceed the client's 30s timeout once more than one account was configured.
+const maxCreditRefreshes = 8
+
+// Share the limit across admin requests. Single-account recovery has its own gate.
 func (r *Runtime) RefreshAllCredits(ctx context.Context, db *store.DB) {
-	var wg sync.WaitGroup
-	for _, a := range r.Pool.Accounts() {
-		wg.Add(1)
-		go func(acc *pool.Account) {
-			defer wg.Done()
-			defer taskguard.Recover("workbuddy.credits", nil)
-			r.RefreshCreditsFor(ctx, db, acc)
-		}(a)
+	r.creditMu.Lock()
+	if r.creditSlots == nil {
+		r.creditSlots = make(chan struct{}, maxCreditRefreshes)
 	}
-	wg.Wait()
+	slots := r.creditSlots
+	r.creditMu.Unlock()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for _, acc := range r.Pool.Accounts() {
+		select {
+		case <-ctx.Done():
+			return
+		case slots <- struct{}{}:
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			defer taskguard.Recover("workbuddy.credits", nil)
+			if ctx.Err() == nil {
+				r.RefreshCreditsFor(ctx, db, acc)
+			}
+		})
+	}
 }
 
 type CooldownEntry struct {

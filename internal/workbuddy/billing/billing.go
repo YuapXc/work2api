@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptrace"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -69,7 +70,8 @@ const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
 // httpClient bypasses the system proxy (mirrors upstream trust_env=False): a
 // running intl proxy would otherwise break domestic billing calls.
 var httpClient = httpclient.New(20 * time.Second)
-var errIncompleteBilling = errors.New("额度明细分页未完成")
+var errIncompleteBilling = errors.New("额度明细读取不完整")
+var errMissingList = errors.New("额度响应缺少列表")
 var billingTimezone = time.FixedZone("UTC+8", 8*60*60)
 
 func BusinessTime(t time.Time) time.Time { return t.In(billingTimezone) }
@@ -103,10 +105,18 @@ func withBillingIdentity(h map[string]string) map[string]string {
 
 func postJSON(ctx context.Context, mgr Credential, url string, body map[string]any) (map[string]any, error) {
 	data, status, err := postJSONStatus(ctx, mgr, url, body)
-	if err == nil && (status < 200 || status >= 300) {
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
 		return nil, fmt.Errorf("billing HTTP %d", status)
 	}
-	return data, err
+	if code, exists := data["code"]; exists {
+		if n := knownCredit(code); n == nil || *n != 0 {
+			return nil, errIncompleteBilling
+		}
+	}
+	return data, nil
 }
 
 func postJSONStatus(ctx context.Context, mgr Credential, url string, body map[string]any, detail ...*string) (map[string]any, int, error) {
@@ -183,7 +193,7 @@ func postWithBillingHeaders(ctx context.Context, headers map[string]string, url 
 		}
 		return map[string]any{}, resp.StatusCode, nil
 	}
-	if code, ok := data["code"].(float64); ok && code == 12153 {
+	if code := data["code"]; code == float64(12153) || code == "12153" {
 		noteQuery(ctx, "login_expired", nil)
 	}
 	return data, resp.StatusCode, nil
@@ -218,6 +228,9 @@ func extractAccounts(data map[string]any) []any {
 	if groups, ok := node["CreditGroups"].([]any); ok {
 		return normalizeSummaryAccounts(groups, true)
 	}
+	if packages, ok := node["Packages"].([]any); ok && len(packages) == 0 {
+		return packages
+	}
 	return nil
 }
 
@@ -239,14 +252,11 @@ func billingData(data map[string]any) map[string]any {
 }
 
 func normalizeSummaryAccounts(rows []any, group bool) []any {
-	var out []any
+	out := make([]any, 0, len(rows))
 	for _, raw := range rows {
 		row, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		if _, hasRemain := row["CycleRemainCapacity"]; !hasRemain {
-			continue
+		if !ok || row["CycleRemainCapacity"] == nil {
+			return nil
 		}
 		next := make(map[string]any, len(row)+4)
 		for key, value := range row {
@@ -267,12 +277,20 @@ func normalizeSummaryAccounts(rows []any, group bool) []any {
 	return out
 }
 
+func aggregateSummary(summary []any) bool {
+	if len(summary) == 0 {
+		return false
+	}
+	row, _ := summary[0].(map[string]any)
+	return row["_summary_group"] == true
+}
+
 func mergeResourceAccounts(summary, details []any) []any {
-	if len(summary) > 0 {
-		row, _ := summary[0].(map[string]any)
-		if row["_summary_group"] == true {
-			return summary
-		}
+	if len(details) == 0 || aggregateSummary(summary) {
+		return summary
+	}
+	if len(summary) == 0 {
+		return details
 	}
 	out := append([]any(nil), details...)
 	codes := map[string]bool{}
@@ -290,7 +308,7 @@ func mergeResourceAccounts(summary, details []any) []any {
 		if code == "" {
 			code = str(row["SubProductCode"])
 		}
-		if len(details) > 0 && (row["_summary_group"] == true || code == "" || codes[code]) {
+		if code == "" || codes[code] {
 			continue
 		}
 		out = append(out, raw)
@@ -410,9 +428,12 @@ func precise(row map[string]any, key string) float64 {
 	return num(row[key])
 }
 
-func creditFromAccounts(accounts []any) *Credit {
+func creditFromAccounts(accounts, packageRows []any) *Credit {
 	remain, total := summarize(accounts)
-	pkgs := summarizePackages(accounts)
+	pkgs := summarizePackages(packageRows)
+	if len(pkgs) == 0 && aggregateSummary(accounts) {
+		pkgs = summarizePackages(accounts)
+	}
 	unknown := false
 	for _, raw := range accounts {
 		row, _ := raw.(map[string]any)
@@ -527,9 +548,9 @@ func earliestPackageExpiry(pkgs []map[string]any) *float64 {
 	return best
 }
 
-func fetchNewCredits(ctx context.Context, mgr Credential) *Credit {
+func fetchNewCredits(ctx context.Context, mgr Credential, observation *QueryError) (*Credit, error) {
 	base := mgr.Endpoint() + "/billing/meter"
-	var accounts, summary []any
+	var details, summary []any
 	endpoints := []struct {
 		url  string
 		body map[string]any
@@ -545,33 +566,45 @@ func fetchNewCredits(ctx context.Context, mgr Credential) *Credit {
 			"IsDisplayTotalInfo": true,
 		}},
 	}
-	for _, e := range endpoints {
-		pageAccounts, err := pagedAccounts(ctx, mgr, e.url, e.body)
+	var failed, received bool
+	for i, e := range endpoints {
+		rows, err := pagedAccounts(ctx, mgr, e.url, e.body)
 		if err != nil {
+			switch observation.Kind {
+			case "unauthorized", "login_expired", "credential":
+				return nil, observation
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			failed = true
 			if errors.Is(err, errIncompleteBilling) {
 				noteQuery(ctx, "incomplete", nil)
-				return nil
 			}
 			continue
 		}
-		accounts = append(accounts, pageAccounts...)
-		if e.url == base+"/get-user-resource-summary" {
-			summary = pageAccounts
-			accounts = nil
+		received = true
+		if i == 0 {
+			summary = rows
+		} else {
+			details = append(details, rows...)
 		}
 	}
-	details := accounts
-	accounts = mergeResourceAccounts(summary, accounts)
-	if len(accounts) == 0 {
-		return nil
-	}
-	result := creditFromAccounts(accounts)
-	packageRows := mergeResourceAccounts(summary, details)
-	if len(summary) > 0 {
-		row, _ := summary[0].(map[string]any)
-		if row["_summary_group"] == true && len(details) > 0 {
-			packageRows = details
+	if failed && received {
+		if !aggregateSummary(summary) {
+			noteQuery(ctx, "incomplete", nil)
+			return nil, observation
 		}
+		// CreditGroups covers the full balance; discard all partial package detail.
+		details = nil
+	}
+	if len(summary)+len(details) == 0 {
+		return nil, nil
+	}
+	accounts := mergeResourceAccounts(summary, details)
+	packageRows := accounts
+	if aggregateSummary(summary) && len(details) > 0 {
+		packageRows = details
 	}
 	visibleRows := make([]any, 0, len(packageRows))
 	for _, raw := range packageRows {
@@ -589,11 +622,7 @@ func fetchNewCredits(ctx context.Context, mgr Credential) *Credit {
 			visibleRows = append(visibleRows, row)
 		}
 	}
-	result.Packages = summarizePackages(visibleRows)
-	if len(result.Packages) == 0 {
-		result.Packages = summarizePackages(accounts)
-	}
-	result.ExpireAt = earliestPackageExpiry(result.Packages)
+	result := creditFromAccounts(accounts, visibleRows)
 	cumulative := summary
 	if len(cumulative) == 0 {
 		cumulative = details
@@ -630,7 +659,7 @@ func fetchNewCredits(ctx context.Context, mgr Credential) *Credit {
 		result.Used = &used
 	}
 
-	return result
+	return result, nil
 }
 
 func fetchOldCredits(ctx context.Context, mgr Credential) *Credit {
@@ -651,7 +680,7 @@ func fetchOldCredits(ctx context.Context, mgr Credential) *Credit {
 	if len(accounts) == 0 {
 		return nil
 	}
-	return creditFromAccounts(accounts)
+	return creditFromAccounts(accounts, accounts)
 }
 
 // Only read-only billing lists are paged. Incomplete lists must not replace a
@@ -663,7 +692,8 @@ func pagedAccounts(ctx context.Context, mgr Credential, url string, body map[str
 		query[k] = v
 	}
 	var result []any
-	var previous string
+	var previous []any
+	var total int
 	for page := 1; page <= 100; page++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -679,12 +709,22 @@ func pagedAccounts(ctx context.Context, mgr Credential, url string, body map[str
 			return nil, err
 		}
 		rows := extractAccounts(data)
-		total := billingTotalCount(data)
-		encoded, _ := json.Marshal(rows)
-		if page > 1 && len(rows) > 0 && string(encoded) == previous {
+		for _, raw := range rows {
+			if row, ok := raw.(map[string]any); !ok || len(row) == 0 {
+				return nil, errIncompleteBilling
+			}
+		}
+		if rows == nil {
+			if page > 1 {
+				return nil, errIncompleteBilling
+			}
+			return nil, errMissingList
+		}
+		total = max(total, billingTotalCount(data))
+		if page > 1 && len(rows) > 0 && reflect.DeepEqual(rows, previous) {
 			return nil, errIncompleteBilling
 		}
-		previous = string(encoded)
+		previous = rows
 		result = append(result, rows...)
 		if len(rows) == 0 && total > len(result) {
 			return nil, errIncompleteBilling
@@ -714,8 +754,8 @@ func billingTotalCount(data map[string]any) int {
 func FetchCredits(ctx context.Context, mgr Credential) (*Credit, error) {
 	observation := &QueryError{Kind: "unavailable"}
 	ctx = context.WithValue(ctx, queryKey{}, observation)
-	if res := fetchNewCredits(ctx, mgr); res != nil {
-		return res, nil
+	if res, err := fetchNewCredits(ctx, mgr, observation); res != nil || err != nil {
+		return res, err
 	}
 	if res := fetchOldCredits(ctx, mgr); res != nil {
 		return res, nil

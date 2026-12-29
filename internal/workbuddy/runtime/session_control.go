@@ -66,6 +66,7 @@ func (c *SessionCall) ownsBinding(e SessionEntry) bool {
 }
 
 type SessionSelection struct {
+	quoteRevision            uint64
 	Key                      string
 	Version                  uint64
 	Action, Target, Baseline string

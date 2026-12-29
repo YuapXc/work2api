@@ -1445,9 +1445,46 @@ func TestWorkBuddyQueueDoesNotRotateOrCoolAccount(t *testing.T) {
 	}
 }
 
+func TestWorkBuddyModelPermissionRotatesBeforeOutput(t *testing.T) {
+	o, first := newDNSFailoverOrch(t, &failingUpstream{})
+	mgr := o.wb.Managers[first.UID]
+	o.wb.Managers["alternate"] = mgr
+	o.wb.Pool.AddAccount("alternate", mgr)
+	o.wb.Catalog = models.NewWithCatalogClient(o.wb.Pool, o.db, &http.Client{Transport: catalogTransport{}})
+	o.wb.Catalog.Refresh()
+	client := &preambleFailureUpstream{fault: &upstream.UpstreamError{StatusCode: 400, Raw: []byte(`{"code":11158,"msg":"model not allowed"}`)}}
+	o.wb.UpstreamClient = client
+	got, err := o.openUpstream(t.Context(), first, map[string]any{"model": "test-model"}, "test-model", "", func(string) error { return nil }, nil)
+	if err != nil || got.UID != "alternate" || client.calls != 2 {
+		t.Fatal(got, err, client.calls)
+	}
+	if first.CooldownUntil > nowSec() || o.modelCooldownUntil(first.UID, "other-model") > nowSec() {
+		t.Fatal("permission denial leaked across models")
+	}
+	_, e := o.wb.PickInScope("test-model", "", nil, map[string]bool{first.UID: true})
+	if e == nil || e.Status != 429 {
+		t.Fatal("missing permission denial", e)
+	}
+	detail, _ := json.Marshal(e.Body)
+	if !strings.Contains(string(detail), "11158") || strings.Contains(string(detail), first.UID) {
+		t.Fatal("incorrect permission denial", string(detail))
+	}
+	client.calls = 0
+	client.fault.Raw = []byte(`{"code":11158,"msg":"private account details"}`)
+	_, err = o.openUpstreamScoped(t.Context(), got, map[string]any{"model": "test-model"}, "test-model", "", func(string) error { return nil }, nil, map[string]bool{got.UID: true})
+	var remote *upstream.UpstreamError
+	if !errors.As(err, &remote) || !strings.Contains(string(remote.Raw), "11158") || strings.Contains(string(remote.Raw), "private") || client.calls != 1 {
+		t.Fatal("scoped refusal not sanitized", err)
+	}
+	if wbruntime.ClassifyUpstream(400, []byte(`{"msg":"11158","requestId":"11158"}`), nil) != wbruntime.ErrClient {
+		t.Fatal("unstructured number treated as refusal")
+	}
+}
+
 func TestWorkBuddyStartedModelFaultDoesNotReplayOrCoolAccount(t *testing.T) {
 	for _, fault := range []*upstream.UpstreamError{
 		{StatusCode: 400, Raw: []byte(`{"code":11102}`)},
+		{StatusCode: 400, Raw: []byte(`{"code":11158}`)},
 		{StatusCode: 500, Raw: []byte(`{"code":11134}`)},
 		{StatusCode: 429, Raw: []byte(`{"code":6004,"msg":"switch models"}`)},
 	} {

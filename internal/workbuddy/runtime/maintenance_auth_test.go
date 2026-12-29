@@ -58,7 +58,7 @@ func TestModelFaultDoesNotCoolOtherModels(t *testing.T) {
 		}
 		if tc.kind == ErrModelBlocked {
 			r.SetManager("fixture", credentials.NewManager(mgrPath))
-			late := r.penalizeAccount(p.Get("fixture"), "stale-after-reauth", &upstream.UpstreamError{StatusCode: tc.status, Raw: []byte(tc.raw)}, mgr)
+			late := r.penalizeAccount(p.Get("fixture"), "stale-after-reauth", &upstream.UpstreamError{StatusCode: tc.status, Raw: []byte(tc.raw)}, mgr, false)
 			if !late.Rotate || r.ModelCooldownUntil("fixture", "stale-after-reauth") != 0 {
 				t.Fatal("old model refusal affected the new authorization")
 			}
@@ -70,7 +70,52 @@ func TestModelFaultDoesNotCoolOtherModels(t *testing.T) {
 	}
 }
 
-func TestReauthorizationClearsOnlyMissingModelCooldown(t *testing.T) {
+func TestProviderThrottleDoesNotDisableAccount(t *testing.T) {
+	mgr := credentials.NewManager(filepath.Join(t.TempDir(), "account.info"))
+	p := pool.New(map[string]pool.Credential{"u": mgr}, "")
+	r := &Runtime{Pool: p, Managers: map[string]*credentials.Manager{"u": mgr}}
+	a := p.Get("u")
+	act := r.PenalizeAccount(a, "m", &upstream.UpstreamError{StatusCode: 403, Raw: []byte(`{"code":11140,"msg":"The model provider is rate-limiting requests."}`), Header: http.Header{"Retry-After": {"18"}}})
+	if !a.Enabled || act.Disable || !act.Rotate || act.Cooldown != 18 || a.CooldownUntil <= nowSec() {
+		t.Fatal("throttled account disabled or retry hint lost", act)
+	}
+}
+
+func TestLateWorkBuddyFaultCannotPenalizeNewCredentials(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.New(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	old, current := credentials.NewManager(filepath.Join(dir, "old.info")), credentials.NewManager(filepath.Join(dir, "new.info"))
+	p := pool.New(map[string]pool.Credential{"u": current}, "")
+	r := &Runtime{Pool: p, Managers: map[string]*credentials.Manager{"u": current}, db: db, Cooldowns: map[string]CooldownEntry{}}
+	reset := time.Now().Add(time.Hour).In(time.FixedZone("UTC+8", 8*3600))
+	daily := &upstream.UpstreamError{StatusCode: 429, Raw: []byte(`{"code":6004,"msg":"将在 ` + reset.Format("2006-01-02 15:04:05") + ` UTC+8 重置"}`)}
+	acc := p.Get("u")
+	for _, fault := range []*upstream.UpstreamError{daily,
+		{StatusCode: 400, Raw: []byte(`{"code":11158}`)},
+		{StatusCode: 401, Raw: []byte(`{"code":12153}`)},
+		{StatusCode: 502},
+		{StatusCode: 402},
+	} {
+		act := r.penalizeAccount(acc, "m", fault, old, false)
+		if !act.Rotate || r.ModelCooldownUntil("u", "m") != 0 || !acc.Enabled || acc.FailureCount != 0 {
+			t.Errorf("late HTTP %d contaminated new credentials", fault.StatusCode)
+		}
+	}
+	if rows, err := db.ActiveModelCooldowns(0); err != nil || len(rows) > 0 {
+		t.Fatal("late fault persisted", rows, err)
+	}
+	r.penalizeAccount(acc, "m", daily, current, false)
+	r.penalizeAccount(acc, "m", &upstream.UpstreamError{StatusCode: 400, Raw: []byte(`{"code":11158}`)}, current, false)
+	if r.ModelCooldownUntil("u", "m") != float64(reset.Unix()) {
+		t.Fatal("lost upstream reset time")
+	}
+}
+
+func TestReauthorizationClearsOnlyModelAccessDenials(t *testing.T) {
 	dir := t.TempDir()
 	db, err := store.New(filepath.Join(dir, "reauth.db"))
 	if err != nil {
@@ -88,16 +133,20 @@ func TestReauthorizationClearsOnlyMissingModelCooldown(t *testing.T) {
 	}
 	for _, uid := range []string{"one", "two"} {
 		register(uid, "before")
+		r.PenalizeAccount(r.Pool.Get(uid), "denied", &upstream.UpstreamError{StatusCode: 400, Raw: []byte(`{"code":11158}`)})
 		r.PenalizeAccount(r.Pool.Get(uid), "missing", &upstream.UpstreamError{StatusCode: 400, Raw: []byte(`{"code":11102}`)})
 	}
 	r.PenalizeAccount(r.Pool.Get("one"), "limited", &upstream.UpstreamError{StatusCode: 429, Raw: []byte(`{"code":6004,"msg":"switch models"}`)})
 	register("one", "before")
-	if r.ModelCooldownUntil("one", "missing") <= nowSec() {
+	if r.ModelCooldownUntil("one", "missing") <= nowSec() || r.ModelCooldownUntil("one", "denied") <= nowSec() {
 		t.Fatal("identical credentials reset the missing model cache")
 	}
 	register("one", "after")
 	check := func(stage string) {
 		t.Helper()
+		if r.ModelCooldownUntil("one", "denied") != 0 || r.ModelCooldownUntil("two", "denied") <= nowSec() {
+			t.Fatal("wrong permission cache", stage)
+		}
 		if r.ModelCooldownUntil("one", "missing") != 0 || r.ModelCooldownUntil("two", "missing") <= nowSec() || r.ModelCooldownUntil("one", "limited") <= nowSec() {
 			t.Fatalf("wrong cooldowns %s: %v", stage, r.Cooldowns)
 		}
@@ -215,6 +264,72 @@ func TestReadOnlyCheckReusesFreshBillingWithoutEnablingAccount(t *testing.T) {
 	result := r.CheckAccount(context.Background(), "fixture", false)
 	if result.Status != "valid" || r.Pool.Get("fixture").Enabled {
 		t.Fatal("fresh check made extra requests or enabled account", result)
+	}
+}
+
+func TestBatchCreditRefreshBoundsWorkAndPreservesLastBalance(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.New(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r := &Runtime{ProjectAuths: dir, Pool: pool.New(nil, "")}
+	r.Configure(&config.Config{DataDir: dir}, db, NewSessionRouter())
+	defer r.Close()
+	const n = 2*maxCreditRefreshes + 1
+	for i := range n {
+		uid := fmt.Sprintf("account%d", i)
+		raw := fmt.Sprintf(`{"auth":{"accessToken":"fixture","domain":"www.workbuddy.cn","expiresAt":%d},"account":{"uid":%q}}`, time.Now().Add(time.Hour).UnixMilli(), uid)
+		if _, e := r.RegisterAuthUpload([]byte(raw)); e != nil {
+			t.Fatal(e)
+		}
+	}
+	balance := 7.0
+	r.Pool.SetCredits("account0", &balance, nil, nil, nil)
+	r.Pool.OnCreditExhaustion("account0", 3600)
+	if err := db.SetAccountState("account0", map[string]any{"credits_remaining": balance}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{}, n)
+	r.creditQuery = func(ctx context.Context, _ billing.Credential) (*billing.Credit, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); r.RefreshAllCredits(ctx, db) }()
+	for range maxCreditRefreshes {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("refreshes did not run concurrently")
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled refresh blocked")
+	}
+	if len(started) != 0 || len(r.creditSlots) != 0 {
+		t.Fatal("dispatched after cancellation or leaked a slot")
+	}
+	var calls atomic.Int32
+	r.creditQuery = func(ctx context.Context, mgr billing.Credential) (*billing.Credit, error) {
+		calls.Add(1)
+		if mgr == r.Manager("account0") {
+			return nil, &billing.QueryError{Kind: "incomplete"}
+		}
+		return &billing.Credit{Remain: 2, Total: 10}, nil
+	}
+	r.RefreshAllCredits(t.Context(), db)
+	account := r.Pool.Get("account0")
+	stored, err := db.GetAccount("account0")
+	if err != nil || calls.Load() != n || account.CreditsRemain == nil || *account.CreditsRemain != balance || stored["credits_remaining"] != balance || account.CooldownUntil <= nowSec() || !r.creditStates["account0"].Failed {
+		t.Fatal("partial refresh overwrote prior state or skipped an account", calls.Load(), err)
 	}
 }
 

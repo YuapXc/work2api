@@ -566,7 +566,7 @@ func decodeAllowedModels(raw string) []string {
 }
 
 func (s *Server) adminRefreshCredits(w http.ResponseWriter, r *http.Request) {
-	s.o.refreshAllCredits(context.Background())
+	s.o.refreshAllCredits(r.Context())
 	writeJSON(w, 200, map[string]any{"ok": true, "accounts": s.accountsForDisplay()})
 }
 

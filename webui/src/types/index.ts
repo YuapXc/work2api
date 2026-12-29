@@ -1,5 +1,13 @@
 // 后端 /admin/* API 返回的 TS 类型定义
 
+export interface FreeWindowEstimate {
+  model: string
+  used: number
+  limit: number
+  reset_at?: number
+  limited_until?: number
+}
+
 export interface AccountInfo {
   uid: string
   /** 上游供应商：workbuddy / qoder */
@@ -21,6 +29,8 @@ export interface AccountInfo {
   /** 选号权重（加权随机用） */
   weight?: number
   cooldown_until: number
+  paid_cooldown_until?: number
+  free_windows?: FreeWindowEstimate[]
   failure_count: number
   credits_remaining: number | null
   credits_total: number | null

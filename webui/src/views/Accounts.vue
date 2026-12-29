@@ -2,10 +2,10 @@
 import { useLiveRead } from '@/lib/liveRead'
 import { ref, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import { api } from '@/api/client'
-import type { ProviderSummary, OAuthOption, ResourceSummary } from '@/types'
+import type { FreeWindowEstimate, ProviderSummary, OAuthOption, ResourceSummary } from '@/types'
 import { toast } from '@/lib/toast'
 import { confirm } from '@/lib/confirm'
-import { credits as fmtCredits, dt, cooldown } from '@/lib/format'
+import { credits as fmtCredits, dt, cooldown, int } from '@/lib/format'
 import { providerMeta, siteLabel } from '@/lib/providers'
 import WPage from '@/components/ui/WPage.vue'
 import WCard from '@/components/ui/WCard.vue'
@@ -212,6 +212,7 @@ function statusOf(r: any): { tone: 'live' | 'warn' | 'fault' | 'muted'; text: st
   if (a.quota_reauthorize) return { tone: 'warn', text: '额度授权异常' }
   const cd = a.cooldown_until && a.cooldown_until > Date.now() / 1000
   if (cd) return { tone: 'warn', text: '冷却 ' + cooldown(a.cooldown_until) }
+  if (a.healthy && a.paid_cooldown_until > Date.now() / 1000) return { tone: 'live', text: '仅免费模型可用' }
   const recentCall = a.health?.last_success > Date.now() / 1000 - 1800
   if (a.account_test?.status === 'valid' && a.account_test.expires_at > Date.now() / 1000 && a.healthy) return { tone: 'live', text: '测试通过' }
   if (probe?.status === 'unknown' && !recentCall) return { tone: 'muted', text: '待调用验证' }
@@ -340,6 +341,14 @@ function pkgsOf(r: any): Pkg[] {
   return (r.raw?.credit_packages as Pkg[] | undefined) || []
 }
 
+function freeWindows(r: Record<string, any>): FreeWindowEstimate[] {
+  return r.raw.free_windows || []
+}
+
+function hasQuotaDetails(r: Record<string, any>) {
+  return pkgsOf(r).length > 0 || freeWindows(r).length > 0
+}
+
 function cancelClose() {
   if (closeTimer) {
     clearTimeout(closeTimer)
@@ -360,7 +369,8 @@ function pkgExpiring(p: Pkg): boolean {
 }
 
 function openPkgs(r: any, e: MouseEvent | FocusEvent) {
-  if (!pkgsOf(r).length) return
+  if (!hasQuotaDetails(r)) return
+  if (pkgOpenFor.value === pkgKey(r)) { cancelClose(); return }
   dismissPopovers()
   pkgAnchor.value = e.currentTarget as HTMLElement
   pkgOpenFor.value = pkgKey(r)
@@ -371,12 +381,16 @@ function positionPkgs() {
   const a = pkgAnchor.value
   if (!a) return
   const rect = a.getBoundingClientRect()
-  // 宽度自适应：实测渲染宽度（w-fit），上限 440px、下限 300px
   const el = Array.isArray(panelEl.value) ? panelEl.value[0] : panelEl.value
-  const panelW = Math.min(Math.max(el?.offsetWidth || 300, 300), 440)
-  const left = Math.min(Math.max(8, rect.right - panelW), window.innerWidth - panelW - 8)
-  const top = Math.min(rect.bottom + 6, window.innerHeight - 260)
-  pkgStyle.value = { left: left + 'px', top: top + 'px' }
+  const width = el?.offsetWidth || 300
+  const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))
+  const below = window.innerHeight - rect.bottom - 14
+  const above = rect.top - 14
+  const height = el?.scrollHeight || 260
+  const upward = height > below && above > below
+  const maxHeight = Math.max(0, upward ? above : below)
+  const top = upward ? rect.top - Math.min(height + 2, maxHeight) - 6 : rect.bottom + 6
+  pkgStyle.value = { left: left + 'px', top: top + 'px', maxHeight: maxHeight + 'px' }
 }
 
 function closePkgs() {
@@ -443,12 +457,13 @@ function healthDetails(r: Record<string, any>): { label: string; value: string }
     if (a.cooldown_kind) details.push({ label: '冷却原因', value: healthReasons[a.cooldown_kind] || '上游暂不可用' })
     details.push({ label: '预计恢复', value: dt(a.cooldown_until) })
   }
+  if (a.paid_cooldown_until > Date.now() / 1000) details.push({ label: '付费模型', value: '积分冷却至 ' + dt(a.paid_cooldown_until) })
   if (a.available_count != null && a.total_count != null) details.push({ label: a.tier === 'anonymous' ? '可用出口' : '可用密钥', value: `${a.available_count} / ${a.total_count}` })
   if (a.health?.last_success) details.push({ label: '最近调用成功', value: dt(a.health.last_success) })
   else if (!a.tier) details.push({ label: '调用验证', value: '本次运行尚无成功记录' })
   if (a.health?.last_failure) {
     const code = a.health.business_code
-    const failure = code === '11140' ? '上游账号限制，请在官方客户端核实' : code === '11128' ? '上游请求校验拒绝' : code === '11135' ? '上游图片无法识别' : healthReasons[a.health.failure_kind] || '请求失败'
+    const failure = code === '11140' && a.health.failure_kind !== 'soft_rate' ? '上游账号限制，请在官方客户端核实' : code === '11128' ? '上游请求校验拒绝' : code === '11135' ? '上游图片无法识别' : healthReasons[a.health.failure_kind] || '请求失败'
     details.push({ label: '最近失败', value: `${failure}${code ? `（${code}）` : ''}` })
     details.push({ label: '失败时间', value: dt(a.health.last_failure) })
   }
@@ -1004,12 +1019,12 @@ async function saveConfig() {
             <div v-if="row.raw.quota_refresh_failed || row.raw.quota_stale || row.raw.plan" class="mt-1 flex justify-end gap-2 text-micro text-faint"><button v-if="row.raw.quota_reauthorize" type="button" class="text-warn hover:underline" @click="reauthorizeAccount(row)">需重新授权</button><span v-else-if="row.raw.quota_refresh_failed" class="text-warn" :title="row.raw.quota_updated_at ? '最后成功：' + dt(row.raw.quota_updated_at) : '尚未成功获取额度'">刷新失败</span><span v-else-if="row.raw.quota_stale">缓存过期</span><span v-if="row.raw.plan" :title="`上游账号套餐：${row.raw.plan}；不代表模型调用免费`">套餐：{{ String(row.raw.plan).toLowerCase() === 'free' ? '免费' : row.raw.plan }}</span></div>
           </template>
           <template #cell-expire="{ row }">
-            <template v-if="expiryOf(row) || pkgsOf(row).length">
+            <template v-if="expiryOf(row) || hasQuotaDetails(row)">
               <button
                 type="button"
                 class="inline-flex items-center gap-1 whitespace-nowrap rounded text-muted hover:text-ink"
-                :class="{ 'cursor-help': pkgsOf(row).length, 'cursor-default': !pkgsOf(row).length }"
-                :title="pkgsOf(row).length ? '查看到期、重置与积分构成'  : dt(expiryOf(row), 'YYYY-MM-DD HH:mm')"
+                :class="{ 'cursor-help': hasQuotaDetails(row), 'cursor-default': !hasQuotaDetails(row) }"
+                :title="hasQuotaDetails(row) ? '查看额度明细和重置时间'  : dt(expiryOf(row), 'YYYY-MM-DD HH:mm')"
                 @mouseenter="openPkgs(row, $event)"
                 @focus="openPkgs(row, $event)"
                 @click="openPkgs(row, $event)"
@@ -1017,10 +1032,11 @@ async function saveConfig() {
                 @blur="closePkgs"
               >
                 <span class="inline-flex flex-col items-start gap-0.5" :class="expiryNotice(row)?.tone || 'text-muted'">
-                  <span>{{ expiryOf(row) ? dt(expiryOf(row), 'YYYY-MM-DD') : '查看资源包' }}</span>
+                  <span>{{ expiryOf(row) ? dt(expiryOf(row), 'YYYY-MM-DD') : freeWindows(row).length ? '免费用量估算' : '查看资源包' }}</span>
+                  <span v-if="expiryOf(row) && freeWindows(row).length" class="text-micro text-faint">免费用量估算</span>
                   <span v-if="expiryNotice(row)" class="text-micro font-medium">{{ expiryNotice(row)?.text }}</span>
                 </span>
-                <WIcon v-if="pkgsOf(row).length" name="clock" :size="13" class="text-faint" />
+                <WIcon v-if="hasQuotaDetails(row)" name="clock" :size="13" class="text-faint" />
               </button>
             </template>
             <span v-else class="text-faint">—</span>
@@ -1237,7 +1253,7 @@ async function saveConfig() {
         v-for="r in rows.filter((x) => pkgKey(x) === pkgOpenFor)"
         :key="pkgKey(r)"
         ref="panelEl"
-        class="fixed z-50 w-fit min-w-[300px] max-w-[440px] rounded-xl border border-line bg-elevated/95 p-4 shadow-glass backdrop-blur-sm"
+        class="fixed z-50 w-fit min-w-[min(300px,calc(100vw-16px))] max-w-[min(440px,calc(100vw-16px))] overflow-y-auto rounded-xl border border-line bg-elevated/95 p-4 shadow-glass backdrop-blur-sm"
         :style="pkgStyle"
         @mouseenter="cancelClose"
         @mouseleave="closePkgs"
@@ -1248,6 +1264,16 @@ async function saveConfig() {
         </div>
         <div v-if="r.raw.credits_granted != null || r.raw.credits_used != null" class="mb-3 flex flex-wrap gap-3 text-micro text-muted"><span v-if="r.raw.credits_granted != null">累计发放 {{ fmtCredits(r.raw.credits_granted) }}</span><span v-if="r.raw.credits_used != null">累计消耗 {{ fmtCredits(r.raw.credits_used) }}</span></div>
         <div class="max-h-[60vh] overflow-y-auto space-y-3">
+          <section v-if="freeWindows(r).length" class="space-y-2 text-small">
+            <div class="font-medium text-ink">免费 Token · 本地估算</div>
+            <div v-for="w in freeWindows(r)" :key="w.model" class="space-y-1">
+              <div class="break-words text-muted">{{ w.model }}</div>
+              <div class="mono text-ink">已用 {{ int(w.used) }} / 约 {{ int(w.limit) }}</div>
+              <div v-if="w.limited_until && w.limited_until > Date.now() / 1000" class="text-micro text-warn">模型冷却至 {{ dt(w.limited_until) }}</div>
+              <div v-else class="text-micro text-faint">{{ w.reset_at ? '预计重置 ' + dt(w.reset_at) : '下次使用时开始新周期' }}</div>
+            </div>
+            <p class="text-micro text-faint">仅统计本网关用量，实际限制以上游为准。</p>
+          </section>
           <div v-for="(p, i) in pkgsOf(r)" :key="i">
             <div class="flex items-start justify-between gap-3">
               <span class="min-w-0 break-words text-small leading-snug text-muted">{{ p.name }}</span>
@@ -1277,7 +1303,7 @@ async function saveConfig() {
             </div>
           </div>
         </div>
-        <div class="mt-3 border-t border-line pt-2 text-micro text-faint">到期表示资源作废；重置表示周期补充。未上报的时间不会推断，已用完的包不计入最早到期。</div>
+        <div v-if="pkgsOf(r).length" class="mt-3 border-t border-line pt-2 text-micro text-faint">到期表示资源作废；重置表示周期补充。未上报的时间不会推断，已用完的包不计入最早到期。</div>
       </div>
 
       <!-- 签到日历：35 天打卡点阵 -->

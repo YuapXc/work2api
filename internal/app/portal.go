@@ -1550,7 +1550,7 @@ func (s *Server) portalGroupViews() ([]map[string]any, error) {
 				}
 				continue
 			}
-			if a := s.o.wb.Pool.Get(uid); a != nil && a.Enabled && a.CooldownUntil <= nowSec() {
+			if s.o.wb.AccountHealthy(s.o.wb.Pool.Get(uid), nowSec()) {
 				ready[uid] = true
 			}
 		}
@@ -1561,7 +1561,7 @@ func (s *Server) portalGroupViews() ([]map[string]any, error) {
 				continue
 			}
 			for uid := range s.o.modelEntryAccountUIDs(model) {
-				if ready[uid] && s.o.modelCooldownUntil(uid, id) <= nowSec() {
+				if ready[uid] && s.o.modelCooldownUntil(uid, id) <= nowSec() && (g.Provider == "trae" || s.o.wb.ModelHealthy(s.o.wb.Pool.Get(uid), id, nowSec())) {
 					usable[id] = true
 					break
 				}

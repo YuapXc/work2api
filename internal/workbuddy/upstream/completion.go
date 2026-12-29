@@ -138,6 +138,10 @@ func (e *UpstreamError) Normalized() *UpstreamError {
 	switch fault.Code {
 	case "11101", "11133", "11135", "11150", "11151", "11153", "11159", "11166":
 		status = 400
+	case "11158":
+		if e.HTTPStatus == 200 || status == 200 {
+			status = 400
+		}
 	case "11128":
 		if status != 403 && status != 429 && (status < 500 || e.HTTPStatus == 200) {
 			status = 400
@@ -152,7 +156,12 @@ func (e *UpstreamError) Normalized() *UpstreamError {
 		}
 	case "12153":
 		status = 401
-	case "11140", "14017":
+	case "11140":
+		status = 403
+		if strings.EqualFold(strings.TrimRight(strings.TrimSpace(fault.Message), "."), "The model provider is rate-limiting requests") {
+			status = 429
+		}
+	case "14017":
 		status = 403
 	case "6004":
 		status = 429

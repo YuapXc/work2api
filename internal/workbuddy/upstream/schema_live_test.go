@@ -103,6 +103,9 @@ func TestBusinessFaultTransportNormalization(t *testing.T) {
 		raw  string
 		want int
 	}{
+		{`{"code":11140,"msg":"The model provider is rate-limiting requests."}`, 429},
+		{`{"code":11140,"msg":"request illegal"}`, 403},
+		{`{"error":{"code":"11158","message":"model not allowed"}}`, 400},
 		{`{"error":{"code":11135,"message":"Image not recognized"}}`, 400},
 		{`{"error":{"code":400,"details":"{\"code\":11128}"}}`, 400},
 		{`{"error":{"code":"11-128"}}`, 400},

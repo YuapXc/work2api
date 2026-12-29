@@ -957,6 +957,100 @@ func TestAccountSpecificFreeRoutingAndLiveRevocation(t *testing.T) {
 		t.Fatal("balance refresh did not restore paid models", err)
 	}
 }
+func TestQueuedAccountRechecksPriceWithoutBreakingAffinity(t *testing.T) {
+	for _, tc := range []struct {
+		name, preferred           string
+		sticky, blind, restricted bool
+		want                      string
+	}{
+		{"automatic", "A", false, false, false, "B"},
+		{"chosen while waiting", "", false, false, false, "B"},
+		{"bound session", "A", true, false, false, "A"},
+		{"cost preference disabled", "A", false, true, false, "A"},
+		{"restricted", "A", false, false, true, "A"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, orig := newDNSFailoverOrch(t, &failingUpstream{})
+			o.wb.Pool = pool.New(map[string]pool.Credential{
+				"A": portalCatalogCredential{orig.Mgr, "free"},
+				"B": portalCatalogCredential{orig.Mgr, "paid"},
+			}, "")
+			flip := false
+			o.wb.Catalog = models.NewWithCatalogClient(o.wb.Pool, o.db, &http.Client{Transport: mediaAppTransport(func(r *http.Request) (*http.Response, error) {
+				if flip {
+					r = r.Clone(r.Context())
+					if r.Header.Get("x-test-models") == "paid" {
+						r.Header.Set("x-test-models", "free")
+					} else {
+						r.Header.Set("x-test-models", "paid")
+					}
+				}
+				return (&accountQuoteCatalog{}).RoundTrip(r)
+			})})
+			o.wb.Catalog.Refresh()
+			if tc.blind {
+				if err := o.db.SaveSettings(map[string]string{"cost_aware_routing": "0"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			scope := map[string]bool{"A": true, "B": !tc.restricted}
+			if tc.sticky {
+				o.sessions.Bind("queued", "A")
+			}
+			_, finish := o.sessions.Begin(t.Context(), "queued", "test-model", nil, nil)
+			defer finish()
+			choose, e := o.accountSelector("test-model", tc.preferred, nil, scope, &sessionSelection{Key: "queued"})
+			if e != nil {
+				t.Fatal(e)
+			}
+			if a, e := choose(map[string]bool{"A": true}); e != nil || a != nil {
+				t.Fatal("did not wait for A", a, e)
+			}
+			flip = true
+			o.wb.Catalog.Refresh()
+			if a, e := choose(map[string]bool{tc.want: true}); e != nil || a != nil {
+				t.Fatal("wrong busy candidate", a, e)
+			}
+			if a, e := choose(nil); e != nil || a == nil || a.UID != tc.want {
+				t.Fatal("wrong dispatch after price change", a, e)
+			}
+		})
+	}
+}
+
+func TestQueuedAccountRechecksCatalogAtDispatch(t *testing.T) {
+	up := &failingUpstream{lines: []string{`data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}`, "data: [DONE]"}}
+	o, orig := newDNSFailoverOrch(t, up)
+	mgr := o.wb.Managers[orig.UID]
+	o.wb.Pool = pool.New(map[string]pool.Credential{
+		"A": portalCatalogCredential{orig.Mgr, "free"},
+		"B": portalCatalogCredential{orig.Mgr, "paid"},
+	}, "")
+	o.wb.Managers = map[string]*credentials.Manager{"A": mgr, "B": mgr}
+	dropped := false
+	o.wb.Catalog = models.NewWithCatalogClient(o.wb.Pool, o.db, &http.Client{Transport: mediaAppTransport(func(r *http.Request) (*http.Response, error) {
+		if dropped && r.Header.Get("x-test-models") == "free" {
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"data":{"models":[{"id":"other-model"}],"agents":[{"name":"cli","models":["other-model"]}]}}`)), Request: r}, nil
+		}
+		return (&accountQuoteCatalog{}).RoundTrip(r)
+	})})
+	o.wb.Catalog.Refresh()
+	var reserved []string
+	ctx := provider.WithInvocation(t.Context(), provider.Invocation{Select: func(_ context.Context, choose func(map[string]bool) (provider.AccountRef, error)) (provider.AccountRef, error) {
+		ref, err := choose(nil)
+		reserved = append(reserved, ref.LocalID)
+		if !dropped {
+			dropped = true
+			o.wb.Catalog.Refresh()
+		}
+		return ref, err
+	}})
+	got, err := o.wb.OpenUpstream(ctx, o.wb.Pool.Get("A"), map[string]any{"model": "test-model"}, "test-model", "", func(string) error { return nil }, nil)
+	if err != nil || got == nil || got.UID != "B" || up.calls != 1 || !reflect.DeepEqual(reserved, []string{"A", "B"}) {
+		t.Fatal("sent to revoked account or replayed", reserved, up.calls, err)
+	}
+}
+
 func TestSessionSelectorPendingAndScope(t *testing.T) {
 	o, acc := newDNSFailoverOrch(t, &failingUpstream{})
 	o.wb.Pool = pool.New(map[string]pool.Credential{acc.UID: catalogOffline{acc.Mgr}, "second": catalogOffline{acc.Mgr}}, "")

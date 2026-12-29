@@ -10,6 +10,36 @@ import (
 	"work2api/internal/benchmarks"
 )
 
+func TestRecentFreeTokensFiltersAndBounds(t *testing.T) {
+	db, err := New(filepath.Join(t.TempDir(), "windows.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const now = 1_800_000_000.0
+	for _, test := range []struct {
+		at          float64
+		model, diag string
+	}{
+		{now - 1, "first", `{"billing_coefficient":0,"billing_domain":"international"}`},
+		{now - 2, "second", `{"billing_coefficient":0,"billing_domain":"international"}`},
+		{now - 3, "first", "malformed"},
+		{now - 4, "first", `{"billing_domain":"international"}`},
+		{now - 5, "first", `{"billing_coefficient":0,"billing_domain":"domestic"}`},
+		{now + 1, "first", `{"billing_coefficient":0,"billing_domain":"international"}`},
+		{now - 48*3600, "first", `{"billing_coefficient":0,"billing_domain":"international"}`},
+	} {
+		_, err = db.db.Exec(`INSERT INTO usage_logs(ts,account_uid,model,protocol,input_tokens,output_tokens,tokens_known,total_tokens,status,diagnostics) VALUES(?, 'a', ?, 'chat',10,20,1,30,'ok',?)`, test.at, test.model, test.diag)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := db.RecentFreeTokens(now, "international", "first", "second")
+	if err != nil || len(rows) != 2 || rows[0].Model != "first" || rows[1].Model != "second" || rows[0].Tokens != 30 {
+		t.Fatal(rows, err)
+	}
+}
+
 func TestBenchmarkBindingsPersistAndClear(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "benchmarks.db")

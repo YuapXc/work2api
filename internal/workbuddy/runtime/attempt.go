@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 	"work2api/internal/core/provider"
+	"work2api/internal/requestdiag"
 	"work2api/internal/streamwatch"
 	"work2api/internal/toolschema"
 	"work2api/internal/workbuddy/billing"
@@ -214,6 +215,19 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 		}
 		if err := provider.CheckDispatch(ctx, ref, model); err != nil {
 			return started, err
+		}
+		if r.Catalog != nil && r.Pool != nil {
+			price := r.modelPrice(acc, model)
+			free := price != nil && *price == 0
+			if !r.canDispatch(acc, model, nowSec(), free) {
+				return started, errBody(503, "账号当前无法调用此模型，请刷新账号或模型状态后重试", "model_unavailable")
+			}
+			if d := requestdiag.Diagnostic(ctx); d != nil {
+				if d.BillingCoefficient != nil && *d.BillingCoefficient == 0 && !free {
+					return started, errBody(503, "模型免费报价已变更，请确认后重试", "model_unavailable")
+				}
+				d.BillingCoefficient = price
+			}
 		}
 		if opts.OnAttempt != nil {
 			opts.OnAttempt(ref)

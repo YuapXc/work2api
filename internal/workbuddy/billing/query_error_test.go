@@ -37,6 +37,70 @@ func TestCreditFailuresRetainSafeClassification(t *testing.T) {
 	}
 }
 
+func TestCreditRefreshRejectsPartialLists(t *testing.T) {
+	const summary = `{"code":0,"data":{"Packages":[{"PackageCode":"base","CycleRemainCapacity":"2","CycleTotalCapacity":"10"}]}}`
+	const groups = `{"code":0,"data":{"CreditGroups":[{"Kind":"plan","CycleRemainCapacity":"7","CycleTotalCapacity":"15"}]}}`
+	const empty = `{"code":0,"data":{"Accounts":[]}}`
+	const extra = `{"code":0,"data":{"Accounts":[{"PackageCode":"extra","CapacityRemainPrecise":5,"CapacitySizePrecise":5}]}}`
+	for _, tc := range []struct {
+		name, summary, paid, free string
+		status                    int
+		kind                      string
+		remain                    float64
+	}{
+		{"all rows", summary, extra, empty, 200, "", 7},
+		{"empty list", summary, empty, empty, 200, "", 2},
+		{"outage", summary, extra, empty, 503, "upstream", 0},
+		{"unauthorized", summary, "", empty, 401, "unauthorized", 0},
+		{"expired", summary, `{"code":12153}`, empty, 200, "login_expired", 0},
+		{"expired string", summary, empty, `{"code":"12153","data":{"Accounts":[]}}`, 200, "login_expired", 0},
+		{"business refusal", summary, `{"code":10000,"data":{"Accounts":[]}}`, empty, 200, "incomplete", 0},
+		{"missing list", summary, extra, `{"code":0,"data":{}}`, 200, "incomplete", 0},
+		{"invalid detail", summary, `{"data":{"Accounts":[null]}}`, empty, 200, "incomplete", 0},
+		{"partial empty", empty, "", empty, 503, "upstream", 0},
+		{"lost summary", `{"code":1}`, extra, empty, 200, "incomplete", 0},
+		{"authoritative summary", groups, "", extra, 503, "", 7},
+		{"auth overrides aggregate", groups, "", extra, 401, "unauthorized", 0},
+		{"legacy only", "", "", "", 404, "", 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body string
+				switch {
+				case strings.HasPrefix(r.URL.Path, "/v2/"):
+					body = extra
+				case tc.name == "legacy only":
+					http.NotFound(w, r)
+					return
+				case strings.HasSuffix(r.URL.Path, "summary"):
+					body = tc.summary
+				case strings.HasSuffix(r.URL.Path, "paid-packages"):
+					w.WriteHeader(tc.status)
+					body = tc.paid
+				default:
+					body = tc.free
+				}
+				_, _ = w.Write([]byte(body))
+			}))
+			defer s.Close()
+			got, err := FetchCredits(t.Context(), checkinCredential{s.URL})
+			if tc.kind == "" {
+				if err != nil || got == nil || got.Remain != tc.remain {
+					t.Fatal(got, err)
+				}
+				if tc.summary == groups && (len(got.Packages) != 1 || got.Packages[0]["remain"] != tc.remain) {
+					t.Fatal("partial detail leaked", got.Packages)
+				}
+				return
+			}
+			var q *QueryError
+			if got != nil || !errors.As(err, &q) || q.Kind != tc.kind {
+				t.Fatalf("partial refresh: %+v, %v (want %s)", got, err, tc.kind)
+			}
+		})
+	}
+}
+
 func TestMeterProbeConfirmsOnlyAuthorizationRefusal(t *testing.T) {
 	for _, tc := range []struct {
 		status int

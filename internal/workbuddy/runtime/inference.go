@@ -14,6 +14,7 @@ import (
 	"work2api/internal/store"
 	"work2api/internal/tokenusage"
 	"work2api/internal/workbuddy/pool"
+	"work2api/internal/workbuddy/siterouting"
 )
 
 type LogArgs struct {
@@ -97,7 +98,24 @@ func (o *Runtime) LogUsage(a LogArgs) {
 		}
 		diagnostics.CacheReuse = reuse
 	}
+	var timestamp float64
+	if completedTransport && known && !counts.Invalid && profile == "intl-work" && (a.Model == pool.FreeDeepSeek || a.Model == pool.FreeKimi) && (credits == nil || *credits == 0) && o.Pool != nil {
+		if diagnostics == nil {
+			diagnostics = &store.UsageDiagnostics{}
+		}
+		if diagnostics.BillingDomain == "" {
+			diagnostics.BillingDomain = siterouting.International
+			if diagnostics.BillingCoefficient == nil {
+				diagnostics.BillingCoefficient = o.modelPrice(a.Acc, a.Model)
+			}
+		}
+		if quote := diagnostics.BillingCoefficient; diagnostics.BillingDomain == siterouting.International && quote != nil && *quote == 0 {
+			timestamp = nowSec()
+			o.Pool.ObserveFree(a.Acc, a.Model, timestamp, int64(inTok)+int64(outTok))
+		}
+	}
 	params := store.UsageParams{
+		Timestamp:           timestamp,
 		Diagnostics:         diagnostics,
 		Model:               a.Model,
 		Protocol:            a.Protocol,

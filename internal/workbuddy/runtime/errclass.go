@@ -33,6 +33,7 @@ const (
 	ErrServer         ErrKind = "server"       // 上游 5xx
 	ErrModelProvider  ErrKind = "model_provider_fault"
 	ErrModelRate      ErrKind = "model_rate"
+	ErrModelDenied    ErrKind = "model_not_allowed"
 	ErrModelQueue     ErrKind = "model_queue"
 	ErrEmptyText      ErrKind = "empty_text"
 	ErrChannelDenied  ErrKind = "channel_denied"  // 11128 请求风控 → 有限兼容/换授权账号，不施加共享冷却
@@ -69,6 +70,7 @@ const (
 	RetryAfterSanity  = 7200.0
 
 	modelBlockedReason = "模型在该账号不可用（11102）"
+	modelDeniedReason  = "该账号套餐不支持此模型（11158）"
 )
 
 var (
@@ -333,6 +335,8 @@ func ClassifyUpstream(status int, raw []byte, _ http.Header) ErrKind {
 		// The structured 11128 code takes precedence over ambiguous prose such
 		// as "request illegal", which must not disable a healthy credential.
 		return ErrChannelDenied
+	case status == 400 && fault.Code == "11158":
+		return ErrModelDenied
 	case IsModelBlocked(status, text, lower):
 		return ErrModelBlocked
 	case status == 400 && fault.Code == "11133":
@@ -343,9 +347,11 @@ func ClassifyUpstream(status int, raw []byte, _ http.Header) ErrKind {
 		return ErrModelRate
 	case status == 402:
 		return ErrHardCredit
-	case status >= 400 && (BusinessCode(text, "12153") || HitFold(text, lower, SessionDeadMarkers)):
+	case status >= 400 && (fault.Code == "12153" || HitFold(text, lower, SessionDeadMarkers)):
 		return ErrSessionDead
-	case status >= 400 && (BusinessCode(text, "11140") || BusinessCode(text, "14017") || HitFold(text, lower, AccountFaultMarkers)):
+	case status == 429 && fault.Code == "11140":
+		return ErrSoftRate
+	case status >= 400 && (fault.Code == "11140" || fault.Code == "14017" || HitFold(text, lower, AccountFaultMarkers)):
 		return ErrAccountFault
 	case status == 429 && fault.Code == "14018":
 		return ErrHardCredit
@@ -415,6 +421,8 @@ func ActionFor(kind ErrKind, raw []byte, headers http.Header, now float64) ErrAc
 		return ErrAction{Rotate: true, Reason: "上游请求校验或风控拒绝（11128）"}
 	case ErrContentBlocked, ErrPromptTooLong, ErrImageInvalid:
 		return ErrAction{Rotate: false, Cooldown: 0, FailFast: true}
+	case ErrModelDenied:
+		return ErrAction{Rotate: true, Cooldown: 300, ModelScoped: true, Reason: modelDeniedReason}
 	case ErrModelBlocked:
 		return ErrAction{Rotate: true, Cooldown: ModelBlockBaseTTL, ModelScoped: true, Reason: modelBlockedReason}
 	case ErrModelState:

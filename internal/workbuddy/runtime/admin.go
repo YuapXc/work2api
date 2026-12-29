@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 	"work2api/internal/core/provider"
+	"work2api/internal/workbuddy/pool"
 	"work2api/internal/workbuddy/siterouting"
 )
 
@@ -13,6 +14,8 @@ func (r *Runtime) AccountsForDisplay() []map[string]any {
 	accounts := r.Pool.AllAccounts()
 	dates, _ := r.db.CheckinDates()
 	today := today()
+	now := nowSec()
+	estimates := r.Pool.WindowEstimates(now)
 	for _, a := range accounts {
 		uid, _ := a["uid"].(string)
 		if mgr := r.Manager(uid); mgr != nil {
@@ -46,7 +49,26 @@ func (r *Runtime) AccountsForDisplay() []map[string]any {
 				a["quota_updated_at"] = state.Updated
 			}
 		}
-		a["healthy"] = r.AccountHealthy(r.Pool.Get(uid), nowSec())
+		acc := r.Pool.Get(uid)
+		a["healthy"] = r.AccountHealthy(acc, now)
+		if until, _ := a["cooldown_until"].(float64); a["healthy"] == true && until > now {
+			a["paid_cooldown_until"] = until
+			a["cooldown_until"] = float64(0)
+		}
+		if a["profile"] == "intl-work" && r.Catalog != nil {
+			windows := estimates[uid]
+			visible := windows[:0]
+			for _, w := range windows {
+				if !r.ModelFree(acc, w.Model) {
+					continue
+				}
+				w.LimitedUntil = r.ModelCooldownUntil(uid, w.Model)
+				visible = append(visible, w)
+			}
+			if len(visible) > 0 {
+				a["free_windows"] = visible
+			}
+		}
 		// 前端读取的是 checkin_today（见 webui Accounts.vue / types）——
 		// 曾误写成 checked_in_today，导致签到成功后页面状态永不同步。
 		a["checkin_today"] = dates[uid] == today
@@ -60,8 +82,16 @@ func (r *Runtime) AccountsForDisplay() []map[string]any {
 // backend so the frontend needn't maintain a duplicate mapping (upstream had
 // this translation copy-pasted in three places).
 func (r *Runtime) AttachModelAccounts(entries []map[string]any) {
-	now := float64(time.Now().UnixNano()) / 1e9
-	accounts := r.AccountsForDisplay()
+	r.attachModelAccounts(entries, r.AccountsForDisplay())
+}
+
+func (r *Runtime) attachModelAccounts(entries, accounts []map[string]any) {
+	now := nowSec()
+	byUID := make(map[string]*pool.Account, len(accounts))
+	for _, a := range r.Pool.Accounts() {
+		state := r.Pool.Snapshot(a)
+		byUID[a.UID] = &state
+	}
 	byProfile := map[string][]map[string]any{}
 	for _, a := range accounts {
 		p, _ := a["profile"].(string)
@@ -123,8 +153,13 @@ func (r *Runtime) AttachModelAccounts(entries []map[string]any) {
 					}
 				}
 				modelCd := mcd[uid+"\x00"+id]
-				healthy := r.ModelHealthy(r.Pool.Get(uid), id, now)
-				coolUntil, _ := a["cooldown_until"].(float64)
+				acc := byUID[uid]
+				free := r.ModelFree(acc, id)
+				healthy := acc != nil && a["auth_invalid"] != true && acc.HealthyFor(now, free)
+				var coolUntil float64
+				if acc != nil {
+					coolUntil = acc.CooldownFor(free)
+				}
 				if modelCd > coolUntil {
 					coolUntil = modelCd
 				}
@@ -249,7 +284,7 @@ func (r *Runtime) AdminData(ctx context.Context) provider.AdminData {
 		}
 	}
 	models := r.Catalog.ListCached()
-	r.AttachModelAccounts(models)
+	r.attachModelAccounts(models, accounts)
 	resources := []provider.ResourceSummary{}
 	budgets := []provider.BudgetPool{}
 	for _, a := range accounts {
@@ -263,6 +298,9 @@ func (r *Runtime) AdminData(ctx context.Context) provider.AdminData {
 		profile, _ := a["profile"].(string)
 		site := siterouting.ProfileSite(profile)
 		budget := provider.CreditBudget(a, site, AccountLabel(a), "积分", float64(time.Now().Unix()))
+		if a["paid_cooldown_until"] != nil {
+			budget.Deferred = true
+		}
 		budget.DomainLabel = SiteLabel(site)
 		budget.ModelCosts = r.Catalog.AccountCosts(profile, a["uid"].(string))
 		for _, model := range models {
