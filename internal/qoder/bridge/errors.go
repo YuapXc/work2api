@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"work2api/internal/core/protocol"
+	"work2api/internal/streamwatch"
 )
 
 // 错误类型（透传给客户端的 error.type 字段）
@@ -451,6 +452,9 @@ func WrapTransportError(err error) error {
 
 // FriendlyError 供 handler 使用：从任意错误中取出 (对客户端消息, 错误类型)。
 func FriendlyError(err error) (string, string) {
+	if errors.Is(err, streamwatch.ErrResponseTooLarge) {
+		return "上游回复超过网关可保留的内容或项目上限", "response_too_large"
+	}
 	if err == nil {
 		return "", ""
 	}
@@ -473,7 +477,7 @@ func FriendlyError(err error) (string, string) {
 //   - 其余结构化错误 → 透传上游合法 4xx/5xx
 //   - 无结构化状态 → 500
 func ErrorStatus(err error) int {
-	if errors.Is(err, protocol.ErrToolArgumentsLoop) {
+	if errors.Is(err, protocol.ErrToolArgumentsLoop) || errors.Is(err, streamwatch.ErrResponseTooLarge) {
 		return http.StatusBadGateway
 	}
 	var ue *UpstreamError

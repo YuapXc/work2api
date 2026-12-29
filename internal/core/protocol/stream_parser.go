@@ -17,6 +17,8 @@ import (
 )
 
 type bridgeStreamParser struct {
+	kept                     streamwatch.ReplyBudget
+	limitErr                 error
 	argumentsGuard           ToolArgumentGuard
 	chatIndexes              ToolCallIndexes
 	chatOutput, chatFinish   bool
@@ -127,6 +129,17 @@ func (parser *bridgeStreamParser) Parse(eventName, data string) ([]bridgeStreamE
 	default:
 		return nil, fmt.Errorf("unsupported stream protocol %q", parser.protocol)
 	}
+	if len(events) == 1 && events[0].Kind == "error" {
+		if counts := jsonutil.MapAt(value, "usage"); len(counts) > 0 {
+			usage := parser.readUsage(counts, parser.protocol == Anthropic)
+			events = []bridgeStreamEvent{{Kind: "usage", Usage: &usage}, events[0]}
+		}
+	}
+	if parser.limitErr != nil || parser.chatIndexes.Err() != nil ||
+		len(parser.tools)+len(parser.anthropicThinking)+len(parser.responseTextSeen)+max(len(parser.responseReasoning), len(parser.responseReasoningDone)) > streamwatch.MaxReplyItems ||
+		max(len(parser.responseCustomCalls), len(parser.responseCustomIndexes), len(parser.responseArgs)) > streamwatch.MaxReplyItems {
+		return events, streamwatch.ErrReplyLimit
+	}
 	for i := range events {
 		if events[i].SealSource == "" {
 			events[i].SealSource = parser.protocol
@@ -189,6 +202,10 @@ func (parser *bridgeStreamParser) parseChatEvent(eventName string, value map[str
 		events = append(events, bridgeStreamEvent{Kind: "usage", Usage: &usage})
 	}
 	choices := jsonutil.SliceAt(value, "choices")
+	if parser.chatIndexes.Err() != nil || len(choices) > streamwatch.MaxReplyItems {
+		parser.limitErr = streamwatch.ErrReplyLimit
+		return events
+	}
 	for _, raw := range choices {
 		choice, _ := raw.(map[string]any)
 		if parser.chatFinish || len(choices) != 1 || choice == nil || choice["index"] != nil && choice["index"] != float64(0) && choice["index"] != 0 {
@@ -236,6 +253,10 @@ func (parser *bridgeStreamParser) parseChatEvent(eventName string, value map[str
 				parser.toolIDs[key] = id
 			}
 			if name := jsonutil.StringAt(function, "name"); name != "" {
+				if parser.kept.Keep(0, len(name), 0) != nil {
+					parser.limitErr = streamwatch.ErrReplyLimit
+					return events
+				}
 				parser.toolNames[key] = mergeToolName(parser.toolNames[key], name)
 			}
 			if arguments := jsonutil.StringAt(function, "arguments"); arguments != "" {
@@ -366,12 +387,29 @@ func (parser *bridgeStreamParser) parseAnthropicEvent(eventName string, value ma
 }
 
 func (parser *bridgeStreamParser) parseResponses(eventName string, value map[string]any) []bridgeStreamEvent {
+	if parser.limitErr != nil {
+		return nil
+	}
 	typeName := jsonutil.StringAt(value, "type")
 	if typeName == "" {
 		typeName = eventName
 	}
 	if parser.captureResponsesEvent != nil {
 		parser.captureResponsesEvent(typeName, value)
+	}
+	switch typeName {
+	case "response.output_item.added", "response.output_item.done", "response.function_call_arguments.delta",
+		"response.function_call_arguments.done", "response.reasoning_summary_text.delta",
+		"response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
+		item := jsonutil.MapAt(value, "item")
+		n := len(jsonutil.StringAt(value, "item_id")) + len(jsonutil.StringAt(item, "id")) + len(jsonutil.StringAt(item, "call_id")) + len(jsonutil.StringAt(item, "name"))
+		if n > 0 {
+			parser.limitErr = parser.kept.Keep(0, n, 0)
+		}
+		if parser.limitErr != nil || len(jsonutil.SliceAt(item, "content")) > streamwatch.MaxReplyItems {
+			parser.limitErr = streamwatch.ErrReplyLimit
+			return nil
+		}
 	}
 	if parser.translateResponseCalls {
 		switch typeName {
@@ -556,6 +594,14 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 		}
 		events := make([]bridgeStreamEvent, 0, 3)
 		output := jsonutil.SliceAt(response, "output")
+		if len(output) > streamwatch.MaxReplyItems {
+			parser.limitErr = streamwatch.ErrReplyLimit
+			if len(usageMap) > 0 {
+				u := parser.readUsage(usageMap, false)
+				return []bridgeStreamEvent{{Kind: "usage", Usage: &u}}
+			}
+			return nil
+		}
 		known := len(output) == 0
 		for i, raw := range output {
 			item, _ := raw.(map[string]any)

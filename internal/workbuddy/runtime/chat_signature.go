@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"regexp"
 	"strings"
@@ -77,6 +78,23 @@ func (s *chatSignatureStore) remove(e *list.Element) {
 	s.used -= t.size
 	s.order.Remove(e)
 }
+
+func signatureDigest(text string) [sha256.Size]byte {
+	if len(text) <= 256 {
+		return sha256.Sum256([]byte(text))
+	}
+	h := sha256.New()
+	var buf [4096]byte
+	for text != "" {
+		n := copy(buf[:], text)
+		h.Write(buf[:n])
+		text = text[n:]
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
 func signatureAnchors(ids []string, text, reasoning string) []string {
 	var out []string
 	for _, id := range ids {
@@ -88,10 +106,10 @@ func signatureAnchors(ids []string, text, reasoning string) []string {
 		}
 	}
 	if len(out) == 0 && strings.TrimSpace(text) != "" {
-		out = append(out, fmt.Sprintf("t:%x", sha256.Sum256([]byte(strings.TrimSpace(text)))))
+		out = append(out, fmt.Sprintf("t:%x", signatureDigest(strings.TrimSpace(text))))
 	}
 	if len(out) == 0 && strings.TrimSpace(reasoning) != "" {
-		out = append(out, fmt.Sprintf("r:%x", sha256.Sum256([]byte(strings.TrimSpace(reasoning)))))
+		out = append(out, fmt.Sprintf("r:%x", signatureDigest(strings.TrimSpace(reasoning))))
 	}
 	return out
 }
@@ -123,6 +141,9 @@ func signatureMessageAnchors(m map[string]any) []string {
 			ids = append(ids, id)
 		}
 	}
+	if len(ids) > 0 {
+		return signatureAnchors(ids, "", "")
+	}
 	reasoning, _ := m["reasoning"].(string)
 	if reasoning == "" {
 		reasoning, _ = m["reasoning_content"].(string)
@@ -144,13 +165,17 @@ func (s *chatSignatureStore) restore(scope string, body map[string]any) (map[str
 		return body, nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.scopes[scope] == 0 {
+	active := s.scopes[scope] > 0
+	s.mu.Unlock()
+	if !active {
 		return body, nil
 	}
 	messages, _ := body["messages"].([]any)
-	var copied []any
-	restored := map[int]*list.Element{}
+	type candidate struct {
+		index   int
+		anchors []string
+	}
+	candidates := make([]candidate, 0, min(len(messages), 32))
 	for i, raw := range messages {
 		m, _ := raw.(map[string]any)
 		if m["role"] != "assistant" {
@@ -160,19 +185,32 @@ func (s *chatSignatureStore) restore(scope string, body map[string]any) (map[str
 		case map[string]any, []any:
 			continue
 		}
-		var found *list.Element
-		for _, a := range signatureMessageAnchors(m) {
+		if anchors := signatureMessageAnchors(m); len(anchors) != 0 {
+			candidates = append(candidates, candidate{i, anchors})
+		}
+	}
+	if len(candidates) == 0 {
+		return body, nil
+	}
+	// Match a single cache snapshot. Turn data stays immutable after eviction.
+	restored := map[int]*list.Element{}
+	s.mu.Lock()
+	for _, match := range candidates {
+		for _, a := range match.anchors {
 			if e := s.index[scope+"\n"+a]; e != nil {
-				found = e
+				restored[match.index] = e
+				s.order.MoveToBack(e)
 				break
 			}
 		}
-		if found == nil {
-			continue
-		}
-		if copied == nil {
-			copied = append([]any(nil), messages...)
-		}
+	}
+	s.mu.Unlock()
+	if len(restored) == 0 {
+		return body, nil
+	}
+	copied := append([]any(nil), messages...)
+	for i, found := range restored {
+		m, _ := messages[i].(map[string]any)
 		next := make(map[string]any, len(m)+2)
 		for k, v := range m {
 			next[k] = v
@@ -183,16 +221,11 @@ func (s *chatSignatureStore) restore(scope string, body map[string]any) (map[str
 		next["extra_fields"] = extra
 		reasoning, _ := next["reasoning"].(string)
 		fallback, _ := next["reasoning_content"].(string)
-		if strings.TrimSpace(reasoning+fallback) == "" && t.reasoning != "" {
+		if strings.TrimSpace(reasoning) == "" && strings.TrimSpace(fallback) == "" && t.reasoning != "" {
 			next["reasoning"] = t.reasoning
 			delete(next, "reasoning_content")
 		}
 		copied[i] = next
-		restored[i] = found
-		s.order.MoveToBack(found)
-	}
-	if copied == nil {
-		return body, nil
 	}
 	out := make(map[string]any, len(body))
 	for k, v := range body {
@@ -274,7 +307,40 @@ type chatSignatureTap struct {
 	reasoning, text strings.Builder
 	ids             []string
 	idsSeen         map[string]bool
+	metadataBytes   int
 	failed          bool
+}
+
+func (t *chatSignatureTap) reserve(n int) bool {
+	if n > chatSignatureBytes-t.metadataBytes-t.reasoning.Len()-t.text.Len() {
+		*t = chatSignatureTap{failed: true}
+		return false
+	}
+	t.metadataBytes += n
+	return true
+}
+
+func (t *chatSignatureTap) countExtra(v any) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, field := range x {
+			if !t.reserve(len(k)+64) || !t.countExtra(field) {
+				return false
+			}
+		}
+	case []any:
+		if !t.reserve(len(x) * 16) {
+			return false
+		}
+		for _, field := range x {
+			if !t.countExtra(field) {
+				return false
+			}
+		}
+	case string:
+		return t.reserve(len(x))
+	}
+	return true
 }
 
 func (t *chatSignatureTap) observe(ctx context.Context, line string) {
@@ -284,6 +350,9 @@ func (t *chatSignatureTap) observe(ctx context.Context, line string) {
 	chunk := upstream.DecodeFrame(ctx, line)
 	choices, _ := chunk["choices"].([]any)
 	for _, raw := range choices {
+		if t.failed {
+			return
+		}
 		c, _ := raw.(map[string]any)
 		if index, ok := c["index"].(float64); ok && index != 0 {
 			continue
@@ -301,7 +370,13 @@ func (t *chatSignatureTap) observe(ctx context.Context, line string) {
 }
 
 func (t *chatSignatureTap) readDelta(d map[string]any) {
+	if t.failed {
+		return
+	}
 	if next, ok := d["extra_fields"].(map[string]any); ok {
+		if !t.countExtra(next) {
+			return
+		}
 		if t.extra == nil {
 			t.extra = map[string]any{}
 		}
@@ -309,14 +384,9 @@ func (t *chatSignatureTap) readDelta(d map[string]any) {
 			old, oldOK := t.extra[k].(map[string]any)
 			incoming, newOK := v.(map[string]any)
 			if oldOK && newOK {
-				merged := make(map[string]any, len(old)+len(incoming))
-				for a, b := range old {
-					merged[a] = b
-				}
-				for a, b := range incoming {
-					merged[a] = b
-				}
-				t.extra[k] = merged
+				maps.Copy(old, incoming)
+			} else if newOK {
+				t.extra[k] = maps.Clone(incoming)
 			} else {
 				t.extra[k] = v
 			}
@@ -327,15 +397,6 @@ func (t *chatSignatureTap) readDelta(d map[string]any) {
 	if reason == "" {
 		reason, _ = d["reasoning"].(string)
 	}
-	if t.reasoning.Len()+t.text.Len()+len(text)+len(reason) > chatSignatureBytes {
-		t.failed = true
-		t.extra = nil
-		t.reasoning.Reset()
-		t.text.Reset()
-		return
-	}
-	t.text.WriteString(text)
-	t.reasoning.WriteString(reason)
 	calls, _ := d["tool_calls"].([]any)
 	for _, raw := range calls {
 		c, _ := raw.(map[string]any)
@@ -343,9 +404,22 @@ func (t *chatSignatureTap) readDelta(d map[string]any) {
 		if id != "" && !t.idsSeen[id] {
 			if t.idsSeen == nil {
 				t.idsSeen = map[string]bool{}
+				t.text.Reset() // tool IDs supersede the text anchor
+			}
+			if !t.reserve(len(id) + 64) {
+				return
 			}
 			t.idsSeen[id] = true
 			t.ids = append(t.ids, id)
 		}
 	}
+	if len(t.ids) > 0 {
+		text = ""
+	}
+	if t.metadataBytes+t.reasoning.Len()+t.text.Len()+len(text)+len(reason) > chatSignatureBytes {
+		*t = chatSignatureTap{failed: true}
+		return
+	}
+	t.text.WriteString(text)
+	t.reasoning.WriteString(reason)
 }

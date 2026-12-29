@@ -9,12 +9,15 @@ import (
 
 	"work2api/internal/core/protocol"
 	"work2api/internal/identity"
+	"work2api/internal/streamwatch"
 	"work2api/internal/tokenusage"
 )
 
 // ResponsesStreamConverter converts a Chat SSE stream into a Responses API
 // semantic event stream.
 type ResponsesStreamConverter struct {
+	kept             streamwatch.ReplyBudget
+	err              error
 	toolIndexes      protocol.ToolCallIndexes
 	nativeBlockKinds map[int]string
 	nativeMessages   bool
@@ -132,6 +135,9 @@ func (c *ResponsesStreamConverter) Finish() string {
 // FinishEvents emits each full protocol event separately. Production callers
 // encode directly to their writer, avoiding one large concatenated SSE string.
 func (c *ResponsesStreamConverter) FinishEvents(send func(map[string]any) error) error {
+	if c.err != nil {
+		return c.err
+	}
 	status := c.CompletionStatus()
 	var err error
 	emit := func(kind string, data map[string]any) {
@@ -203,17 +209,33 @@ func (c *ResponsesStreamConverter) Fail(message string, code int) string {
 
 func (c *ResponsesStreamConverter) FailWithError(detail map[string]any) string {
 	c.errObj = detail
+	if c.err != nil {
+		c.items = nil
+	}
 	return c.evt("response.failed", map[string]any{"response": c.responseObj("failed")})
 }
 
+func (c *ResponsesStreamConverter) Err() error { return c.err }
+
+func (c *ResponsesStreamConverter) keep(text, extra, items int) bool {
+	if c.err == nil {
+		c.err = c.kept.Keep(text, extra, items)
+	}
+	return c.err == nil
+}
+
 func (c *ResponsesStreamConverter) processChunk(chunk map[string]any) string {
+	if c.err != nil {
+		return ""
+	}
 	c.toolIndexes.NormalizeChunk(chunk)
+	c.err = c.toolIndexes.Err()
 	var events strings.Builder
 
 	if m, ok := chunk["model"].(string); ok && m != "" {
 		c.model = m
 	}
-	if !c.emittedCreated {
+	if !c.emittedCreated && c.err == nil {
 		resp := c.responseObj("in_progress")
 		events.WriteString(c.evt("response.created", map[string]any{"response": resp}))
 		events.WriteString(c.evt("response.in_progress", map[string]any{"response": resp}))
@@ -222,7 +244,9 @@ func (c *ResponsesStreamConverter) processChunk(chunk map[string]any) string {
 	if u, ok := chunk["usage"].(map[string]any); ok && u != nil {
 		c.usage = tokenusage.Merge(c.usage, u)
 	}
-
+	if c.err != nil {
+		return ""
+	}
 	choices, _ := chunk["choices"].([]any)
 	for _, ch := range choices {
 		choice, ok := ch.(map[string]any)
@@ -237,7 +261,13 @@ func (c *ResponsesStreamConverter) processChunk(chunk map[string]any) string {
 
 		if delta != nil {
 			if reasoning, ok := delta["reasoning_content"].(string); ok && reasoning != "" && !c.nativeMessages {
+				if !c.keep(len(reasoning), 0, 0) {
+					return ""
+				}
 				if c.reasoningIdx < 0 {
+					if !c.keep(0, 0, 1) {
+						return ""
+					}
 					c.reasoningIdx = len(c.items)
 					c.items = append(c.items, responseOutputItem{kind: "reasoning"})
 					events.WriteString(c.evt("response.output_item.added", map[string]any{"output_index": c.reasoningIdx, "item": c.reasoningItem("in_progress", true)}))
@@ -249,7 +279,13 @@ func (c *ResponsesStreamConverter) processChunk(chunk map[string]any) string {
 				}))
 			}
 			if content, ok := delta["content"].(string); ok && content != "" {
+				if !c.keep(len(content), 0, 0) {
+					return ""
+				}
 				if !c.emittedMsgItem {
+					if !c.keep(0, 0, 1) {
+						return ""
+					}
 					c.messageIdx = len(c.items)
 					c.items = append(c.items, responseOutputItem{kind: "message"})
 					events.WriteString(c.evt("response.output_item.added", map[string]any{
@@ -272,7 +308,13 @@ func (c *ResponsesStreamConverter) processChunk(chunk map[string]any) string {
 				}))
 			}
 			if refusal, ok := delta["refusal"].(string); ok && refusal != "" {
+				if !c.keep(len(refusal), 0, 0) {
+					return ""
+				}
 				if !c.emittedMsgItem {
+					if !c.keep(0, 0, 1) {
+						return ""
+					}
 					c.messageIdx = len(c.items)
 					c.items = append(c.items, responseOutputItem{kind: "message"})
 					events.WriteString(c.evt("response.output_item.added", map[string]any{"output_index": c.messageIdx, "item": c.msgItem("in_progress", true)}))
@@ -299,17 +341,26 @@ func (c *ResponsesStreamConverter) processChunk(chunk map[string]any) string {
 				}
 				slot, exists := c.toolCalls[idx]
 				if !exists {
+					if !c.keep(0, 0, 1) {
+						return ""
+					}
 					slot = &respToolCall{fcID: identity.RandomID("fc", 12), id: identity.RandomID("call", 12), outputIdx: len(c.items)}
 					c.items = append(c.items, responseOutputItem{kind: "function_call", tool: idx})
 					c.toolCalls[idx] = slot
 					c.toolOrder = append(c.toolOrder, idx)
 				}
 				if id, ok := tc["id"].(string); ok && id != "" && !slot.emitted {
+					if !c.keep(0, len(id), 0) {
+						return ""
+					}
 					slot.id = id
 				}
 				fn, _ := tc["function"].(map[string]any)
 				if fn != nil {
 					if name, ok := fn["name"].(string); ok && name != "" {
+						if !c.keep(0, len(name), 0) {
+							return ""
+						}
 						slot.name = name
 					}
 				}
@@ -321,6 +372,9 @@ func (c *ResponsesStreamConverter) processChunk(chunk map[string]any) string {
 				}
 				if fn != nil {
 					if args, ok := fn["arguments"].(string); ok && args != "" {
+						if !c.keep(len(args), 0, 0) {
+							return ""
+						}
 						slot.args.WriteString(args)
 						events.WriteString(c.evt("response.function_call_arguments.delta", map[string]any{
 							"item_id": slot.fcID, "output_index": slot.outputIdx, "delta": args,
@@ -565,6 +619,9 @@ func (n *nativeThinkingItem) item(status string, empty bool) map[string]any {
 
 // Native blocks preserve their boundaries; the accompanying Chat projection only supplies text/tools/usage.
 func (c *ResponsesStreamConverter) FeedNativeMessagesEvent(event map[string]any) string {
+	if c.err != nil {
+		return ""
+	}
 	c.nativeMessages = true
 	if message, ok := event["message"].(map[string]any); ok {
 		if model, ok := message["model"].(string); ok {
@@ -586,6 +643,10 @@ func (c *ResponsesStreamConverter) FeedNativeMessagesEvent(event map[string]any)
 		kind, _ := block["type"].(string)
 		if c.nativeBlockKinds == nil {
 			c.nativeBlockKinds = map[int]string{}
+		}
+		if _, ok := c.nativeBlockKinds[index]; !ok && len(c.nativeBlockKinds) >= streamwatch.MaxReplyItems {
+			c.err = streamwatch.ErrReplyLimit
+			return ""
 		}
 		c.nativeBlockKinds[index] = kind
 		if kind == "text" {
@@ -610,14 +671,26 @@ func (c *ResponsesStreamConverter) FeedNativeMessagesEvent(event map[string]any)
 			c.nativeThinking = map[int]*nativeThinkingItem{}
 		}
 		n := &nativeThinkingItem{id: identity.RandomID("rs", 12), output: len(c.items), kind: kind, raw: block}
+		if !c.keep(0, 0, 1) {
+			return ""
+		}
 		c.nativeThinking[index] = n
 		c.items = append(c.items, responseOutputItem{kind: "native_reasoning", tool: index})
 		n.data, _ = block["data"].(string)
+		if !c.keep(0, len(n.data), 0) {
+			return ""
+		}
 		if signature, ok := block["signature"].(string); ok {
+			if !c.keep(0, len(signature), 0) {
+				return ""
+			}
 			n.signature.WriteString(signature)
 		}
 		out.WriteString(c.evt("response.output_item.added", map[string]any{"output_index": n.output, "item": n.item("in_progress", true)}))
 		if text, ok := block["thinking"].(string); ok && text != "" {
+			if !c.keep(len(text), len(text), 0) {
+				return ""
+			}
 			n.text.WriteString(text)
 			c.reasoning.WriteString(text)
 			out.WriteString(c.nativeThinkingDelta(n, text))
@@ -638,12 +711,18 @@ func (c *ResponsesStreamConverter) FeedNativeMessagesEvent(event map[string]any)
 		}
 		if delta["type"] == "thinking_delta" {
 			text, _ := delta["thinking"].(string)
+			if !c.keep(len(text), len(text), 0) {
+				return ""
+			}
 			n.text.WriteString(text)
 			c.reasoning.WriteString(text)
 			out.WriteString(c.nativeThinkingDelta(n, text))
 		}
 		if delta["type"] == "signature_delta" {
 			text, _ := delta["signature"].(string)
+			if !c.keep(0, len(text), 0) {
+				return ""
+			}
 			n.signature.WriteString(text)
 		}
 	case "content_block_stop":

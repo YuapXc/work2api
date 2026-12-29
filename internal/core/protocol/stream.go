@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,12 +24,14 @@ var errSSEUnexpectedEOF = errors.New("unexpected end of SSE stream")
 
 var ErrToolArgumentsLoop = errors.New("上游工具参数连续空白过长，已结束本次回复，请检查后重新发起请求")
 
-// ToolArgumentGuard counts each call independently and keeps no argument text.
+// Older calls normally finish before a new batch of parallel tools starts.
+const maxGuardCalls = 64
+
 type ToolArgumentGuard struct {
 	calls map[string]*argumentBlankRun
-	ids   map[string]string
 }
 type argumentBlankRun struct {
+	id             string
 	n, digits, hex int
 	escaped        bool
 	recent         string
@@ -36,17 +39,39 @@ type argumentBlankRun struct {
 	repeatedCycles int
 }
 
+func guardToken(s string) string {
+	if len(s) <= 256 {
+		return s
+	}
+	sum := sha256.Sum256([]byte(s))
+	return "\xff" + string(sum[:])
+}
+
 func (g *ToolArgumentGuard) Add(key, text string, jsonText bool) bool {
-	if text == "" {
+	return g.add(key, "", text, jsonText)
+}
+
+func (g *ToolArgumentGuard) add(key, id, text string, jsonText bool) bool {
+	if text == "" && id == "" {
 		return false
 	}
+	key, id = guardToken(key), guardToken(id)
 	if g.calls == nil {
 		g.calls = map[string]*argumentBlankRun{}
 	}
 	r := g.calls[key]
 	if r == nil {
+		if len(g.calls) >= maxGuardCalls {
+			clear(g.calls)
+		}
 		r = &argumentBlankRun{}
 		g.calls[key] = r
+	}
+	if id != "" {
+		if r.id != "" && r.id != id {
+			*r = argumentBlankRun{}
+		}
+		r.id = id
 	}
 	for i := 0; i < len(text); i++ {
 		c := text[i]
@@ -100,11 +125,12 @@ func (g *ToolArgumentGuard) Add(key, text string, jsonText bool) bool {
 		}
 	}
 	if hasWordBearingText(text) {
-		if text == r.recent {
+		token := guardToken(text)
+		if token == r.recent {
 			r.repeatedBytes += len(text)
 			r.repeatedCycles++
 		} else {
-			r.recent = text
+			r.recent = token
 			r.repeatedBytes = len(text)
 			r.repeatedCycles = 1
 		}
@@ -119,8 +145,7 @@ func (g *ToolArgumentGuard) Reset(key string) {
 	if g == nil || g.calls == nil {
 		return
 	}
-	delete(g.calls, key)
-	delete(g.ids, key)
+	delete(g.calls, guardToken(key))
 }
 
 func hasWordBearingText(text string) bool {
@@ -192,16 +217,8 @@ func (g *ToolArgumentGuard) Calls(choice any, calls []any) bool {
 		fn, _ := call["function"].(map[string]any)
 		args, _ := fn["arguments"].(string)
 		key := fmt.Sprint(choice, "/", call["index"])
-		if id, _ := call["id"].(string); id != "" {
-			if g.ids == nil {
-				g.ids = map[string]string{}
-			}
-			if prior := g.ids[key]; prior != "" && prior != id {
-				g.Reset(key)
-			}
-			g.ids[key] = id
-		}
-		if args != "" && g.Add(key, args, true) {
+		id, _ := call["id"].(string)
+		if g.add(key, id, args, true) {
 			return true
 		}
 	}
@@ -275,6 +292,7 @@ func TranscodeStreamWithRewrite(ctx context.Context, w http.ResponseWriter, read
 		responseReasoning:      map[string]bool{},
 	}
 	emitter := newBridgeStreamEmitter(w, w, to, model)
+	var translatedBytes int64
 	termination := streamOpen
 	readErr := readSSEWithHeartbeat(reader, func() error {
 		if !emitter.started || emitter.done {
@@ -288,8 +306,20 @@ func TranscodeStreamWithRewrite(ctx context.Context, w http.ResponseWriter, read
 		}
 		return nil
 	}, func(eventName, data string) error {
+		translatedBytes += int64(len(data))
+		if translatedBytes > streamwatch.MaxTranslatedStream {
+			return streamwatch.ErrReplyLimit
+		}
 		events, err := parser.Parse(eventName, data)
 		if err != nil {
+			if errors.Is(err, streamwatch.ErrReplyLimit) {
+				for _, event := range events {
+					if event.Usage != nil {
+						_ = emitter.Emit(event)
+					}
+				}
+				return err
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -371,6 +401,9 @@ func TranscodeStreamWithRewrite(ctx context.Context, w http.ResponseWriter, read
 }
 
 func emitUnexpectedStreamError(emitter *bridgeStreamEmitter, cause error) error {
+	if errors.Is(cause, streamwatch.ErrReplyLimit) {
+		return emitter.emitError(bridgeStreamEvent{Kind: "error", Error: "上游回复超过网关可保留的内容或项目上限", ErrorType: "response_too_large", ErrorCode: "response_too_large", ErrorStatus: 502})
+	}
 	message := "upstream SSE stream ended before a terminal event"
 	if cause != nil && !errors.Is(cause, errSSEUnexpectedEOF) {
 		message = fmt.Sprintf("upstream SSE stream failed: %v", cause)
@@ -635,6 +668,9 @@ func newStreamUsageObserver(protocol Protocol) *streamUsageObserver {
 func (observer *streamUsageObserver) Write(data []byte) (int, error) {
 	n, err := observer.Feed(data, func(frame []byte) error {
 		observer.consume(frame)
+		if errors.Is(observer.parseErr, streamwatch.ErrReplyLimit) {
+			return observer.parseErr
+		}
 		if observer.onFrame != nil {
 			if err := observer.onFrame(frame); err != nil {
 				return err
@@ -747,10 +783,12 @@ func (observer *streamUsageObserver) consume(frame []byte) {
 	handle := func(eventName, data string) error {
 		events, err := observer.parser.Parse(eventName, data)
 		if err != nil {
-			if observer.parseErr == nil {
+			if observer.parseErr == nil || errors.Is(err, streamwatch.ErrReplyLimit) {
 				observer.parseErr = err
 			}
-			return nil
+			if !errors.Is(err, streamwatch.ErrReplyLimit) {
+				return nil
+			}
 		}
 		for _, event := range events {
 			switch event.Kind {
@@ -878,7 +916,12 @@ type ToolCallIndexes struct {
 	open map[[2]int]toolIndexSlot
 	ids  map[toolIndexID]toolIndexSlot
 	next map[int]int
+	kept streamwatch.ReplyBudget
+	err  error
 }
+
+func (t *ToolCallIndexes) Err() error { return t.err }
+
 type toolIndexSlot struct {
 	index int
 	id    string
@@ -889,6 +932,9 @@ type toolIndexID struct {
 }
 
 func (t *ToolCallIndexes) Resolve(choice, index int, id string) int {
+	if t.err != nil {
+		return index
+	}
 	if t.open == nil {
 		t.open = map[[2]int]toolIndexSlot{}
 		t.ids = map[toolIndexID]toolIndexSlot{}
@@ -896,12 +942,21 @@ func (t *ToolCallIndexes) Resolve(choice, index int, id string) int {
 	}
 	key := [2]int{choice, index}
 	slot, ok := t.open[key]
+	if !ok && len(t.open) >= streamwatch.MaxReplyItems {
+		t.err = streamwatch.ErrReplyLimit
+		return index
+	}
 	if id != "" {
 		if known, exists := t.ids[toolIndexID{choice, id}]; exists {
 			slot, ok = known, true
+		} else if t.err = t.kept.Keep(0, len(id), 0); t.err != nil {
+			return index
 		}
 	}
 	if !ok || id != "" && slot.id != "" && slot.id != id {
+		if t.err = t.kept.Keep(0, 0, 1); t.err != nil {
+			return index
+		}
 		slot = toolIndexSlot{index: t.next[choice]}
 		t.next[choice]++
 	}
@@ -913,6 +968,10 @@ func (t *ToolCallIndexes) Resolve(choice, index int, id string) int {
 	return slot.index
 }
 func (t *ToolCallIndexes) NormalizeTools(choice int, calls []any) bool {
+	if len(calls) > streamwatch.MaxReplyItems {
+		t.err = streamwatch.ErrReplyLimit
+		return false
+	}
 	changed := false
 	for _, raw := range calls {
 		call, ok := raw.(map[string]any)
@@ -937,6 +996,9 @@ func (t *ToolCallIndexes) NormalizeTools(choice int, calls []any) bool {
 		}
 		id, _ := call["id"].(string)
 		output := t.Resolve(choice, index, id)
+		if t.err != nil {
+			return changed
+		}
 		if output != index || call["index"] == nil {
 			call["index"] = output
 			changed = true

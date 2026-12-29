@@ -150,6 +150,9 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 			}
 		}
 		responseBytes += int64(len(line))
+		if responseBytes > streamwatch.MaxTranslatedStream && ctx.Value(responsesRequestKey{}) != nil {
+			return streamwatch.ErrReplyLimit
+		}
 		if limit := streamwatch.ResponseLimit(ctx); limit > 0 && responseBytes > limit {
 			return streamwatch.ErrResponseTooLarge
 		}

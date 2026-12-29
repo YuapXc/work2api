@@ -841,6 +841,25 @@ func BenchmarkQoderStreamReadDispatch(b *testing.B) {
 	}
 }
 
+func TestQoderInterleavedToolFragments(t *testing.T) {
+	var merged toolFragments
+	for range 1024 {
+		for j := range 2 {
+			args := []string{"a", "b"}[j]
+			merged.add([]any{map[string]any{"index": j, "function": map[string]any{"arguments": args}}})
+		}
+	}
+	calls := SortedToolCalls(merged.calls)
+	if len(calls) != 2 {
+		t.Fatal(len(calls))
+	}
+	for i, c := range calls {
+		if c["function"].(map[string]any)["arguments"] != strings.Repeat([]string{"a", "b"}[i], 1024) {
+			t.Fatal("corrupted parallel arguments", i)
+		}
+	}
+}
+
 func TestQoderAggregateSeparatesReusedIndex(t *testing.T) {
 	merged := map[int]map[string]any{}
 	var indexes protocol.ToolCallIndexes

@@ -3,6 +3,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -580,6 +582,68 @@ func TestSpeechWireFormatsAndRefusals(t *testing.T) {
 	}})
 	if _, err = r.CallAudio(ctx, request); err == nil || calls != before {
 		t.Fatal("dispatched with replaced credentials")
+	}
+}
+
+func TestChatSignatureConcurrentReplacement(t *testing.T) {
+	text := strings.Repeat("跨分块的正文", 1025)
+	if signatureDigest(text) != sha256.Sum256([]byte(text)) {
+		t.Fatal("long history anchor changed")
+	}
+	var s chatSignatureStore
+	keep := func(version string) {
+		tap := &chatSignatureTap{extra: map[string]any{"signature": version}}
+		tap.text.WriteString(text)
+		tap.reasoning.WriteString(version)
+		s.keep("scope", tap)
+	}
+	keep("first")
+	message := map[string]any{"role": "assistant", "content": text}
+	body := map[string]any{"messages": []any{message, message}}
+	old, marks := s.restore("scope", body)
+	keep("new")
+	s.unsigned(old, marks)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 80 {
+			keep(fmt.Sprint(i))
+		}
+	})
+	for range 40 {
+		out, restored := s.restore("scope", body)
+		if len(restored) != 2 || restored[0] != restored[1] {
+			t.Fatal("inconsistent signature snapshot")
+		}
+		for _, raw := range out["messages"].([]any) {
+			m := raw.(map[string]any)
+			if m["reasoning"] != m["extra_fields"].(map[string]any)["signature"] || m["reasoning"] == "first" {
+				t.Fatal("stale or mixed signature")
+			}
+		}
+	}
+	wg.Wait()
+}
+
+func TestChatSignatureTapOwnsExtraAndDropsOverBudgetTurn(t *testing.T) {
+	first := map[string]any{"thought": "signed"}
+	var tap chatSignatureTap
+	tap.readDelta(map[string]any{"content": "text", "extra_fields": map[string]any{"vendor": first}})
+	tap.readDelta(map[string]any{"extra_fields": map[string]any{"vendor": map[string]any{"next": "more"}}, "tool_calls": []any{map[string]any{"id": "c1"}}})
+	if len(first) != 1 || len(tap.extra["vendor"].(map[string]any)) != 2 || tap.text.Len() != 0 {
+		t.Fatal("signature merge mutated a decoded frame or kept unneeded text")
+	}
+	for _, delta := range []map[string]any{
+		{"tool_calls": []any{map[string]any{"id": "c2"}}},
+		{"extra_fields": map[string]any{"nested": []any{map[string]any{"sig": "x"}}}},
+		{"reasoning": "over budget"},
+	} {
+		tap.metadataBytes = chatSignatureBytes - 1
+		tap.readDelta(delta)
+		tap.readDelta(map[string]any{"content": "next", "extra_fields": first})
+		if !tap.failed || tap.extra != nil || tap.idsSeen != nil || tap.ids != nil || tap.text.Len()+tap.reasoning.Len() != 0 {
+			t.Fatal("partial capture retained")
+		}
+		tap = chatSignatureTap{}
 	}
 }
 

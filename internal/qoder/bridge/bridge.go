@@ -535,6 +535,25 @@ func deltaDispatcher(onDelta func(Delta), upstreamErr *error) func(string) bool 
 	var toolIndexes protocol.ToolCallIndexes
 	var argumentsGuard protocol.ToolArgumentGuard
 	var textTools protocol.TextToolParser
+	var kept streamwatch.ReplyBudget
+	normalize := func(calls []any) bool {
+		toolIndexes.NormalizeTools(0, calls)
+		if err := toolIndexes.Err(); err != nil {
+			*upstreamErr = err
+			return false
+		}
+		for _, raw := range calls {
+			call, _ := raw.(map[string]any)
+			fn, _ := call["function"].(map[string]any)
+			args, _ := fn["arguments"].(string)
+			name, _ := fn["name"].(string)
+			if err := kept.Keep(len(args), len(name), 0); err != nil {
+				*upstreamErr = err
+				return false
+			}
+		}
+		return true
+	}
 	emitParts := func(text string, final bool) bool {
 		parts, err := textTools.Feed(text, final)
 		if err != nil {
@@ -543,7 +562,9 @@ func deltaDispatcher(onDelta func(Delta), upstreamErr *error) func(string) bool 
 		}
 		for _, part := range parts {
 			d := Delta{Content: part.Text, ToolCalls: part.Calls}
-			toolIndexes.NormalizeTools(0, d.ToolCalls)
+			if len(d.ToolCalls) > 0 && !normalize(d.ToolCalls) {
+				return false
+			}
 			onDelta(d)
 		}
 		return true
@@ -568,7 +589,12 @@ func deltaDispatcher(onDelta func(Delta), upstreamErr *error) func(string) bool 
 			content, finish := delta.Content, delta.FinishReason
 			delta.Content, delta.FinishReason = "", ""
 			if !delta.isEmpty() {
-				toolIndexes.NormalizeTools(0, delta.ToolCalls)
+				if len(delta.ToolCalls) > 0 && !normalize(delta.ToolCalls) {
+					if delta.Usage != nil {
+						onDelta(Delta{Usage: delta.Usage})
+					}
+					return false
+				}
 				if argumentsGuard.Calls(0, delta.ToolCalls) {
 					*upstreamErr = protocol.ErrToolArgumentsLoop
 					return false
@@ -632,7 +658,7 @@ func (b *Bridge) CallQoderWithOpts(ctx context.Context, agent string, messages [
 			}
 		}
 		next, _ := ctx.Value(accountFallbackKey{}).(AccountFallback)
-		if err == nil || emitted || ctx.Err() != nil || next == nil {
+		if err == nil || emitted || ctx.Err() != nil || next == nil || errors.Is(err, streamwatch.ErrResponseTooLarge) {
 			return err
 		}
 		other, nextErr := next(ctx, physical, err)

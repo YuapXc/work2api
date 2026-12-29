@@ -95,10 +95,13 @@ func (b *Bridge) ServeCodex(ctx context.Context, w http.ResponseWriter, req map[
 			chunk["usage"] = d.Usage
 		}
 		send(conv.FeedChunk(chunk))
-		if writeErr != nil {
+		if writeErr != nil || conv.Err() != nil {
 			cancel()
 		}
 	})
+	if conv.Err() != nil {
+		err = conv.Err()
+	}
 	result.InputTokens, result.OutputTokens = input, output
 	result.Output, result.Reasoning = conv.TextContent(), conv.Reasoning()
 	if writeErr != nil {
@@ -107,7 +110,7 @@ func (b *Bridge) ServeCodex(ctx context.Context, w http.ResponseWriter, req map[
 	if err != nil {
 		if opened {
 			detail := wireError(err, "server_error")
-			if detail["type"] == ErrTypeContentFilter {
+			if detail["type"] == ErrTypeContentFilter || detail["type"] == "response_too_large" {
 				send(conv.FailWithError(detail))
 			} else {
 				message, _ := FriendlyError(err)

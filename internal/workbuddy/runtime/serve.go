@@ -159,6 +159,7 @@ func (o *Runtime) serveChat(w http.ResponseWriter, r *http.Request, payload map[
 }
 
 type converter interface {
+	Err() error
 	CompletionStatus() string
 	SetNonstream()
 	FeedLine(string) string
@@ -258,6 +259,9 @@ func (o *Runtime) serveConverted(w http.ResponseWriter, r *http.Request, payload
 		if event, ok := chunk[upstream.NativeEvent].(map[string]any); ok && protocol == "responses" {
 			responses := conv.(*chatstream.ResponsesStreamConverter)
 			evt := responses.FeedNativeMessagesEvent(event)
+			if err := responses.Err(); err != nil {
+				return err
+			}
 			if streamMode && evt != "" {
 				return writeChunk(evt)
 			}
@@ -283,6 +287,9 @@ func (o *Runtime) serveConverted(w http.ResponseWriter, r *http.Request, payload
 			}
 		}
 		evt := conv.FeedChunk(chunk)
+		if err := conv.Err(); err != nil {
+			return err
+		}
 		if nativeResponse {
 			return nil
 		}
@@ -394,6 +401,9 @@ func (o *Runtime) serveConverted(w http.ResponseWriter, r *http.Request, payload
 func ErrToHTTP(err error) (int, map[string]any) {
 	if errors.Is(err, taskguard.ErrPanic) {
 		return 500, errBody(500, taskguard.ErrPanic.Error(), "internal_task_error").Body
+	}
+	if errors.Is(err, streamwatch.ErrReplyLimit) {
+		return 502, errBody(502, "上游回复超过网关可保留的内容或项目上限", "response_too_large").Body
 	}
 	if errors.Is(err, streamwatch.ErrResponseTooLarge) {
 		return 502, errBody(502, "上游响应超过 MAX_RESPONSE_BYTES 限制", "response_too_large").Body

@@ -3,13 +3,56 @@ package protocol
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
+	"hash"
 	"strings"
+
 	"work2api/internal/jsonutil"
 )
 
 type NamespaceName struct{ Namespace, Name string }
+
+type toolGroup struct {
+	parent                                        *toolGroup
+	name, path, alias, label, guidance, reference string
+	prefix                                        hash.Cloner
+}
+
+func (g *toolGroup) flatName(name string) string {
+	if g.prefix != nil {
+		if h, err := g.prefix.Clone(); err == nil {
+			h.Write([]byte(name))
+			return "ns_" + hex.EncodeToString(h.Sum(nil)[:16])
+		}
+	}
+	sum := sha256.Sum256([]byte(g.path + "\x00" + name))
+	return "ns_" + hex.EncodeToString(sum[:16])
+}
+
+func (g *toolGroup) describe(b *strings.Builder, flat string) int {
+	original := 0
+	if g.parent != nil {
+		original = g.parent.describe(b, flat)
+	}
+	if g.reference == "" {
+		g.reference = flat
+	}
+	if g.reference == flat {
+		original += len(g.guidance)
+	}
+	if len(g.guidance) > 512 {
+		if g.reference != flat {
+			b.WriteString("Shared namespace instructions: see ")
+			b.WriteString(g.reference)
+			b.WriteString(".\n")
+			return original
+		}
+		b.WriteString("Shared instructions for this namespace:\n")
+	}
+	b.WriteString(g.guidance)
+	b.WriteByte('\n')
+	return original
+}
 
 // PrepareClientTools lowers request-local identities without mutating history.
 func PrepareClientTools(body map[string]any) (map[string]any, map[string]bool, map[string]NamespaceName, error) {
@@ -18,10 +61,17 @@ func PrepareClientTools(body map[string]any) (map[string]any, map[string]bool, m
 		item, _ := raw.(map[string]any)
 		needsNamespace = needsNamespace || jsonutil.StringAt(item, "type") == "namespace"
 	}
+	aliasMax := 0
 	for _, raw := range jsonutil.SliceAt(body, "input") {
 		item, _ := raw.(map[string]any)
 		kind := jsonutil.StringAt(item, "type")
-		needsNamespace = needsNamespace || (kind == "function_call" || kind == "custom_tool_call") && jsonutil.StringAt(item, "namespace") != ""
+		if kind == "function_call" || kind == "custom_tool_call" {
+			if jsonutil.StringAt(item, "namespace") != "" {
+				needsNamespace = true
+			} else {
+				aliasMax = max(aliasMax, len(jsonutil.StringAt(item, "name")))
+			}
+		}
 	}
 	choice := jsonutil.MapAt(body, "tool_choice")
 	needsNamespace = needsNamespace || jsonutil.StringAt(choice, "namespace") != "" || jsonutil.StringAt(choice, "type") == "namespace"
@@ -38,13 +88,12 @@ func PrepareClientTools(body map[string]any) (map[string]any, map[string]bool, m
 			used[jsonutil.FirstString(jsonutil.StringAt(tool, "name"), jsonutil.StringAt(tool, "function", "name"))] = true
 		}
 	}
-	bind := func(namespace, name string) (string, error) {
-		if strings.TrimSpace(namespace) == "" || strings.TrimSpace(name) == "" {
+	bind := func(g *toolGroup, name string) (string, error) {
+		if strings.TrimSpace(name) == "" {
 			return "", fmt.Errorf("namespace 工具必须指定名称")
 		}
-		sum := sha256.Sum256([]byte(namespace + "\x00" + name))
-		flat := "ns_" + hex.EncodeToString(sum[:16])
-		entry := NamespaceName{namespace, name}
+		flat := g.flatName(name)
+		entry := NamespaceName{g.path, name}
 		if used[flat] {
 			return "", fmt.Errorf("namespace 工具与普通工具名称冲突")
 		}
@@ -55,29 +104,44 @@ func PrepareClientTools(body map[string]any) (map[string]any, map[string]bool, m
 		return flat, nil
 	}
 	tools := []any{}
-	declared := map[string]bool{}
-	groups := map[string]map[string]bool{}
-	paths := map[string]string{}
+	groups := map[string]*toolGroup{}
+	members := map[string]*toolGroup{}
 	aliases := map[string]string{}
 	ambiguous := map[string]bool{}
-	var collect func(map[string]any, []string, string) error
-	collect = func(tool map[string]any, parents []string, description string) error {
+	if jsonutil.StringAt(choice, "namespace") == "" && jsonutil.StringAt(choice, "type") != "namespace" {
+		aliasMax = max(aliasMax, len(jsonutil.FirstString(jsonutil.StringAt(choice, "name"), jsonutil.StringAt(choice, "function", "name"))))
+	}
+	room := 16 << 20 // bound additional work from repeated path/description expansion
+	var collect func(map[string]any, *toolGroup) error
+	collect = func(tool map[string]any, parent *toolGroup) error {
 		kind := jsonutil.StringAt(tool, "type")
 		if kind == "namespace" {
 			name := jsonutil.StringAt(tool, "name")
 			if strings.TrimSpace(name) == "" {
 				return fmt.Errorf("namespace 工具必须指定名称")
 			}
-			parts := append(append([]string(nil), parents...), name)
-			namespace := strings.Join(parts, "__")
-			encoded, _ := json.Marshal(parts)
-			if old, exists := paths[namespace]; exists && old != string(encoded) {
+			g := &toolGroup{parent: parent, name: name, path: name, alias: name, guidance: jsonutil.StringAt(tool, "description")}
+			if parent != nil {
+				room -= len(parent.path) + 2
+				if room < 0 {
+					return fmt.Errorf("namespace 嵌套路径展开超过上限")
+				}
+				g.path = parent.path + "__" + name
+				g.alias = parent.alias + "::" + name
+			}
+			if old := groups[g.path]; old != nil && old.name != g.name {
 				return fmt.Errorf("namespace 路径存在歧义")
 			}
-			paths[namespace] = string(encoded)
-			if groups[namespace] == nil {
-				groups[namespace] = map[string]bool{}
+			g.label = g.path
+			if len(g.path) > 1024 {
+				g.label = strings.ToValidUTF8(g.path[:512]+"..."+g.path[len(g.path)-512:], "")
+				g.prefix, _ = sha256.New().(hash.Cloner)
+				if g.prefix != nil {
+					g.prefix.Write([]byte(g.path))
+					g.prefix.Write([]byte{0})
+				}
 			}
+			groups[g.path] = g
 			children := jsonutil.SliceAt(tool, "tools")
 			if len(children) == 0 {
 				children = jsonutil.SliceAt(tool, "children")
@@ -93,40 +157,42 @@ func PrepareClientTools(body map[string]any) (map[string]any, map[string]bool, m
 				if !ok {
 					return fmt.Errorf("namespace 子工具必须为对象")
 				}
-				if err := collect(child, parts, description+jsonutil.StringAt(tool, "description")+"\n"); err != nil {
+				if err := collect(child, g); err != nil {
 					return err
 				}
 			}
 			return nil
 		}
-		if len(parents) == 0 {
+		if parent == nil {
 			tools = append(tools, tool)
 			return nil
 		}
 		if kind != "function" && kind != "custom" {
 			return fmt.Errorf("namespace 仅支持 namespace/function/custom 子工具")
 		}
-		namespace, name := strings.Join(parents, "__"), jsonutil.StringAt(tool, "name")
-		flat, err := bind(namespace, name)
+		name := jsonutil.StringAt(tool, "name")
+		flat, err := bind(parent, name)
 		if err != nil {
 			return err
 		}
-		if declared[flat] {
+		if members[flat] != nil {
 			return fmt.Errorf("namespace 子工具重复")
 		}
-		declared[flat] = true
-		for i := range parents {
-			groups[strings.Join(parents[:i+1], "__")][flat] = true
-		}
-		for _, alias := range []string{namespace + "__" + name, strings.Join(parents, "::") + "::" + name} {
-			if previous, exists := aliases[alias]; exists && previous != flat {
-				ambiguous[alias] = true
+		members[flat] = parent
+		if len(parent.path)+2+len(name) <= aliasMax {
+			room -= 2 * len(parent.path)
+			if room < 0 {
+				return fmt.Errorf("namespace 工具别名展开超过上限")
 			}
-			aliases[alias] = flat
+			for _, alias := range []string{parent.path + "__" + name, parent.alias + "::" + name} {
+				if previous, exists := aliases[alias]; exists && previous != flat {
+					ambiguous[alias] = true
+				}
+				aliases[alias] = flat
+			}
 		}
 		copy := copyCustomMap(tool)
 		copy["name"] = flat
-		copy["description"] = strings.TrimSpace("Tool identity: " + namespace + "." + name + ".\n" + description + jsonutil.StringAt(tool, "description"))
 		tools = append(tools, copy)
 		return nil
 	}
@@ -135,7 +201,7 @@ func PrepareClientTools(body map[string]any) (map[string]any, map[string]bool, m
 		if !ok {
 			return nil, nil, nil, fmt.Errorf("工具定义必须为对象")
 		}
-		if err := collect(tool, nil, ""); err != nil {
+		if err := collect(tool, nil); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -144,7 +210,14 @@ func PrepareClientTools(body map[string]any) (map[string]any, map[string]bool, m
 			if groups[namespace] == nil && groups[strings.ReplaceAll(namespace, "::", "__")] != nil {
 				namespace = strings.ReplaceAll(namespace, "::", "__")
 			}
-			return bind(namespace, name)
+			if strings.TrimSpace(namespace) == "" {
+				return "", fmt.Errorf("namespace 工具必须指定名称")
+			}
+			g := groups[namespace]
+			if g == nil {
+				g = &toolGroup{path: namespace}
+			}
+			return bind(g, name)
 		}
 		if used[name] {
 			return name, nil
@@ -193,18 +266,20 @@ func PrepareClientTools(body map[string]any) (map[string]any, map[string]bool, m
 	if choice, ok := body["tool_choice"].(map[string]any); ok {
 		if jsonutil.StringAt(choice, "type") == "namespace" {
 			namespace := jsonutil.StringAt(choice, "name")
-			members := groups[namespace]
-			if members == nil {
-				members = groups[strings.ReplaceAll(namespace, "::", "__")]
+			if groups[namespace] == nil {
+				namespace = strings.ReplaceAll(namespace, "::", "__")
 			}
-			if len(members) == 0 {
+			if groups[namespace] == nil {
 				return nil, nil, nil, fmt.Errorf("tool_choice 指向未声明的 namespace")
 			}
 			selected := []any{}
 			for _, raw := range tools {
 				tool, _ := raw.(map[string]any)
-				if members[jsonutil.StringAt(tool, "name")] {
-					selected = append(selected, raw)
+				for g := members[jsonutil.StringAt(tool, "name")]; g != nil; g = g.parent {
+					if g.path == namespace {
+						selected = append(selected, raw)
+						break
+					}
 				}
 			}
 			out["tools"], out["tool_choice"] = selected, "auto"
@@ -215,7 +290,7 @@ func PrepareClientTools(body map[string]any) (map[string]any, map[string]bool, m
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			if namespace != "" && !declared[flat] {
+			if namespace != "" && members[flat] == nil {
 				return nil, nil, nil, fmt.Errorf("tool_choice 指向未声明的 namespace 工具")
 			}
 			_, nested := choice["function"].(map[string]any)
@@ -229,6 +304,34 @@ func PrepareClientTools(body map[string]any) (map[string]any, map[string]bool, m
 		}
 	}
 
+	forced := jsonutil.StringAt(out, "tool_choice", "name")
+	for g := members[forced]; g != nil; g = g.parent {
+		g.reference = forced
+	}
+	for _, raw := range jsonutil.SliceAt(out, "tools") {
+		tool, _ := raw.(map[string]any)
+		flat := jsonutil.StringAt(tool, "name")
+		g := members[flat]
+		if g == nil {
+			continue
+		}
+		var b strings.Builder
+		original := mapping[flat]
+		description := jsonutil.StringAt(tool, "description")
+		b.Grow(len(g.label) + len(original.Name) + len(description) + min(len(g.guidance), 80) + 24)
+		b.WriteString("Tool identity: ")
+		b.WriteString(g.label)
+		b.WriteByte('.')
+		b.WriteString(original.Name)
+		b.WriteString(".\n")
+		originalGuidance := g.describe(&b, flat)
+		room -= b.Len() - len(original.Name) - originalGuidance
+		if room < 0 {
+			return nil, nil, nil, fmt.Errorf("namespace 工具说明展开超过上限")
+		}
+		b.WriteString(description)
+		tool["description"] = strings.TrimSpace(b.String())
+	}
 	prepared, custom, err := PrepareCustomTools(out)
 	return prepared, custom, mapping, err
 }

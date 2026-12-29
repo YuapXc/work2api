@@ -3,6 +3,7 @@ package streamwatch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"time"
 )
@@ -14,8 +15,32 @@ const DefaultMaxLineBytes = 40 << 20
 const DefaultMaxEventBytes = DefaultMaxLineBytes
 const DefaultResponseBytes = 128 << 20
 
+const (
+	MaxReplyText        = 64 << 20
+	MaxReplyItems       = 1 << 16
+	MaxReplyBytes       = 256 << 20
+	MaxTranslatedStream = 1 << 30
+)
+
 var ErrResponseTooLarge = errors.New("upstream response exceeds configured byte limit")
 var ErrSSEEventTooLarge = errors.New("upstream SSE event exceeds byte limit")
+var ErrReplyLimit = fmt.Errorf("上游回复超过网关可保留的内容或项目上限: %w", ErrResponseTooLarge)
+
+// ReplyBudget counts data retained for closing events, not ordinary SSE
+// framing or already delivered Chat text.
+type ReplyBudget struct {
+	text, total, items int
+}
+
+func (b *ReplyBudget) Keep(text, extra, items int) error {
+	if text > MaxReplyText-b.text || items > MaxReplyItems-b.items || text+extra+items*256 > MaxReplyBytes-b.total {
+		return ErrReplyLimit
+	}
+	b.text += text
+	b.items += items
+	b.total += text + extra + items*256
+	return nil
+}
 
 // SSEEventBudget bounds one event, not an entire response. Counting all lines
 // also covers comments and repeated/unknown fields. ScanLines strips CRLF, so

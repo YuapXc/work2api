@@ -153,6 +153,41 @@ func newDNSFailoverOrch(t *testing.T, client *failingUpstream) (*Orchestrator, *
 	return o, acc
 }
 
+func TestWorkBuddyReplyLimitStopsUnifiedFallback(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial=%t", partial), func(t *testing.T) {
+			s, up := defaultsFixture(t)
+			up.err = streamwatch.ErrReplyLimit
+			if partial {
+				up.lines = []string{`data: {"choices":[{"delta":{"content":"partial"}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}`}
+			}
+			second := &routeProtocolProbe{registryProbe: registryProbe{name: "second", prefix: "second/"}}
+			if err := s.o.runtimes.Register(second); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.o.db.SaveModelRoute(store.ModelRoute{Model: "my-route", Name: "Mine", Enabled: true, Members: []string{"workbuddy/space-bunny", "second/model"}}); err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"my-route","stream":true,"input":"hello"}`))
+			req.Header.Set("Authorization", "Bearer fixture-key")
+			s.handleResponses(w, req)
+			account := s.o.wb.Pool.Get("test-account")
+			if up.calls != 1 || second.calls != 0 || account.FailureCount != 0 || account.CooldownUntil != 0 {
+				t.Fatal(up.calls, second.calls, account.FailureCount, account.CooldownUntil)
+			}
+			body := w.Body.String()
+			if partial {
+				if w.Code != 200 || !strings.Contains(body, "partial") || strings.Count(body, `"type":"response.failed"`) != 1 || !strings.Contains(body, `"total_tokens":10`) || strings.Contains(body, "response.completed") {
+					t.Fatal(w.Code, body)
+				}
+			} else if w.Code != 502 || !strings.Contains(body, "response_too_large") {
+				t.Fatal(w.Code, body)
+			}
+		})
+	}
+}
+
 func TestWorkBuddyModelRejectionUnifiedFallbackStopsAfterOutput(t *testing.T) {
 	for _, code := range []int{11133, 11166} {
 		for _, partial := range []bool{false, true} {

@@ -20,6 +20,17 @@ type StreamHeadError struct {
 
 func (e *StreamHeadError) Error() string { return "upstream rejected stream before output" }
 
+func (parser *bridgeStreamParser) interruptedHead(err error) error {
+	if len(parser.usageSnapshot) == 0 || errors.Is(err, streamwatch.ErrResponseTooLarge) || !decodeUsage(parser.usageSnapshot, parser.protocol == Anthropic).Consumed() {
+		return err
+	}
+	body, _ := json.Marshal(map[string]any{
+		"error": map[string]any{"message": "upstream stream interrupted before output", "type": "upstream_error"},
+		"usage": parser.usageSnapshot,
+	})
+	return &StreamHeadError{Status: 502, Body: body}
+}
+
 // ReadStreamHead retains all prefix bytes and waits for an answer or a true
 // terminal event. It imposes no new time limit; the caller owns cancellation.
 func ReadStreamHead(reader *bufio.Reader, from Protocol) ([]byte, error) {
@@ -31,7 +42,7 @@ func ReadStreamHead(reader *bufio.Reader, from Protocol) ([]byte, error) {
 	for {
 		part, err := reader.ReadSlice('\n')
 		if len(prefix)+len(part) > streamwatch.DefaultMaxLineBytes {
-			return nil, fmt.Errorf("upstream SSE prelude exceeds byte protection")
+			return nil, fmt.Errorf("upstream SSE prelude exceeds byte protection: %w", streamwatch.ErrResponseTooLarge)
 		}
 		prefix = append(prefix, part...)
 		if errors.Is(err, bufio.ErrBufferFull) {
@@ -41,7 +52,7 @@ func ReadStreamHead(reader *bufio.Reader, from Protocol) ([]byte, error) {
 			if errors.Is(err, io.EOF) {
 				err = io.ErrUnexpectedEOF
 			}
-			return nil, err
+			return nil, parser.interruptedHead(err)
 		}
 		text := strings.TrimSuffix(string(prefix[lineStart:len(prefix)-1]), "\r")
 		lineStart = len(prefix)
@@ -59,12 +70,16 @@ func ReadStreamHead(reader *bufio.Reader, from Protocol) ([]byte, error) {
 			continue
 		}
 		payload := strings.Join(data, "\n")
+		previous := parser.usageSnapshot
 		events, err := parser.Parse(event, payload)
 		if err != nil {
-			return nil, err
+			return nil, parser.interruptedHead(err)
 		}
 		ready := false
 		for _, ev := range events {
+			if ev.Usage != nil && !ev.Usage.Consumed() && previous != nil && decodeUsage(previous, from == Anthropic).Consumed() {
+				parser.usageSnapshot = previous
+			}
 			if ev.Kind == "error" {
 				status := ev.ErrorStatus
 				if status == 0 {
@@ -82,12 +97,15 @@ func ReadStreamHead(reader *bufio.Reader, from Protocol) ([]byte, error) {
 				if ev.ErrorStatus != 0 {
 					detail["status"] = ev.ErrorStatus
 				}
-				body, _ := json.Marshal(map[string]any{"error": detail})
 				// Keep explicit business codes and correlation fields instead of
 				// replacing a structured rejection with a generic message.
-				if _, ok := raw["error"].(map[string]any); ok {
-					body, _ = json.Marshal(raw)
+				if _, ok := raw["error"].(map[string]any); !ok {
+					raw = map[string]any{"error": detail}
 				}
+				if len(parser.usageSnapshot) > 0 {
+					raw["usage"] = parser.usageSnapshot
+				}
+				body, _ := json.Marshal(raw)
 				return nil, &StreamHeadError{Status: status, Body: body}
 			}
 			if ev.Kind == "done" || visibleStreamContent(ev) || ev.Kind == "tool_start" && (ev.ToolName != "" || ev.ToolID != "") || ev.Kind == "tool_delta" && ev.Text != "" {
@@ -120,6 +138,10 @@ type EmptyReplyProbe struct {
 
 func NewEmptyReplyProbe(from Protocol) *EmptyReplyProbe {
 	return &EmptyReplyProbe{parser: &bridgeStreamParser{protocol: from, tools: map[string]bool{}, toolIDs: map[string]string{}, toolNames: map[string]string{}, responseArgs: map[string]bool{}, responseReasoning: map[string]bool{}}}
+}
+
+func (p *EmptyReplyProbe) Usage() Usage {
+	return decodeUsage(p.parser.usageSnapshot, p.parser.protocol == Anthropic)
 }
 func (p *EmptyReplyProbe) Observe(data []byte) {
 	reasoning := false

@@ -12,6 +12,7 @@ import (
 
 	"work2api/internal/identity"
 	"work2api/internal/jsonutil"
+	"work2api/internal/streamwatch"
 )
 
 type bridgeStreamTool struct {
@@ -107,6 +108,7 @@ func (e *bridgeStreamEmitter) emitFragment(delta chatFragment, tool *bridgeStrea
 }
 
 type bridgeStreamEmitter struct {
+	kept               streamwatch.ReplyBudget
 	fragment           *chatFrameWriter
 	responseFragment   *responseFrameWriter
 	reasoningNative    map[string]any
@@ -158,6 +160,18 @@ func newBridgeStreamEmitter(writer io.Writer, response http.ResponseWriter, targ
 }
 
 func (emitter *bridgeStreamEmitter) Emit(event bridgeStreamEvent) error {
+	if emitter.target == Responses {
+		if err := emitter.kept.Keep(len(event.Text), len(event.Signature)+len(event.Encrypted), 0); err != nil {
+			return err
+		}
+	}
+	if event.Kind == "tool_start" || event.Kind == "tool_delta" {
+		if emitter.tools[event.ToolKey] == nil {
+			if err := emitter.kept.Keep(0, len(event.ToolKey)+len(event.ToolName)+len(event.ToolID), 1); err != nil {
+				return err
+			}
+		}
+	}
 	if event.ResponseID != "" && emitter.id == "" {
 		emitter.id = event.ResponseID
 	}
@@ -266,6 +280,11 @@ func (emitter *bridgeStreamEmitter) Emit(event bridgeStreamEvent) error {
 		return emitter.emitPendingToolArguments(tool)
 	case "tool_delta":
 		tool := emitter.tool(event.ToolKey)
+		if emitter.target != Responses && !tool.Started && event.ToolName == "" {
+			if err := emitter.kept.Keep(len(event.Text), 0, 0); err != nil {
+				return err
+			}
+		}
 		if event.ToolID != "" {
 			tool.ID = event.ToolID
 		}
@@ -439,6 +458,9 @@ func (emitter *bridgeStreamEmitter) emitText(delta string) error {
 		})
 	case Responses:
 		if !emitter.textOpen {
+			if err := emitter.kept.Keep(0, 0, 1); err != nil {
+				return err
+			}
 			emitter.textOpen = true
 			emitter.textItemID = identity.RandomID("msg", 12)
 			emitter.textOutput = emitter.nextOutput
@@ -525,6 +547,9 @@ func (emitter *bridgeStreamEmitter) startReasoning() error {
 			"content_block": map[string]any{"type": "thinking", "thinking": "", "signature": ""},
 		})
 	case Responses:
+		if err := emitter.kept.Keep(0, 0, 1); err != nil {
+			return err
+		}
 		emitter.reasoningItemID = identity.RandomID("rs", 12)
 		emitter.reasoningOutput = emitter.nextOutput
 		emitter.nextOutput++

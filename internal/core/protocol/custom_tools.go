@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 
 	"work2api/internal/identity"
 	"work2api/internal/jsonutil"
+	"work2api/internal/streamwatch"
 )
 
 // PrepareCustomTools preserves Responses free-text tools across function-only
@@ -18,7 +20,6 @@ import (
 func PrepareCustomTools(body map[string]any) (map[string]any, map[string]bool, error) {
 	names := map[string]bool{}
 	functions := map[string]bool{}
-	needs := false
 	for _, raw := range jsonutil.SliceAt(body, "tools") {
 		tool, _ := raw.(map[string]any)
 		if jsonutil.StringAt(tool, "type") == "function" {
@@ -37,47 +38,48 @@ func PrepareCustomTools(body map[string]any) (map[string]any, map[string]bool, e
 			return nil, nil, fmt.Errorf("custom 与 function 工具名称不得冲突: %s", name)
 		}
 	}
-	for _, raw := range jsonutil.SliceAt(body, "input") {
+	input := jsonutil.SliceAt(body, "input")
+	var rewritten []any
+	for i, raw := range input {
 		item, _ := raw.(map[string]any)
-		if jsonutil.StringAt(item, "type") == "custom_tool_call" {
-			needs = true
-			if name := jsonutil.StringAt(item, "name"); name != "" {
-				if !functions[name] {
-					names[name] = true
-				}
-			} else {
-				return nil, nil, fmt.Errorf("custom_tool_call 必须指定 name")
-			}
+		kind, _ := item["type"].(string)
+		if kind != "custom_tool_call" && kind != "custom_tool_call_output" {
+			continue
 		}
-		needs = needs || jsonutil.StringAt(item, "type") == "custom_tool_call_output"
+		if rewritten == nil {
+			rewritten = append([]any(nil), input...)
+		}
+		next := copyCustomMap(item)
+		rewritten[i] = next
+		if kind == "custom_tool_call_output" {
+			next["type"] = "function_call_output"
+			continue
+		}
+		name := jsonutil.StringAt(item, "name")
+		if name == "" {
+			return nil, nil, fmt.Errorf("custom_tool_call 必须指定 name")
+		}
+		if !functions[name] {
+			names[name] = true
+		}
+		text, ok := item["input"].(string)
+		if !ok {
+			return nil, nil, fmt.Errorf("custom_tool_call.input 必须为字符串")
+		}
+		args, _ := json.Marshal(map[string]any{"input": text})
+		next["type"], next["arguments"] = "function_call", string(args)
+		delete(next, "input")
 	}
-	if len(names) == 0 && !needs {
+	if len(names) == 0 && rewritten == nil {
 		return body, nil, nil
 	}
-	// Copy only rewritten maps; do not serialize large conversation histories.
 	out := copyCustomMap(body)
-	for _, key := range []string{"tools", "input"} {
-		if items, ok := body[key].([]any); ok {
-			var cloned []any
-			for i, raw := range items {
-				item, ok := raw.(map[string]any)
-				kind := jsonutil.StringAt(item, "type")
-				if ok && (key == "tools" && kind == "custom" || key == "input" && (kind == "custom_tool_call" || kind == "custom_tool_call_output")) {
-					if cloned == nil {
-						cloned = append([]any(nil), items...)
-					}
-					cloned[i] = copyCustomMap(item)
-				}
-			}
-			if cloned != nil {
-				out[key] = cloned
-			}
-		}
+	if rewritten != nil {
+		out["input"] = rewritten
 	}
-	if choice, ok := body["tool_choice"].(map[string]any); ok && jsonutil.StringAt(choice, "type") == "custom" {
-		out["tool_choice"] = copyCustomMap(choice)
-	}
-	for _, raw := range jsonutil.SliceAt(out, "tools") {
+	tools := jsonutil.SliceAt(body, "tools")
+	var cloned []any
+	for i, raw := range tools {
 		tool, _ := raw.(map[string]any)
 		name := jsonutil.StringAt(tool, "name")
 		if jsonutil.StringAt(tool, "type") != "custom" {
@@ -86,6 +88,12 @@ func PrepareCustomTools(body map[string]any) (map[string]any, map[string]bool, e
 			}
 			continue
 		}
+		if cloned == nil {
+			cloned = append([]any(nil), tools...)
+			out["tools"] = cloned
+		}
+		tool = copyCustomMap(tool)
+		cloned[i] = tool
 		description := jsonutil.StringAt(tool, "description") + "\nPass the complete raw tool input as the input string, unchanged."
 		if format := jsonutil.MapAt(tool, "format"); jsonutil.StringAt(format, "type") == "grammar" {
 			description += "\nThe input must follow this " + jsonutil.StringAt(format, "syntax") + " grammar:\n" + jsonutil.StringAt(format, "definition")
@@ -96,23 +104,10 @@ func PrepareCustomTools(body map[string]any) (map[string]any, map[string]bool, e
 		tool["strict"] = true
 		tool["parameters"] = map[string]any{"type": "object", "properties": map[string]any{"input": map[string]any{"type": "string"}}, "required": []any{"input"}, "additionalProperties": false}
 	}
-	for _, raw := range jsonutil.SliceAt(out, "input") {
-		item, _ := raw.(map[string]any)
-		switch jsonutil.StringAt(item, "type") {
-		case "custom_tool_call":
-			input, ok := item["input"].(string)
-			if !ok {
-				return nil, nil, fmt.Errorf("custom_tool_call.input 必须为字符串")
-			}
-			args, _ := json.Marshal(map[string]any{"input": input})
-			item["type"], item["arguments"] = "function_call", string(args)
-			delete(item, "input")
-		case "custom_tool_call_output":
-			item["type"] = "function_call_output"
-		}
-	}
-	if choice := jsonutil.MapAt(out, "tool_choice"); jsonutil.StringAt(choice, "type") == "custom" {
+	if choice := jsonutil.MapAt(body, "tool_choice"); jsonutil.StringAt(choice, "type") == "custom" {
+		choice = copyCustomMap(choice)
 		choice["type"] = "function"
+		out["tool_choice"] = choice
 	}
 	return out, names, nil
 }
@@ -129,6 +124,7 @@ func copyCustomMap(input map[string]any) map[string]any {
 // released only after the complete JSON wrapper validates, so malformed model
 // output can never become an executable free-text tool call.
 type CustomToolWriter struct {
+	kept streamwatch.ReplyBudget
 	http.ResponseWriter
 	names          map[string]bool
 	namespaces     map[string]NamespaceName
@@ -292,7 +288,11 @@ func (w *CustomToolWriter) fail(err error) error {
 		response["object"], response["parallel_tool_calls"] = "response", true
 		response["tool_choice"], response["tools"] = "auto", []any{}
 		response["status"], response["output"] = "failed", []any{}
-		response["error"] = map[string]any{"code": "invalid_tool_arguments", "message": err.Error()}
+		code := "invalid_tool_arguments"
+		if errors.Is(err, streamwatch.ErrResponseTooLarge) {
+			code = "response_too_large"
+		}
+		response["error"] = map[string]any{"code": code, "message": err.Error()}
 		data, _ := json.Marshal(map[string]any{"type": "response.failed", "sequence_number": w.sequence, "response": response})
 		w.sequence++
 		w.commit()
@@ -321,11 +321,12 @@ func (w *CustomToolWriter) restoreItem(item map[string]any, added bool) error {
 		return nil
 	}
 	name := jsonutil.StringAt(item, "name")
-	defer func() {
-		if original, ok := w.namespaces[name]; ok {
-			item["name"], item["namespace"] = original.Name, original.Namespace
+	if original, ok := w.namespaces[name]; ok {
+		if err := w.kept.Keep(0, len(original.Name)+len(original.Namespace), 0); err != nil {
+			return err
 		}
-	}()
+		item["name"], item["namespace"] = original.Name, original.Namespace
+	}
 	if !w.names[name] {
 		return nil
 	}
@@ -343,6 +344,9 @@ func (w *CustomToolWriter) restoreItem(item map[string]any, added bool) error {
 	return nil
 }
 func (w *CustomToolWriter) restoreOutput(response map[string]any) error {
+	if len(jsonutil.SliceAt(response, "output")) > streamwatch.MaxReplyItems {
+		return streamwatch.ErrReplyLimit
+	}
 	for _, raw := range jsonutil.SliceAt(response, "output") {
 		item, _ := raw.(map[string]any)
 		if err := w.restoreItem(item, false); err != nil {
@@ -381,6 +385,11 @@ func (w *CustomToolWriter) restoreEvent(event map[string]any) ([]map[string]any,
 		added := event["type"] == "response.output_item.added"
 		if custom {
 			id = jsonutil.StringAt(item, "id")
+			if !w.items[id] {
+				if err := w.kept.Keep(0, len(id), 1); err != nil {
+					return nil, err
+				}
+			}
 			w.items[id] = true
 			if err := w.restoreItem(item, added); err != nil {
 				return nil, err

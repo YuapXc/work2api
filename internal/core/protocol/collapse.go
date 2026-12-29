@@ -79,7 +79,15 @@ func collapseStream(ctx context.Context, reader io.Reader, protocol, target Prot
 	streamErr := error(nil)
 	readErr := readSSE(streamwatch.BufferedReader(ctx, reader, 0), func(eventName, data string) error {
 		events, err := parser.Parse(eventName, data)
-		if err != nil {
+		if err != nil || max(len(outputSlots.slots), len(outputSlots.indexes), outputSlots.partCount) > streamwatch.MaxReplyItems {
+			for _, event := range events {
+				if event.Usage != nil {
+					acc.apply(event)
+				}
+			}
+			if err == nil {
+				err = streamwatch.ErrReplyLimit
+			}
 			streamErr = err
 			return errStreamUpstreamFailure
 		}
@@ -314,6 +322,7 @@ type responseOutputPart struct {
 	text strings.Builder
 }
 type responseOutputSlots struct {
+	partCount int
 	slots     []*responseOutputSlot
 	ids       map[string]*responseOutputSlot
 	indexes   map[int]*responseOutputSlot
@@ -407,6 +416,7 @@ func (o *responseOutputSlots) observe(kind string, event map[string]any) {
 		}
 		part := slot.parts[int(n)]
 		if part == nil {
+			o.partCount++
 			part = &responseOutputPart{kind: partKind}
 			slot.parts[int(n)] = part
 		}

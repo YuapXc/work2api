@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"work2api/internal/core/protocol"
+	"work2api/internal/streamwatch"
 )
 
 type BusinessFault struct{ Code, Message string }
@@ -199,6 +200,7 @@ type streamedTool struct {
 // completionState validates before terminal events reach protocol adapters.
 // Normal argument fragments remain untouched; only the complete JSON is checked.
 type completionState struct {
+	kept           streamwatch.ReplyBudget
 	argumentsGuard protocol.ToolArgumentGuard
 	toolIndexes    protocol.ToolCallIndexes
 	seen, content  bool
@@ -317,6 +319,9 @@ func (s *completionState) observe(chunk map[string]any) error {
 					args, ok := v.(string)
 					if !ok {
 						return invalidStream("上游工具参数增量不是字符串")
+					}
+					if err := s.kept.Keep(len(args), 0, 0); err != nil {
+						return err
 					}
 					t.args.WriteString(args)
 				}

@@ -1005,6 +1005,27 @@ func TestServeRejectionBoundaries(t *testing.T) {
 
 // These fixtures exercise the native event boundary without an account or an
 // upstream request. EOF must not turn a partial reply into a successful one.
+func TestReasoningSnapshotsOnlyAppendMatchingSuffix(t *testing.T) {
+	var input strings.Builder
+	for _, part := range []struct{ event, text string }{{"output", "先"}, {"output", "想"}, {"extra_info", "无关的快照"}, {"extra_info", "先想"}, {"extra_info", "先想再答"}, {"extra_info", "先想再答。"}} {
+		fmt.Fprintf(&input, "event: %s\ndata: {\"reasoning_content\":%q}\n\n", part.event, part.text)
+	}
+	input.WriteString("event: output\ndata: {\"response\":\"OK\"}\n\nevent: done\ndata: {}\n\n")
+	events := newEvents(strings.NewReader(input.String()))
+	first, err := events.next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stream bytes.Buffer
+	if err := normalizeStream(&stream, events, first, "test", nil); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := protocol.CollapseStream(&stream, protocol.Chat, "test")
+	if err != nil || !strings.Contains(string(reply), "先想再答。") || strings.Contains(string(reply), "无关") {
+		t.Fatal(string(reply), err)
+	}
+}
+
 func TestNativeStreamCompletion(t *testing.T) {
 	for _, target := range []protocol.Protocol{protocol.Chat, protocol.Anthropic, protocol.Responses} {
 		t.Run(string(target), func(t *testing.T) {

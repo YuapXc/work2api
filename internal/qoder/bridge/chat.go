@@ -156,7 +156,7 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 
 		callCtx = withQueueHeartbeat(callCtx, func() { send(": queued\n\n") })
 
-		var toolCallBuf []interface{}
+		toolFragments := 0
 		var totalInputTokens, totalOutputTokens int
 		streamFull := provider.NewLogCapture(ctx)
 		streamReasoning := provider.NewLogCapture(ctx)
@@ -181,7 +181,7 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 			}
 			if d.ToolCalls != nil {
 				delta["tool_calls"] = d.ToolCalls
-				toolCallBuf = append(toolCallBuf, d.ToolCalls...)
+				toolFragments += len(d.ToolCalls)
 			}
 			data, err := json.Marshal(chunk)
 			if err != nil {
@@ -209,7 +209,7 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 			return result, err
 		}
 		finishReason := "stop"
-		if len(toolCallBuf) > 0 {
+		if toolFragments > 0 {
 			finishReason = "tool_calls"
 		}
 		finishReason = result.completionReason(finishReason)
@@ -223,12 +223,12 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 		}
 		data, _ := json.Marshal(done)
 		send("data: " + string(data) + "\n\ndata: [DONE]\n\n")
-		logger.Info("[Chat][%s] stream 完成 finish=%s tool_calls=%d 耗时=%dms", reqID, finishReason, len(toolCallBuf), time.Since(startTime).Milliseconds())
+		logger.Info("[Chat][%s] stream 完成 finish=%s tool_calls=%d 耗时=%dms", reqID, finishReason, toolFragments, time.Since(startTime).Milliseconds())
 		return result, writeErr
 	} else {
 		var full strings.Builder
 		var reasoning strings.Builder
-		var toolCallBuf []interface{}
+		var merged toolFragments
 		var totalInputTokens, totalOutputTokens int
 		err := b.CallQoderWithOpts(ctx, InferAgent(model), messages, model, tools, requestCallOpts(req), func(d Delta) {
 			result.updateUsage(d, &totalInputTokens, &totalOutputTokens)
@@ -239,7 +239,7 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 				full.WriteString(d.Content)
 			}
 			if d.ToolCalls != nil {
-				toolCallBuf = append(toolCallBuf, d.ToolCalls...)
+				merged.add(d.ToolCalls)
 			}
 		})
 		result.InputTokens = totalInputTokens
@@ -256,21 +256,9 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 		if reasoning.Len() > 0 {
 			msg["reasoning_content"] = reasoning.String()
 		}
-		if len(toolCallBuf) > 0 {
+		if len(merged.calls) > 0 {
 			finishReason = "tool_calls"
-			// Merge streamed tool-call fragments (all index 0, id+name on the
-			// first chunk, arguments split across the rest) into whole calls.
-			// Upstream qoder2api emits them raw here, which yields a fragmented
-			// tool_calls array that OpenAI clients cannot parse — deviation from
-			// verbatim to fix a real correctness bug (mirrors the claude path).
-			merged := map[int]map[string]interface{}{}
-			MergeToolCallChunks(merged, toolCallBuf)
-			calls := SortedToolCalls(merged)
-			out := make([]interface{}, len(calls))
-			for i, c := range calls {
-				out[i] = c
-			}
-			msg["tool_calls"] = out
+			msg["tool_calls"] = SortedToolCalls(merged.calls)
 			if full.Len() == 0 {
 				msg["content"] = nil
 			}
@@ -283,7 +271,7 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 			},
 			"usage": result.Usage,
 		}
-		logger.Info("[Chat][%s] 完成 finish=%s content_len=%d tool_calls=%d 耗时=%dms", reqID, finishReason, full.Len(), len(toolCallBuf), time.Since(startTime).Milliseconds())
+		logger.Info("[Chat][%s] 完成 finish=%s content_len=%d tool_calls=%d 耗时=%dms", reqID, finishReason, full.Len(), len(merged.calls), time.Since(startTime).Milliseconds())
 		WriteJSON(w, resp)
 		return result, nil
 	}

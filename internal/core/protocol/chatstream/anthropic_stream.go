@@ -169,8 +169,13 @@ func (c *AnthropicStreamConverter) GetNonstreamResponse() map[string]any {
 	return resp
 }
 
+func (c *AnthropicStreamConverter) Err() error { return c.toolIndexes.Err() }
+
 func (c *AnthropicStreamConverter) processChunk(chunk map[string]any) string {
 	c.toolIndexes.NormalizeChunk(chunk)
+	if c.Err() != nil {
+		return ""
+	}
 	var events strings.Builder
 
 	if m, ok := chunk["model"].(string); ok && m != "" {

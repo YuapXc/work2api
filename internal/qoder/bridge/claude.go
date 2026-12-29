@@ -131,9 +131,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 			writeSse("ping", map[string]interface{}{"type": "ping"})
 		}
 
-		// toolCallMerged: key=index, value=merged tool call
-		toolCallMerged := map[int]map[string]interface{}{}
-		var toolIndexes protocol.ToolCallIndexes
+		var merged toolFragments
 		contentBlockIndex := 0
 		streamContentLen := 0
 		var totalInputTokens, totalOutputTokens int
@@ -185,7 +183,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 				})
 			}
 			if d.ToolCalls != nil {
-				MergeToolCallChunks(toolCallMerged, d.ToolCalls, &toolIndexes)
+				merged.add(d.ToolCalls)
 			}
 		})
 		result.InputTokens = totalInputTokens
@@ -216,7 +214,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 		writeSse("content_block_stop", map[string]interface{}{"type": "content_block_stop", "index": contentBlockIndex})
 
 		// If there were tool calls, emit them as tool_use blocks
-		mergedTools := SortedToolCalls(toolCallMerged)
+		mergedTools := SortedToolCalls(merged.calls)
 		for i, tcMap := range mergedTools {
 			blockIdx := contentBlockIndex + 1 + i
 			fn, _ := tcMap["function"].(map[string]interface{})
@@ -261,8 +259,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 	} else {
 		var full strings.Builder
 		var reasoningBuf strings.Builder
-		toolCallMerged := map[int]map[string]interface{}{}
-		var toolIndexes protocol.ToolCallIndexes
+		var merged toolFragments
 		var totalInputTokens, totalOutputTokens int
 		err := b.CallQoderWithOpts(ctx, "claude", messages, model, tools, opts, func(d Delta) {
 			if d.Err != nil {
@@ -276,7 +273,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 				full.WriteString(d.Content)
 			}
 			if d.ToolCalls != nil {
-				MergeToolCallChunks(toolCallMerged, d.ToolCalls, &toolIndexes)
+				merged.add(d.ToolCalls)
 			}
 		})
 		result.InputTokens = totalInputTokens
@@ -296,7 +293,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 		if full.Len() > 0 {
 			content = append(content, map[string]interface{}{"type": "text", "text": full.String()})
 		}
-		for _, tcMap := range SortedToolCalls(toolCallMerged) {
+		for _, tcMap := range SortedToolCalls(merged.calls) {
 			if tcMap == nil {
 				continue
 			}
@@ -318,7 +315,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 		}
 
 		stopReason := "end_turn"
-		if len(toolCallMerged) > 0 {
+		if len(merged.calls) > 0 {
 			stopReason = "tool_use"
 		}
 
@@ -328,7 +325,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 			"content": content,
 			"usage":   result.anthropicUsage(),
 		}
-		logger.Info("[Claude][%s] 完成 stop=%s content_len=%d tool_calls=%d 耗时=%dms", reqID, stopReason, full.Len(), len(toolCallMerged), time.Since(startTime).Milliseconds())
+		logger.Info("[Claude][%s] 完成 stop=%s content_len=%d tool_calls=%d 耗时=%dms", reqID, stopReason, full.Len(), len(merged.calls), time.Since(startTime).Milliseconds())
 		WriteJSON(w, resp)
 		return result, nil
 	}
@@ -409,6 +406,20 @@ func WriteClaudeErr(w http.ResponseWriter, err error) {
 	w.Write(body)
 }
 
+type toolFragments struct {
+	calls map[int]map[string]any
+	args  map[int]*strings.Builder
+}
+
+// deltaDispatcher has already assigned stable, distinct indices.
+func (f *toolFragments) add(chunks []any) {
+	if f.calls == nil {
+		f.calls = map[int]map[string]any{}
+		f.args = map[int]*strings.Builder{}
+	}
+	mergeToolFragments(f.calls, chunks, f.args)
+}
+
 // MergeToolCallChunks 将流式 tool_call 增量 chunk 按 index 合并。
 func MergeToolCallChunks(merged map[int]map[string]interface{}, chunks []interface{}, trackers ...*protocol.ToolCallIndexes) {
 	var local protocol.ToolCallIndexes
@@ -451,6 +462,10 @@ func MergeToolCallChunks(merged map[int]map[string]interface{}, chunks []interfa
 		}
 	}
 	tracker.NormalizeTools(0, chunks)
+	mergeToolFragments(merged, chunks, nil)
+}
+
+func mergeToolFragments(merged map[int]map[string]any, chunks []any, builders map[int]*strings.Builder) {
 	for _, chunk := range chunks {
 		tc, ok := chunk.(map[string]interface{})
 		if !ok {
@@ -495,8 +510,18 @@ func MergeToolCallChunks(merged map[int]map[string]interface{}, chunks []interfa
 				existingFn["name"] = name
 			}
 			if args, ok := fn["arguments"].(string); ok {
-				prev, _ := existingFn["arguments"].(string)
-				existingFn["arguments"] = prev + args
+				if builders == nil {
+					prev, _ := existingFn["arguments"].(string)
+					existingFn["arguments"] = prev + args
+					continue
+				}
+				b := builders[idx]
+				if b == nil {
+					b = &strings.Builder{}
+					builders[idx] = b
+				}
+				b.WriteString(args)
+				existingFn["arguments"] = b.String()
 			}
 		}
 	}

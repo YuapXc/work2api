@@ -9,7 +9,34 @@ import (
 	"testing"
 
 	"work2api/internal/core/provider"
+	"work2api/internal/streamwatch"
 )
+
+func TestResponsesLimitDoesNotReplayOutputInFailure(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		c := NewResponsesStreamConverter("model")
+		if err := c.kept.Keep(streamwatch.MaxReplyText-2, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+		c.FeedChunk(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": "ok"}}}})
+		if native {
+			c.FeedNativeMessagesEvent(map[string]any{"type": "content_block_start", "index": 1, "content_block": map[string]any{"type": "thinking", "thinking": "overflow"}})
+		} else {
+			c.FeedChunk(map[string]any{"usage": map[string]any{"prompt_tokens": 7}, "choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{map[string]any{"index": 1, "function": map[string]any{"arguments": "{}", "name": "call"}}}}}}})
+			if c.Usage()["prompt_tokens"] == nil {
+				t.Fatal("lost usage")
+			}
+		}
+		err := c.FinishEvents(func(map[string]any) error { t.Fatal("completed a rejected reply"); return nil })
+		if !errors.Is(err, streamwatch.ErrResponseTooLarge) || c.TextContent() != "ok" {
+			t.Fatal(native, err)
+		}
+		failed := c.Fail("size", 502)
+		if !strings.Contains(failed, `"type":"response.failed"`) || !strings.Contains(failed, `"output":[]`) || strings.Contains(failed, "overflow") {
+			t.Fatal(failed)
+		}
+	}
+}
 
 func TestMessagesStreamingCaptureDoesNotTruncateWireOrNonstream(t *testing.T) {
 	text := strings.Repeat("正文", 20)

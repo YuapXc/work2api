@@ -381,6 +381,9 @@ func streamSSE(resp *http.Response, yield LineFunc, body *PreparedStreamBody) er
 			return err
 		}
 		remapped := state.toolIndexes.NormalizeChunk(chunk)
+		if err := state.toolIndexes.Err(); err != nil {
+			return err
+		}
 		renamed := echoChanged || restore.restore(chunk) || remapped || tidied || changed
 		if usage, ok := chunk["usage"].(map[string]any); ok {
 			if normalized := tokenusage.ChatUsage(usage); normalized != nil {
@@ -511,6 +514,9 @@ func CollectStream(fallbackModel string, produce func(yield LineFunc) error) (ma
 			return invalidStream("上游返回了无效 SSE 数据")
 		}
 		state.toolIndexes.NormalizeChunk(chunk)
+		if err := state.toolIndexes.Err(); err != nil {
+			return err
+		}
 		if err := state.observe(chunk); err != nil {
 			return err
 		}

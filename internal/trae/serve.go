@@ -2,7 +2,9 @@ package trae
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -704,6 +706,9 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 	emit := func(delta map[string]any, finish any, usage map[string]any) error {
 		if calls, ok := delta["tool_calls"].([]any); ok {
 			toolIndexes.NormalizeTools(0, calls)
+			if err := toolIndexes.Err(); err != nil {
+				return err
+			}
 		}
 		chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}}
 		if usage != nil {
@@ -716,7 +721,12 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 		_, err = fmt.Fprintf(w, "data: %s\n\n", raw)
 		return err
 	}
-	var reasoning strings.Builder
+	reasoning := sha256.New()
+	reasoningBytes := 0
+	remember := func(delta string) {
+		reasoning.Write([]byte(delta))
+		reasoningBytes += len(delta)
+	}
 	if initialUsage != nil {
 		if err := emit(map[string]any{}, nil, initialUsage); err != nil {
 			return err
@@ -765,7 +775,7 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 			}
 			if e.Reasoning != "" {
 				delta["reasoning_content"] = e.Reasoning
-				reasoning.WriteString(e.Reasoning)
+				remember(e.Reasoning)
 			}
 			if len(e.ToolCalls) > 0 && string(e.ToolCalls) != "null" {
 				var tools any
@@ -804,13 +814,17 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 			}
 		case "extra_info":
 			// extra_info is an accumulated snapshot, not a second reasoning delta.
-			if full, ok := e.Usage["reasoning_content"].(string); ok && strings.HasPrefix(full, reasoning.String()) {
-				suffix := strings.TrimPrefix(full, reasoning.String())
+			if full, ok := e.Usage["reasoning_content"].(string); ok && len(full) > reasoningBytes {
+				prefix := sha256.Sum256([]byte(full[:reasoningBytes]))
+				if !bytes.Equal(prefix[:], reasoning.Sum(nil)) {
+					break
+				}
+				suffix := full[reasoningBytes:]
 				if suffix != "" {
 					if err := emit(map[string]any{"reasoning_content": suffix}, nil, nil); err != nil {
 						return err
 					}
-					reasoning.WriteString(suffix)
+					remember(suffix)
 				}
 			}
 		case "token_usage":

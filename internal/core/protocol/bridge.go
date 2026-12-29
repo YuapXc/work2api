@@ -112,13 +112,17 @@ type Usage struct {
 	ReasoningKnown     bool
 }
 
+func (u Usage) Consumed() bool {
+	return u.consumed || u.Total > 0 || u.Input > 0 || u.Output > 0 || u.Cached > 0 || u.CacheCreation > 0 || u.Reasoning > 0
+}
+
 func (u Usage) ApplyTo(report *provider.UsageReport, known bool) {
 	report.InputTokens, report.OutputTokens = u.Input, u.Output
 	report.FinishReason = u.FinishReason
 	report.InvalidTokens = u.InvalidTokens
 	known = known && !u.InvalidTokens && u.InputKnown && u.OutputKnown
 	report.TokensKnown = &known
-	report.NoRouteReplay = report.NoRouteReplay || u.consumed || u.Total > 0
+	report.NoRouteReplay = report.NoRouteReplay || u.Consumed()
 	if u.CachedKnown {
 		report.CachedTokens = new(u.Cached)
 	}

@@ -166,15 +166,48 @@ func (p *TextToolParser) Feed(text string, final bool) ([]TextToolPart, error) {
 	return parts, nil
 }
 
+// Only retry invalid JSON. Model-written file contents can include literal
+// line breaks and tabs inside a string, including stringified arguments.
+func escapeToolControls(raw []byte) []byte {
+	var out []byte
+	quoted, escaped, start := false, false, 0
+	for i, c := range raw {
+		switch {
+		case escaped:
+			escaped = false
+		case quoted && c == '\\':
+			escaped = true
+		case c == '"':
+			quoted = !quoted
+		case quoted && (c == '\r' || c == '\n' || c == '\t'):
+			if out == nil {
+				out = make([]byte, 0, len(raw)+16)
+			}
+			out = append(out, raw[start:i]...)
+			out = append(out, '\\', [14]byte{'\r': 'r', '\n': 'n', '\t': 't'}[c])
+			start = i + 1
+		}
+	}
+	if out == nil {
+		return nil
+	}
+	return append(out, raw[start:]...)
+}
+
 func (p *TextToolParser) calls(raw []byte) ([]any, error) {
 	fail := func() ([]any, error) { return nil, errors.New("model tool call written as text cannot be read") }
 	var doc map[string]json.RawMessage
 	if json.Unmarshal(raw, &doc) != nil {
-		return fail()
+		if fixed := escapeToolControls(raw); fixed == nil || json.Unmarshal(fixed, &doc) != nil {
+			return fail()
+		}
 	}
 	var list []json.RawMessage
 	if json.Unmarshal(doc["tool_calls"], &list) != nil || len(list) == 0 {
 		return nil, nil
+	}
+	if len(list) > streamwatch.MaxReplyItems-p.next {
+		return nil, streamwatch.ErrReplyLimit
 	}
 	calls := make([]any, 0, len(list))
 	for _, entry := range list {
@@ -199,10 +232,15 @@ func (p *TextToolParser) calls(raw []byte) ([]any, error) {
 			if json.Unmarshal(args, &value) != nil {
 				return fail()
 			}
-			args = []byte(value)
+			args = bytes.TrimSpace([]byte(value))
+			if !json.Valid(args) {
+				args = escapeToolControls(args)
+				if !json.Valid(args) {
+					return fail()
+				}
+			}
 		}
-		var object map[string]json.RawMessage
-		if strings.TrimSpace(fn.Name) == "" || json.Unmarshal(args, &object) != nil || object == nil {
+		if strings.TrimSpace(fn.Name) == "" || len(args) == 0 || args[0] != '{' {
 			return fail()
 		}
 		if p.prefix == "" {
