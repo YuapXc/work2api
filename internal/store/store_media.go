@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"time"
+
+	"work2api/internal/core/provider"
 )
 
 type MediaTask struct {
@@ -17,6 +19,22 @@ type MediaTask struct {
 	CheckError                                                              string
 }
 
+func mediaObservation(values map[string]any) map[string]any {
+	if values == nil {
+		return nil
+	}
+	out := make(map[string]any, len(values))
+	for k, value := range values {
+		switch v := value.(type) {
+		case string:
+			out[k] = provider.ObservationLabel(v)
+		case bool, int, int64, float64, json.Number:
+			out[k] = v
+		}
+	}
+	return out
+}
+
 func (d *DB) CreateMediaTask(t MediaTask, appName string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -26,8 +44,8 @@ func (d *DB) CreateMediaTask(t MediaTask, appName string) error {
 	}
 	defer tx.Rollback()
 	now := float64(time.Now().UnixNano()) / 1e9
-	diag, _ := json.Marshal(map[string]any{"media_task_id": t.ID, "finish_reason": "submitting", "media": t.Metadata})
-	res, err := tx.Exec(`INSERT INTO usage_logs(ts,model,protocol,account_uid,input_tokens,output_tokens,total_tokens,latency_ms,status,error,input_content,output_content,reasoning_content,app_name,user_id,app_id,tokens_known,diagnostics,content_bytes) VALUES(?,?,?,?,0,0,0,0,'incomplete','','','','',?,?,?,0,?,0)`, now, t.Model, t.Kind, t.AccountUID, appName, nullableID(t.UserID), nullableID(t.AppID), string(diag))
+	diag, _ := json.Marshal(map[string]any{"media_task_id": t.ID, "finish_reason": "submitting", "media": mediaObservation(t.Metadata)})
+	res, err := tx.Exec(`INSERT INTO usage_logs(ts,model,protocol,account_uid,input_tokens,output_tokens,total_tokens,latency_ms,status,error,input_content,output_content,reasoning_content,app_name,user_id,app_id,tokens_known,diagnostics,content_bytes) VALUES(?,?,?,?,0,0,0,0,'incomplete','','','','',?,?,?,0,?,0)`, now, provider.ObservationLabel(t.Model), t.Kind, t.AccountUID, appName, nullableID(t.UserID), nullableID(t.AppID), string(diag))
 	if err != nil {
 		return err
 	}
@@ -99,7 +117,7 @@ func (d *DB) UpdateMediaTask(id, upstreamID, status string, response map[string]
 	details := map[string]any{}
 	_ = json.Unmarshal([]byte(previousDiagnostics), &details)
 	details["media_task_id"] = id
-	details["finish_reason"] = status
+	details["finish_reason"] = provider.ObservationLabel(status)
 	if usage, ok := response["usage"].(map[string]any); ok {
 		if metadata, ok := details["media"].(map[string]any); ok {
 			for _, key := range []string{"output_video_duration", "output_video_coefficient"} {
@@ -107,10 +125,11 @@ func (d *DB) UpdateMediaTask(id, upstreamID, status string, response map[string]
 					metadata[key] = value
 				}
 			}
+			details["media"] = mediaObservation(metadata)
 		}
 	}
 	diag, _ := json.Marshal(details)
-	_, err = tx.Exec(`UPDATE usage_logs SET status=?,error=?,credits=COALESCE(?,credits),latency_ms=?,diagnostics=? WHERE id=?`, state, message, cost, (now-created)*1000, string(diag), usageID)
+	_, err = tx.Exec(`UPDATE usage_logs SET status=?,error=?,credits=COALESCE(?,credits),latency_ms=?,diagnostics=? WHERE id=?`, state, provider.ObservationError(message), cost, (now-created)*1000, string(diag), usageID)
 	if err != nil {
 		return err
 	}

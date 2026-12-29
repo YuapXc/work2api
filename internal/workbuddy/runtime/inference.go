@@ -179,7 +179,7 @@ func FirstInt(m map[string]any, keys ...string) int {
 
 func UsageReasoningEffort(body map[string]any) string {
 	if e, ok := body["reasoning_effort"].(string); ok && strings.TrimSpace(e) != "" {
-		return strings.ToLower(strings.TrimSpace(e))
+		return strings.ToLower(provider.ObservationLabel(strings.TrimSpace(e)))
 	}
 	if th, ok := body["thinking"].(map[string]any); ok {
 		if th["type"] == "disabled" {

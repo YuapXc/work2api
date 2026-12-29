@@ -574,6 +574,64 @@ func TestRequestLogsGroupRetriesAndEnforceOwnership(t *testing.T) {
 	}
 }
 
+func TestUsageMetadataIsBoundedWithoutChangingAttribution(t *testing.T) {
+	db, err := New(filepath.Join(t.TempDir(), "bounded.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	long := strings.Repeat("测", 10000)
+	d := &UsageDiagnostics{RequestedModel: long, UpstreamFinishReason: long}
+	id, err := db.LogUsageWithID(UsageParams{Model: long, ReasoningEffort: long, Error: long, Diagnostics: d, InputContent: long, AppID: 29, InputTokens: 42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.GetUsage(int(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := row["diagnostics"].(UsageDiagnostics)
+	if d.RequestedModel != long || row["input_content"] != long || row["app_id"] != int64(29) || row["input_tokens"] != int64(42) {
+		t.Fatal("changed source data or attribution")
+	}
+	for _, s := range []string{row["model"].(string), row["reasoning_effort"].(string), got.RequestedModel, got.UpstreamFinishReason} {
+		if len(s) > 512 || !strings.HasSuffix(s, "…") || strings.Contains(s, "�") {
+			t.Fatal(len(s))
+		}
+	}
+	if e := row["error"].(string); len(e) > 8192 || !strings.HasSuffix(e, "…") {
+		t.Fatal(len(e))
+	}
+}
+
+func TestMediaLogLimitsKeepTaskData(t *testing.T) {
+	db, err := New(filepath.Join(t.TempDir(), "media-log.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	long := strings.Repeat("x", 16000)
+	task := MediaTask{ID: "media-1", Provider: "workbuddy", Model: long, Kind: "video", Metadata: map[string]any{"size": long, "seconds": 3}}
+	if err = db.CreateMediaTask(task, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.UpdateMediaTask(task.ID, "up", "failed", map[string]any{"usage": map[string]any{"output_video_duration": long}}, nil, long); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := db.MediaTask(task.ID)
+	if err != nil || saved.Model != long || task.Metadata["size"] != long {
+		t.Fatal("task data changed", err)
+	}
+	row, err := db.GetUsage(int(saved.UsageID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	media := row["diagnostics"].(UsageDiagnostics).Media
+	if len(row["error"].(string)) != 8192 || len(row["model"].(string)) != 512 || len(media["size"].(string)) != 512 || len(media["output_video_duration"].(string)) != 512 || media["seconds"] != float64(3) {
+		t.Fatal("unbounded media metadata")
+	}
+}
+
 func TestUsageTokenDetailsRejectImpossibleCounts(t *testing.T) {
 	db, err := New(filepath.Join(t.TempDir(), "tokens.db"))
 	if err != nil {

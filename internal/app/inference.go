@@ -41,11 +41,13 @@ func (o *Orchestrator) recordUsage(ctx context.Context, params store.UsageParams
 			}
 			if params.Diagnostics != nil {
 				diag := *params.Diagnostics
+				diag.BoundMetadata()
 				diag.RequestedLimits = maps.Clone(diag.RequestedLimits)
 				diag.EffectiveLimits = maps.Clone(diag.EffectiveLimits)
 				diag.Media = jsonutil.CloneMap(diag.Media)
 				params.Diagnostics = &diag
 			}
+			params.BoundMetadata()
 			rows.mu.Lock()
 			rows.pending = append(rows.pending, params)
 			rows.mu.Unlock()

@@ -186,6 +186,26 @@ type UsageTokenDetails struct {
 	CacheCreation *int `json:"cache_creation_tokens,omitempty"`
 }
 
+func (p *UsageParams) BoundMetadata() {
+	p.Model = provider.ObservationLabel(p.Model)
+	p.ReasoningEffort = provider.ObservationLabel(p.ReasoningEffort)
+	p.Error = provider.ObservationError(p.Error)
+}
+
+func (d *UsageDiagnostics) BoundMetadata() {
+	d.UpstreamRoute = provider.ObservationLabel(d.UpstreamRoute)
+	d.UpstreamModel = provider.ObservationLabel(d.UpstreamModel)
+	d.UpstreamFinishReason = provider.ObservationLabel(d.UpstreamFinishReason)
+	d.RequestedModel = provider.ObservationLabel(d.RequestedModel)
+	d.PhysicalModel = provider.ObservationLabel(d.PhysicalModel)
+	d.FinishReason = provider.ObservationLabel(d.FinishReason)
+	d.Compatibility = provider.ObservationLabel(d.Compatibility)
+	d.ErrorKind = provider.ObservationLabel(d.ErrorKind)
+	d.MediaTaskID = provider.ObservationLabel(d.MediaTaskID)
+	d.ImageRecovery = provider.ObservationLabel(d.ImageRecovery)
+	d.BillingDomain = provider.ObservationLabel(d.BillingDomain)
+}
+
 // LogUsage inserts one usage record.
 func (d *DB) LogUsage(p UsageParams) error {
 	_, err := d.LogUsageWithID(p)
@@ -201,6 +221,7 @@ func (d *DB) LogUsageWithID(p UsageParams) (id int64, resultErr error) {
 			d.usageRuntime.writeErrors.Add(1)
 		}
 	}()
+	p.BoundMetadata()
 	if p.Status == "" {
 		p.Status = "ok"
 	}
@@ -251,7 +272,9 @@ func (d *DB) LogUsageWithID(p UsageParams) (id int64, resultErr error) {
 		p.Diagnostics = &diag
 	}
 	if p.Diagnostics != nil {
-		raw, err := json.Marshal(p.Diagnostics)
+		diag := *p.Diagnostics
+		diag.BoundMetadata()
+		raw, err := json.Marshal(&diag)
 		if err != nil {
 			return 0, err
 		}

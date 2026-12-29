@@ -30,6 +30,23 @@ func defaultsFixture(t *testing.T) (*Server, *failingUpstream) {
 	return NewServer(o), up
 }
 
+func TestUsageMetadataLimitsAtGateway(t *testing.T) {
+	s, up := defaultsFixture(t)
+	up.lines = []string{`data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`, "data: [DONE]"}
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "http://127.0.0.1/v1/chat/completions", strings.NewReader(`{"model":"space-bunny","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"`+strings.Repeat("高", 22000)+`"}`))
+	req.RemoteAddr = "127.0.0.1:45678"
+	req.Header.Set("Authorization", "Bearer fixture-key")
+	s.Handler().ServeHTTP(w, req)
+	rows, err := s.o.db.UsageRecent(1, "", "", nil, "", true, 0, "")
+	if w.Code != 200 || up.calls != 1 || err != nil || len(rows) != 1 {
+		t.Fatal(w.Code, up.calls, err)
+	}
+	if effort, _ := rows[0]["reasoning_effort"].(string); effort != strings.Repeat("高", 169)+"…" {
+		t.Fatal(len(effort))
+	}
+}
+
 func TestModelDefaultsScopeAndWindow(t *testing.T) {
 	s, up := defaultsFixture(t)
 	h := s.Handler()

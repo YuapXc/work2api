@@ -5,7 +5,22 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
+
+func ObservationLabel(s string) string { return observationText(s, 512) }
+func ObservationError(s string) string { return observationText(s, 8<<10) }
+
+func observationText(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	end := limit - len("…")
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + "…"
+}
 
 // NativeSessionObserver marks channels that already maintain richer observations
 // and controls. The common observer never overrides their affinity policy.
@@ -72,7 +87,7 @@ func (o *SessionObservations) Begin(channel string, req ServeRequest) func(Usage
 			}
 			delete(o.rows, oldest.ID)
 		}
-		row = &ObservedSession{ID: id, Provider: channel, Model: model, App: req.AppName, UserID: req.Caller.UserID, Source: "sid", Started: now}
+		row = &ObservedSession{ID: id, Provider: channel, Model: ObservationLabel(model), App: ObservationLabel(req.AppName), UserID: req.Caller.UserID, Source: "sid", Started: now}
 		o.rows[id] = row
 	}
 	row.Last = now
