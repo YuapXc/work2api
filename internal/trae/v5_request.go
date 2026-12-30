@@ -40,17 +40,10 @@ func v5Eligible(a *auth.Auth, m upstream.ModelInfo) bool {
 }
 
 func v5Body(a *auth.Auth, info upstream.ModelInfo, body map[string]any, images *[]string) (map[string]any, taskTools, error) {
-	blocks, system, tools := agentPromptParts(body, images)
-	if len(blocks) == 0 {
+	prompt, _, tools := agentPrompt(body, images, true)
+	if prompt == "" {
 		return nil, nil, provider.NewAPIError(400, "当前消息无法转换为 Trae 请求", "invalid_request_error")
 	}
-	if len(tools) > 0 {
-		blocks = append(blocks, v5ToolRule(tools[0]))
-	}
-	if len(system) > 0 {
-		blocks = append(system, blocks...)
-	}
-	prompt := strings.Join(blocks, "\n\n")
 	defaults, err := v5Defaults()
 	if err != nil {
 		return nil, nil, err

@@ -86,11 +86,10 @@ func taskContent(content any, current bool, images *[]string) (string, bool) {
 }
 
 func taskPrompt(body map[string]any) (string, string, taskTools) {
-	blocks, system, tools := agentPromptParts(body, nil)
-	return strings.Join(blocks, "\n\n"), strings.Join(system, "\n\n"), tools
+	return agentPrompt(body, nil, false)
 }
 
-func agentPromptParts(body map[string]any, images *[]string) ([]string, []string, taskTools) {
+func agentPrompt(body map[string]any, images *[]string, v5 bool) (string, string, taskTools) {
 	messages := taskList(body["messages"])
 	end := len(messages)
 	for end > 0 && asBillingMap(messages[end-1])["role"] == "assistant" {
@@ -108,14 +107,14 @@ func agentPromptParts(body map[string]any, images *[]string) ([]string, []string
 	for userFrom > 0 && asBillingMap(messages[userFrom-1])["role"] == "user" {
 		userFrom--
 	}
-	blocks := make([]string, 0, len(messages)+1)
+	blocks := make([]string, 1, 2*len(messages)+1)
 	var system []string
 	names := map[string]string{}
 	for i, item := range messages {
 		m := asBillingMap(item)
 		t, ok := taskContent(m["content"], i >= turn || i >= userFrom && i < userEnd, images)
 		if !ok {
-			return nil, nil, nil
+			return "", "", nil
 		}
 		switch role := text(m["role"]); role {
 		case "system", "developer":
@@ -123,21 +122,20 @@ func agentPromptParts(body map[string]any, images *[]string) ([]string, []string
 				system = append(system, t)
 			}
 		case "user", "":
-			blocks = append(blocks, "User: "+t)
+			blocks = append(blocks, "\n\nUser: ", t)
 		case "assistant":
-			var buf strings.Builder
-			buf.WriteString("Assistant:")
-			if t != "" {
-				buf.WriteString(" " + t)
+			if t == "" {
+				blocks = append(blocks, "\n\nAssistant:")
+			} else {
+				blocks = append(blocks, "\n\nAssistant: ", t)
 			}
 			for _, v := range taskList(m["tool_calls"]) {
 				c := asBillingMap(v)
 				fn := asBillingMap(c["function"])
 				id, name := text(c["id"]), text(fn["name"])
 				names[id] = name
-				fmt.Fprintf(&buf, "\n[Assistant called tool %s (call_id=%s) with arguments: %s]", name, id, taskJSON(fn["arguments"]))
+				blocks = append(blocks, "\n[Assistant called tool "+name+" (call_id="+id+") with arguments: "+taskJSON(fn["arguments"])+"]")
 			}
-			blocks = append(blocks, buf.String())
 		case "tool", "function":
 			id := text(m["tool_call_id"])
 			name := text(m["name"])
@@ -147,15 +145,26 @@ func agentPromptParts(body map[string]any, images *[]string) ([]string, []string
 			if name != "" {
 				name = ", name=" + name
 			}
-			blocks = append(blocks, "Tool result (call_id="+id+name+"):\n"+t)
+			blocks = append(blocks, "\n\nTool result (call_id="+id+name+"):\n", t)
 		default:
-			blocks = append(blocks, role+": "+t)
+			blocks = append(blocks, "\n\n"+role+": ", t)
 		}
 	}
-	if len(blocks) == 0 {
-		return nil, nil, nil
+	if len(blocks) == 1 {
+		return "", "", nil
 	}
-	return blocks, system, agentTools(body)
+	tools := agentTools(body)
+	systemText := strings.Join(system, "\n\n")
+	if v5 {
+		blocks[0] = systemText
+		if len(tools) > 0 {
+			blocks = append(blocks, "\n\n", v5ToolRule(tools[0]))
+		}
+	}
+	if blocks[0] == "" {
+		blocks[1] = strings.TrimPrefix(blocks[1], "\n\n")
+	}
+	return strings.Join(blocks, ""), systemText, tools
 }
 
 func agentTools(body map[string]any) taskTools {
