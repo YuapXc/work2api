@@ -44,6 +44,7 @@ type Account struct {
 	DisabledReason string
 	Alias          string
 	Nickname       string
+	EnterpriseHost string
 
 	CooldownUntil               float64
 	otherCooldown               float64
@@ -70,14 +71,25 @@ func safeProfile(mgr Credential) string {
 	return p
 }
 
+func (a *Account) readDisplayFields() {
+	if a.Mgr == nil {
+		return
+	}
+	summary := a.Mgr.Summary()
+	a.Nickname, _ = summary["nickname"].(string)
+	a.EnterpriseHost, _ = summary["enterprise_host"].(string)
+}
+
 func newAccount(uid string, mgr Credential) *Account {
-	return &Account{
+	a := &Account{
 		UID:      uid,
 		Mgr:      mgr,
 		Provider: "workbuddy",
 		Enabled:  true,
 		Profile:  safeProfile(mgr),
 	}
+	a.readDisplayFields()
+	return a
 }
 
 // Healthy reports whether the account can serve a request now.
@@ -568,11 +580,7 @@ func (p *Pool) addAccount(uid string, mgr Credential, disabled bool) bool {
 				a.Profile = profile
 				a.freeWindows = nil
 			}
-			if s := mgr.Summary(); s != nil {
-				if nick, ok := s["nickname"].(string); ok {
-					a.Nickname = nick
-				}
-			}
+			a.readDisplayFields()
 			return false
 		}
 	}
@@ -648,6 +656,7 @@ func (p *Pool) AllAccounts() []map[string]any {
 			"disabled_reason":   a.DisabledReason,
 			"alias":             a.Alias,
 			"nickname":          a.Nickname,
+			"enterprise_host":   a.EnterpriseHost,
 			"healthy":           a.Healthy(now),
 			"profile":           a.Profile,
 			"provider":          a.Provider,

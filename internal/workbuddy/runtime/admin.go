@@ -45,6 +45,9 @@ func (r *Runtime) AccountsForDisplay() []map[string]any {
 		}
 		if state.Manager != nil && state.Manager == r.Manager(uid) && (state.Identity == "" || state.Identity == currentIdentity) {
 			a["quota_refresh_failed"], a["quota_reauthorize"], a["quota_error_kind"], a["quota_login_expired"] = state.Failed, state.Reauthorize, state.Kind, state.LoginExpired
+			if state.NoPersonalLimit {
+				a["no_personal_limit"] = true
+			}
 			if state.Updated > 0 {
 				a["quota_updated_at"] = state.Updated
 			}

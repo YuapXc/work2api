@@ -195,9 +195,15 @@ func (s *chatSignatureStore) restore(scope string, body map[string]any) (map[str
 	// Match a single cache snapshot. Turn data stays immutable after eviction.
 	restored := map[int]*list.Element{}
 	s.mu.Lock()
-	for _, match := range candidates {
+	seen := make(map[*list.Element]bool)
+	for i := len(candidates) - 1; i >= 0; i-- {
+		match := candidates[i]
 		for _, a := range match.anchors {
 			if e := s.index[scope+"\n"+a]; e != nil {
+				if seen[e] {
+					break
+				}
+				seen[e] = true
 				restored[match.index] = e
 				s.order.MoveToBack(e)
 				break

@@ -308,6 +308,7 @@ function statusTextClass(r: any): string {
 // 渠道返回的 credit_packages 逐资源包展示；未知与无限额度不伪装成零。
 // 弹层 Teleport 到 body——表格容器 overflow-x-auto 会裁剪行内绝对定位。
 interface Pkg {
+  kind?: string
   name: string
   description?: string
   unit?: string
@@ -714,7 +715,10 @@ async function reauthorizeAccount(r: Record<string, any>) {
   addProvider.value = r.provider
   addOpen.value = true
   await onAddProviderChange()
-  if (r.provider === 'workbuddy') oauthChoice.value.site = r.raw.profile === 'intl-cli' ? 'intl-codebuddy' : r.raw.site === 'international' ? 'intl' : 'cn'
+  if (r.provider === 'workbuddy') {
+    if (r.raw.enterprise_host) oauthChoice.value = { site: 'enterprise', domain: r.raw.enterprise_host }
+    else oauthChoice.value.site = r.raw.profile === 'intl-cli' ? 'intl-codebuddy' : r.raw.site === 'international' ? 'intl' : 'cn'
+  }
 }
 
 async function onAddProviderChange() {
@@ -819,6 +823,9 @@ async function beginOAuth() {
 }
 
 watch(addMethod, () => { if (oauthPolling.value) stopPoll() })
+watch(() => oauthChoice.value.site, site => {
+  if (site !== 'enterprise') delete oauthChoice.value.domain
+})
 watch(oauthChoice, () => { if (oauthPolling.value) stopPoll() }, { deep: true })
 
 async function onUpload(e: Event) {
@@ -1011,6 +1018,7 @@ async function saveConfig() {
               <span v-if="row.raw.credits_total != null" class="mono text-faint"> / {{ fmtCredits(row.raw.credits_total) }}</span>
               <span v-if="row.raw.quota_unit && row.raw.quota_unit !== 'credits'" class="ml-1 text-micro text-faint">{{ row.raw.quota_unit }}</span>
             </template>
+            <span v-else-if="row.raw.no_personal_limit" class="text-muted">未设个人限额</span>
             <span v-else-if="row.raw.quota_unlimited" class="text-muted">上游额度不限</span>
  <span v-else-if="row.raw.credits_total != null" class="text-faint">未知 / {{fmtCredits(row.raw.credits_total)}} <span v-if="row.raw.quota_unit">{{row.raw.quota_unit}}</span></span>
  <span v-else-if="row.raw.quota_mixed_units" class="text-muted" title="资源包的计量单位不同，明细按资源包列出">分项额度</span>
@@ -1155,6 +1163,10 @@ async function saveConfig() {
           <label class="mb-1.5 block text-small text-muted">{{ o.label }}</label>
           <WSelect v-model="oauthChoice[o.key]" :options="o.values" :disabled="patSaving" />
         </div>
+        <label v-if="addProvider === 'workbuddy' && oauthChoice.site === 'enterprise'" class="mb-3 block text-small text-muted">
+          企业登录域名
+          <WInput v-model="oauthChoice.domain" class="mt-1.5" placeholder="acme.sso.copilot.tencent.com" />
+        </label>
         <div v-if="oauthUrl" class="rounded-lg border border-line bg-bg/40 p-3 text-small text-muted">
           已在新标签打开授权页，请完成登录后等待自动确认。
           <a :href="oauthUrl" target="_blank" class="ml-1 text-route hover:underline">重新打开</a>
@@ -1196,7 +1208,7 @@ async function saveConfig() {
           v-if="addMethod === 'oauth' && caps(addProvider).includes('oauth')"
           variant="primary"
           :loading="oauthPolling"
-          :disabled="oauthOptionsLoading || oauthOptionsFailed"
+          :disabled="oauthOptionsLoading || oauthOptionsFailed || (addProvider === 'workbuddy' && oauthChoice.site === 'enterprise' && !oauthChoice.domain?.trim())"
           @click="beginOAuth"
         >
           {{ oauthPolling ? '等待授权…' : '开始扫码登录' }}
@@ -1292,7 +1304,7 @@ async function saveConfig() {
             </div>
             <!-- flex-wrap：一行放不下时整段折到下一行，数字串自身不折断 -->
             <div class="mt-1.5 flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-micro text-faint">
-              <span class="mono whitespace-nowrap">{{ p.unlimited ? '上游额度不限' : '剩 ' + (p.remain == null ? '未知' : fmtCredits(p.remain)) + ' / ' + (p.total == null ? '未知' : fmtCredits(p.total)) }}</span>
+              <span v-if="p.kind !== 'enterprise_paygo' || p.total != null" class="mono whitespace-nowrap">{{ p.unlimited ? '上游额度不限' : '剩 ' + (p.remain == null ? '未知' : fmtCredits(p.remain)) + ' / ' + (p.total == null ? '未知' : fmtCredits(p.total)) }}</span>
               <span class="mono whitespace-nowrap">已用 {{ p.used == null ? '未知' : fmtCredits(p.used) }}</span>
               <span v-if="p.unit" class="whitespace-nowrap">{{ p.unit }}</span><span v-if="p.display_only" class="text-faint">仅供参考</span>
               <!-- 临期包：过期时间精确到分钟并标黄，一眼看出紧迫度 -->

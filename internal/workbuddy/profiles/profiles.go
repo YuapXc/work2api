@@ -39,9 +39,9 @@ func ApplyBillingIdentity(headers map[string]string) {
 const (
 	cliVersion            = "2.168.2"
 	workbuddyVersion      = "5.13.1"
-	workbuddyAIVersion    = "5.12.5"
+	workbuddyAIVersion    = "5.13.4"
 	workbuddyCLIVersion   = "2.185.0"
-	workbuddyAICLIVersion = "2.181.0"
+	workbuddyAICLIVersion = "2.185.0"
 	cliUserAgent          = "CLI/" + cliVersion + " CodeBuddy/" + cliVersion
 )
 

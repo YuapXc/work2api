@@ -503,8 +503,8 @@ func TestChatSignaturesRestoreOnlyTheirOwnTurns(t *testing.T) {
 	}
 	for _, messages := range [][]any{{map[string]any{"role": "assistant", "content": "answer", "reasoning": "different thought", "extra_fields": nil}}, {map[string]any{"role": "assistant", "content": "answer"}, map[string]any{"role": "assistant", "content": "answer"}}} {
 		restored, marks := r.chatSignatures.restore(scope, map[string]any{"messages": messages})
-		if len(marks) != len(messages) {
-			t.Fatal("upstream restoration range narrowed")
+		if len(marks) != 1 || marks[len(messages)-1] == nil {
+			t.Fatal("duplicate text must only restore the latest matching turn")
 		}
 		if len(messages) == 1 && restored["messages"].([]any)[0].(map[string]any)["reasoning"] != "different thought" {
 			t.Fatal("client reasoning changed")
@@ -726,14 +726,13 @@ func TestChatSignatureConcurrentReplacement(t *testing.T) {
 	})
 	for range 40 {
 		out, restored := s.restore("scope", body)
-		if len(restored) != 2 || restored[0] != restored[1] {
+		messages := out["messages"].([]any)
+		if len(restored) != 1 || restored[1] == nil || messages[0].(map[string]any)["extra_fields"] != nil {
 			t.Fatal("inconsistent signature snapshot")
 		}
-		for _, raw := range out["messages"].([]any) {
-			m := raw.(map[string]any)
-			if m["reasoning"] != m["extra_fields"].(map[string]any)["signature"] || m["reasoning"] == "first" {
-				t.Fatal("stale or mixed signature")
-			}
+		m := messages[1].(map[string]any)
+		if m["reasoning"] != m["extra_fields"].(map[string]any)["signature"] || m["reasoning"] == "first" {
+			t.Fatal("stale or mixed signature")
 		}
 	}
 	wg.Wait()
@@ -842,5 +841,56 @@ func TestSpeechAndSignatureUpstreamEdges(t *testing.T) {
 		if rejectsChatSignature([]byte(raw)) {
 			t.Fatal("unrelated recovery")
 		}
+	}
+}
+
+func TestSignatureRestoredOnceAcrossAliases(t *testing.T) {
+	var cache chatSignatureStore
+	tap := &chatSignatureTap{ids: []string{"call1", "call2"}, extra: map[string]any{"signature": "fixture"}}
+	tap.reasoning.WriteString(strings.Repeat("x", 4096))
+	cache.keep("s", tap)
+	var messages []any
+	for i := range 64 {
+		messages = append(messages, map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": []string{"call1", "call2"}[i%2]}}})
+	}
+	body := map[string]any{"messages": messages}
+	out, marks := cache.restore("s", body)
+	b, _ := json.Marshal(out)
+	if len(marks) != 1 || marks[63] == nil || bytes.Count(b, []byte("fixture")) != 1 || messages[63].(map[string]any)["reasoning"] != nil {
+		t.Fatal(len(marks), len(b))
+	}
+}
+
+func TestCloudAccountDisplay(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.New(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	file := filepath.Join(dir, "auth.info")
+	data := []byte(`{"auth":{"accessToken":"test","domain":"acme.copilot.qq.com","enterpriseId":"e"},"account":{"uid":"test","nickname":"admin","displayName":"Example","enterpriseId":"e"}}`)
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PersistAccountFor(db, "test", doc); err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.GetAccount("test")
+	if err != nil || row["nickname"] != "Example" {
+		t.Fatal(err, row["nickname"])
+	}
+	m := credentials.NewManager(file)
+	p := pool.New(map[string]pool.Credential{"test": m}, dir)
+	for range 2 {
+		row := p.AllAccounts()[0]
+		if row["nickname"] != "Example" || row["enterprise_host"] != "acme.copilot.qq.com" {
+			t.Fatal(row)
+		}
+		p.AddAccount("test", m)
 	}
 }

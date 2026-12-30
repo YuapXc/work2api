@@ -32,12 +32,13 @@ type Credential interface {
 
 // Credit is the query result.
 type Credit struct {
-	Remain        float64          `json:"remain"`
-	Total         float64          `json:"total"`
-	ExpireAt      *float64         `json:"expire_at"`
-	Packages      []map[string]any `json:"packages"`
-	Granted, Used *float64
-	UnknownTotal  bool `json:"total_unknown,omitempty"`
+	Remain          float64          `json:"remain"`
+	Total           float64          `json:"total"`
+	ExpireAt        *float64         `json:"expire_at"`
+	Packages        []map[string]any `json:"packages"`
+	Granted, Used   *float64
+	NoPersonalLimit bool `json:"-"`
+	UnknownTotal    bool `json:"total_unknown,omitempty"`
 }
 
 // CheckinResult is the daily check-in outcome.
@@ -57,8 +58,10 @@ var paidPackageCodes = []string{
 	"TCACA_code_043_6oIkxT7Z0S",
 }
 
+const dailyPackageCode = "TCACA_code_001_PqouKr6QWV"
+
 var freePackageCodes = []string{
-	"TCACA_code_001_PqouKr6QWV", "TCACA_code_008_cfWoLwvjU4", "TCACA_code_035_ArVxJcGDsm",
+	dailyPackageCode, "TCACA_code_008_cfWoLwvjU4", "TCACA_code_035_ArVxJcGDsm",
 	"TCACA_code_006_DbXS0lrypC", "TCACA_code_039_KRcQj7wUat", "TCACA_code_040_mi9rCYg46x",
 	"TCACA_code_007_nzdH5h4Nl0", "TCACA_code_028_NtpWi0jzXs", "TCACA_code_029_6wCGEWquYy",
 	"TCACA_code_030_BjSt89qTvr", "TCACA_code_037_WxOD3MpI2o",
@@ -444,6 +447,73 @@ func creditFromAccounts(accounts, packageRows []any) *Credit {
 	return &Credit{Remain: remain, Total: total, ExpireAt: earliestPackageExpiry(pkgs), Packages: pkgs, UnknownTotal: unknown}
 }
 
+type dailyPack struct {
+	end, size  float64
+	left, used *float64
+}
+
+func dailyPackOf(row map[string]any, end float64) dailyPack {
+	value := func(key string) *float64 {
+		if v := row[key+"Precise"]; v != nil && v != "" {
+			return knownCredit(v)
+		}
+		return knownCredit(row[key])
+	}
+	size := precise(row, "CycleCapacitySize")
+	prefix := "CycleCapacity"
+	if size <= 0 {
+		size = num(row["CycleTotalCapacity"])
+	}
+	if size <= 0 {
+		size = precise(row, "CapacitySize")
+		prefix = "Capacity"
+	}
+	left, used := value(prefix+"Remain"), value(prefix+"Used")
+	if left != nil && size > 0 && *left <= size && used == nil && num(row["Status"]) == 0 {
+		n := size - *left
+		used = &n
+	}
+	return dailyPack{end, size, left, used}
+}
+
+func appendDailyPacks(out []map[string]any, packs []dailyPack) []map[string]any {
+	if len(packs) == 0 {
+		return out
+	}
+	sort.SliceStable(packs, func(i, j int) bool {
+		if packs[i].end == packs[j].end {
+			return packs[i].size > packs[j].size
+		}
+		return packs[i].end < packs[j].end
+	})
+	seen := make(map[string]int)
+	for i, p := range packs {
+		name := "每日积分包 " + time.Unix(int64(p.end), 0).In(billingTimezone).Format("01-02 15:04")
+		if i > 0 && packs[i-1].end == p.end || i+1 < len(packs) && packs[i+1].end == p.end {
+			name += " · " + strconv.FormatFloat(p.size, 'f', -1, 64)
+		}
+		seen[name]++
+		if n := seen[name]; n > 1 {
+			name += " #" + strconv.Itoa(n)
+		}
+		row := map[string]any{"name": name, "remain": nil, "used": nil, "total": nil, "expire_at": nil}
+		if p.size > 0 {
+			row["total"] = p.size
+		}
+		if p.used != nil {
+			row["used"] = *p.used
+		}
+		if p.left != nil {
+			row["remain"] = *p.left
+			if *p.left > 0 {
+				row["expire_at"] = p.end
+			}
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
 func summarizePackages(accounts []any) []map[string]any {
 	type packageKey struct {
 		code   string
@@ -451,30 +521,12 @@ func summarizePackages(accounts []any) []map[string]any {
 	}
 	groups := map[packageKey]map[string]any{}
 	var order []packageKey
+	var daily []dailyPack
+	now := float64(time.Now().UnixMilli()) / 1000
 	for _, a := range accounts {
 		acct, ok := a.(map[string]any)
 		if !ok {
 			continue
-		}
-		p := func(base string) float64 {
-			if v := acct[base+"Precise"]; v != nil && v != "" {
-				return num(v)
-			}
-			return num(acct[base])
-		}
-		cycleRemain := p("CycleCapacityRemain")
-		cycleSize := p("CycleCapacitySize")
-		capRemain := p("CapacityRemain")
-		capSize := p("CapacitySize")
-		cycleUsed := p("CycleCapacityUsed")
-		capUsed := p("CapacityUsed")
-		var remain, used, tot float64
-		if cycleSize > 0 {
-			remain, used, tot = cycleRemain, cycleUsed, cycleSize
-		} else if cycleRemain > 0 || cycleUsed > 0 {
-			remain, used, tot = cycleRemain, cycleUsed, cycleSize
-		} else {
-			remain, used, tot = capRemain, capUsed, capSize
 		}
 		code := str(acct["PackageCode"])
 		if code == "" {
@@ -489,6 +541,19 @@ func summarizePackages(accounts []any) []map[string]any {
 		}
 		if expiry == nil {
 			expiry = parseTS(acct["CycleEndTime"], false)
+		}
+		if code == dailyPackageCode && expiry != nil {
+			if *expiry > now {
+				pack := dailyPackOf(acct, *expiry)
+				if pack.size > 0 || pack.left != nil && *pack.left > 0 {
+					daily = append(daily, pack)
+				}
+			}
+			continue
+		}
+		remain, used, tot := precise(acct, "CycleCapacityRemain"), precise(acct, "CycleCapacityUsed"), precise(acct, "CycleCapacitySize")
+		if tot <= 0 && remain <= 0 && used <= 0 {
+			remain, used, tot = precise(acct, "CapacityRemain"), precise(acct, "CapacityUsed"), precise(acct, "CapacitySize")
 		}
 		key := packageKey{code: code}
 		if expiry != nil {
@@ -522,7 +587,7 @@ func summarizePackages(accounts []any) []map[string]any {
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i]["remain"].(float64) > out[j]["remain"].(float64) })
-	return out
+	return appendDailyPacks(out, daily)
 }
 
 // earliestPackageExpiry returns the soonest real per-package expiry among
@@ -548,14 +613,84 @@ func earliestPackageExpiry(pkgs []map[string]any) *float64 {
 	return best
 }
 
+func readMeter(ctx context.Context, endpoint string, headers map[string]string) (map[string]any, int, bool, error) {
+	base := endpoint + "/billing/meter/"
+	data, status, err := postWithBillingHeaders(ctx, headers, base+"get-user-resource-summary", map[string]any{})
+	if err != nil || status != http.StatusNotFound || strings.TrimSpace(headers["X-Enterprise-Id"]) == "" {
+		return data, status, false, err
+	}
+	data, status, err = postWithBillingHeaders(ctx, headers, base+"get-enterprise-user-usage", map[string]any{})
+	return data, status, true, err
+}
+
+func meterSuccess(data map[string]any) bool {
+	raw, exists := data["code"]
+	code := knownCredit(raw)
+	return !exists || code != nil && *code == 0
+}
+
+func enterpriseCredit(data map[string]any) *Credit {
+	u := billingData(data)
+	limit, used := knownCredit(u["limitNum"]), knownCredit(u["credit"])
+	if limit == nil {
+		return nil
+	}
+	if *limit == 0 {
+		return &Credit{UnknownTotal: true, NoPersonalLimit: true, Packages: []map[string]any{}}
+	}
+	if used == nil {
+		return nil
+	}
+	left := max(0, *limit-*used)
+	row := map[string]any{"name": "企业积分", "total": *limit, "used": *used, "remain": left}
+	if reset, err := time.ParseInLocation(time.DateTime, str(u["cycleResetTime"]), billingTimezone); err == nil {
+		row["reset_time"] = reset.Format("2006-01-02 15:04") + " UTC+8"
+	}
+	return &Credit{Total: *limit, Remain: left, Used: used, Packages: []map[string]any{row}}
+}
+
 func fetchNewCredits(ctx context.Context, mgr Credential, observation *QueryError) (*Credit, error) {
 	base := mgr.Endpoint() + "/billing/meter"
+	headers, err := billingHeaders(ctx, mgr)
+	if err != nil {
+		return nil, &QueryError{Kind: "credential", cause: err}
+	}
+	data, status, enterprise, err := readMeter(ctx, mgr.Endpoint(), headers)
+	success := err == nil && status/100 == 2 && meterSuccess(data)
+	if enterprise {
+		if success {
+			if cr := enterpriseCredit(data); cr != nil {
+				return cr, nil
+			}
+			noteQuery(ctx, "invalid_response", nil)
+		}
+		return nil, observation
+	}
+	if observation.Kind == "unauthorized" || observation.Kind == "login_expired" {
+		return nil, observation
+	}
 	var details, summary []any
+	if success {
+		summary = extractAccounts(data)
+		for _, item := range summary {
+			if row, ok := item.(map[string]any); !ok || len(row) == 0 {
+				summary = nil
+				noteQuery(ctx, "incomplete", nil)
+				break
+			}
+		}
+		if len(summary) == 0 && billingTotalCount(data) > 0 {
+			summary = nil
+			noteQuery(ctx, "incomplete", nil)
+		}
+	} else if err == nil && status/100 == 2 {
+		noteQuery(ctx, "incomplete", nil)
+	}
+	failed, received := summary == nil, summary != nil
 	endpoints := []struct {
 		url  string
 		body map[string]any
 	}{
-		{base + "/get-user-resource-summary", map[string]any{}},
 		{base + "/get-user-resource-paid-packages", map[string]any{
 			"PageNumber": 1, "PageSize": 100, "PackageCodes": paidPackageCodes,
 			"Status": []int{0, 1, 2, 3}, "NeedRenewInfo": true, "IsDisplayTotalInfo": true,
@@ -566,8 +701,7 @@ func fetchNewCredits(ctx context.Context, mgr Credential, observation *QueryErro
 			"IsDisplayTotalInfo": true,
 		}},
 	}
-	var failed, received bool
-	for i, e := range endpoints {
+	for _, e := range endpoints {
 		rows, err := pagedAccounts(ctx, mgr, e.url, e.body)
 		if err != nil {
 			switch observation.Kind {
@@ -584,11 +718,7 @@ func fetchNewCredits(ctx context.Context, mgr Credential, observation *QueryErro
 			continue
 		}
 		received = true
-		if i == 0 {
-			summary = rows
-		} else {
-			details = append(details, rows...)
-		}
+		details = append(details, rows...)
 	}
 	if failed && received {
 		if !aggregateSummary(summary) {
@@ -871,7 +1001,7 @@ func CheckinStatus(ctx context.Context, mgr Credential) (CheckinResult, error) {
 }
 
 func MeterRejectsAuthorization(ctx context.Context, endpoint string, headers map[string]string) bool {
-	data, status, err := postWithBillingHeaders(ctx, withBillingIdentity(headers), endpoint+"/billing/meter/get-user-resource-summary", map[string]any{})
+	data, status, _, err := readMeter(ctx, endpoint, withBillingIdentity(headers))
 	code := knownCredit(data["code"])
 	return err == nil && (status == http.StatusUnauthorized || code != nil && *code == 12153)
 }
@@ -907,13 +1037,17 @@ func DailyCheckin(ctx context.Context, mgr Credential) (CheckinResult, error) {
 	// 必须存在明确的 code 字段才判成功——否则非 JSON / 网关 404 / WAF 拦截等
 	// 会被 num(nil)==0 误判为「签到成功」。
 	if status == http.StatusUnauthorized {
-		probe, probeStatus, err := postJSONStatus(ctx, mgr, mgr.Endpoint()+"/billing/meter/get-user-resource-summary", map[string]any{})
+		headers, err := billingHeaders(ctx, mgr)
+		if err != nil {
+			return CheckinResult{}, err
+		}
+		probe, probeStatus, enterprise, err := readMeter(ctx, mgr.Endpoint(), headers)
 		code := knownCredit(probe["code"])
 		summary := billingData(probe)
 		_, packages := summary["Packages"].([]any)
 		_, groups := summary["CreditGroups"].([]any)
 		_, accounts := summary["Accounts"].([]any)
-		if err == nil && probeStatus >= 200 && probeStatus < 300 && code != nil && *code == 0 && (packages || groups || accounts) {
+		if err == nil && probeStatus >= 200 && probeStatus < 300 && (code != nil && *code == 0 && (packages || groups || accounts) || enterprise && meterSuccess(probe) && enterpriseCredit(probe) != nil) {
 			return CheckinResult{Outcome: "ineligible", Message: "账号额度授权有效，但签到接口不接受当前客户端，请在官方客户端签到"}, nil
 		}
 		if err == nil && (probeStatus == http.StatusUnauthorized || code != nil && *code == 12153) {

@@ -604,3 +604,16 @@ func TestRefreshInvalidGrantSurvivesRestart(t *testing.T) {
 		}
 	}
 }
+
+func TestEnterpriseDisplayName(t *testing.T) {
+	for _, tc := range []struct{ id, display, want string }{{"e", "display", "display"}, {"e", "", "enterprise"}, {"", "display", "alias"}} {
+		path := filepath.Join(t.TempDir(), "auth.info")
+		data, _ := json.Marshal(map[string]any{"auth": map[string]any{"accessToken": "fixture", "domain": "www.workbuddy.cn"}, "account": map[string]any{"enterpriseId": tc.id, "uid": "test", "nickname": "alias", "displayName": tc.display, "enterpriseUserName": "enterprise"}})
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := NewManager(path).Summary()["nickname"]; got != tc.want {
+			t.Fatal(got, tc.want)
+		}
+	}
+}

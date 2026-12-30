@@ -965,6 +965,18 @@ func (m *Manager) RawSession() (*Session, error) {
 	return m.session()
 }
 
+func AccountNickname(auth, account map[string]any) string {
+	if id, _ := profiles.EnterpriseIdentity(auth, account); id != "" {
+		for _, key := range []string{"displayName", "enterpriseUserName"} {
+			if name, _ := account[key].(string); strings.TrimSpace(name) != "" {
+				return strings.TrimSpace(name)
+			}
+		}
+	}
+	name, _ := account["nickname"].(string)
+	return name
+}
+
 // Summary returns display fields for the account.
 func (m *Manager) Summary() map[string]any {
 	m.mu.Lock()
@@ -973,11 +985,18 @@ func (m *Manager) Summary() map[string]any {
 	if err != nil {
 		return map[string]any{}
 	}
+	host := ""
+	if endpoint, e := siterouting.EndpointForAuth(s.Auth); e == nil {
+		if name := strings.TrimPrefix(endpoint, "https://"); siterouting.CloudHostedDomain(name) {
+			host = name
+		}
+	}
 	return map[string]any{
-		"uid":           s.Account["uid"],
-		"nickname":      s.Account["nickname"],
-		"enterprise_id": s.Account["enterpriseId"],
-		"token_expired": m.isExpired(),
+		"uid":             s.Account["uid"],
+		"nickname":        AccountNickname(s.Auth, s.Account),
+		"enterprise_host": host,
+		"enterprise_id":   s.Account["enterpriseId"],
+		"token_expired":   m.isExpired(),
 	}
 }
 

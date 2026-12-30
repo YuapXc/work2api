@@ -602,7 +602,7 @@ func TestAssistantDeclarationCompatibilityPreservesBusinessContent(t *testing.T)
 	if _, again := NeutralizeChannelFingerprints(out); again {
 		t.Fatal("not idempotent")
 	}
-	for _, text := range []string{"Quoted: " + intro, "```\n" + intro + "\n```", "My path is /srv/DSH/project", "DeepSeek Harness Web GUI", "Tokens prefixed with @ are paths the user explicitly referenced."} {
+	for _, text := range []string{"Quoted: " + intro, "```\n" + intro + "\n```", "My path is /srv/DSH/project", "Error 11128: channel denied", "http://127.0.0.1:11128/v1", "DeepSeek Harness Web GUI", "Tokens prefixed with @ are paths the user explicitly referenced."} {
 		untouched := map[string]any{"messages": []any{map[string]any{"role": "assistant", "content": text}}}
 		if _, changed := NeutralizeChannelFingerprints(untouched); changed {
 			t.Fatal("ordinary history changed", text)

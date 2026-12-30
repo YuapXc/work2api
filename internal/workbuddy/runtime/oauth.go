@@ -42,10 +42,19 @@ func (r *Runtime) OAuthOptions() []map[string]any {
 	for _, site := range r.LoginSites() {
 		values = append(values, map[string]any{"value": site, "label": SiteLabel(map[string]string{"cn": "domestic", "intl": "international", "intl-codebuddy": "intl-codebuddy"}[site])})
 	}
+	values = append(values, map[string]any{"value": "enterprise", "label": "国内云托管企业"})
 	return []map[string]any{{"key": "site", "label": "站点", "default": "cn", "values": values}}
 }
 func (r *Runtime) OAuthBegin(opts map[string]any) (map[string]any, error) {
 	site, _ := opts["site"].(string)
+	if site == "enterprise" {
+		domain, _ := opts["domain"].(string)
+		host, err := oauth.EnterpriseHost(domain)
+		if err != nil {
+			return nil, err
+		}
+		site = host
+	}
 	res, err := r.BeginLogin(site)
 	if err != nil {
 		return nil, err

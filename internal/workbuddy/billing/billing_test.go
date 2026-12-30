@@ -364,9 +364,40 @@ func TestWorkBuddyAIBillingHeaders(t *testing.T) {
 			req.Header.Set("User-Agent", browserUA)
 			applyBillingHeaders(req)
 			ai := host == "www.workbuddy.ai"
-			if strings.Contains(req.UserAgent(), "WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5") != (ai && strings.Contains(path, "checkin")) || (req.Header.Get("Accept-Language") == "en") != (ai && strings.Contains(path, "get-user-resource")) {
+			if strings.Contains(req.UserAgent(), "WorkBuddyAI/5.13.4 workbuddy-ai/5.13.4") != (ai && strings.Contains(path, "checkin")) || (req.Header.Get("Accept-Language") == "en") != (ai && strings.Contains(path, "get-user-resource")) {
 				t.Fatal(host, path, req.Header)
 			}
 		}
+	}
+}
+
+func TestDailyPacksSeparateWindows(t *testing.T) {
+	now := time.Now()
+	at := func(h int) float64 { return float64(now.Add(time.Duration(h) * time.Hour).UnixMilli()) }
+	pack := func(size, left string, h int) map[string]any {
+		return map[string]any{"PackageCode": dailyPackageCode, "PackageName": "每日签到", "CycleCapacitySizePrecise": size, "CycleCapacityRemainPrecise": left, "DeductionEndTime": at(h), "Status": 0.0}
+	}
+	rows := []any{pack("9", "7", 9), pack("5", "5", -1), pack("100", "100", 9), pack("40", "0", 3)}
+	cr := creditFromAccounts(rows, rows)
+	if cr.Remain != 107 || cr.Total != 149 || len(cr.Packages) != 3 || cr.ExpireAt == nil || *cr.ExpireAt != at(9)/1000 {
+		t.Fatal(cr)
+	}
+	for i, want := range []float64{40, 0, 2} {
+		row := cr.Packages[i]
+		if row["used"] != want || (row["expire_at"] == nil) != (i == 0) {
+			t.Fatal(row)
+		}
+	}
+	if !strings.HasSuffix(str(cr.Packages[1]["name"]), " · 100") || !strings.HasSuffix(str(cr.Packages[2]["name"]), " · 9") {
+		t.Fatal(cr.Packages)
+	}
+	a, b := pack("100", "30", 3), pack("100", "30", 3)
+	a["CycleCapacityUsedPrecise"] = "60"
+	c := pack("100", "", 4)
+	d := pack("100", "20", 5)
+	d["Status"] = 3.0
+	packs := summarizePackages([]any{a, b, c, d})
+	if len(packs) != 4 || packs[0]["used"] != 60.0 || packs[1]["used"] != 70.0 || packs[0]["name"] == packs[1]["name"] || packs[2]["used"] != nil || packs[2]["remain"] != nil || packs[3]["used"] != nil {
+		t.Fatal(packs)
 	}
 }

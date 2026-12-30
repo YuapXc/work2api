@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"work2api/internal/workbuddy/httpclient"
+	"work2api/internal/workbuddy/siterouting"
 )
 
 // Error is a recoverable-vs-not login error. IsFatal marks unrecoverable states
@@ -68,27 +69,40 @@ func siteKey(site string) string {
 	return k
 }
 
+func EnterpriseHost(value string) (string, error) {
+	host, err := siterouting.NormalizeDomain(value)
+	if err != nil || !siterouting.CloudHostedDomain(host) || host == "tencent.sso.copilot.tencent.com" || host == "tencent.sso.codebuddy.cn" {
+		return "", &Error{Msg: "请输入有效的 WorkBuddy 云托管企业域名", Fatal: true}
+	}
+	return host, nil
+}
+
 // SiteHost returns the login host for a site, or an error for unknown sites (no
 // silent fallback — logging into the wrong site is worse than failing).
 func SiteHost(site string) (string, error) {
 	k := siteKey(site)
-	h, ok := siteHosts[k]
-	if !ok {
-		return "", &Error{Msg: "未知站点（仅支持 cn / intl / intl-codebuddy）", Fatal: true}
+	if h, ok := siteHosts[k]; ok {
+		return h, nil
 	}
-	return h, nil
+	if host, err := EnterpriseHost(k); err == nil {
+		return "https://" + host, nil
+	}
+	return "", &Error{Msg: "未知登录站点", Fatal: true}
 }
+
+func isPublicSite(site string) bool { _, ok := siteHosts[siteKey(site)]; return ok }
 
 func sitePlatform(site string) (string, error) {
 	k := siteKey(site)
-	p, ok := sitePlatforms[k]
-	if !ok {
-		return "", &Error{Msg: "未知站点（仅支持 cn / intl / intl-codebuddy）", Fatal: true}
+	if p, ok := sitePlatforms[k]; ok {
+		return p, nil
 	}
-	return p, nil
+	if _, err := EnterpriseHost(k); err == nil {
+		return "workbuddy", nil
+	}
+	return "", &Error{Msg: "未知登录站点", Fatal: true}
 }
 
-// Sites lists the supported site keys (for the WebUI dropdown).
 func Sites() []string { return []string{"cn", "intl", "intl-codebuddy"} }
 
 var httpClient = httpclient.New(15 * time.Second) // no proxy (mirrors trust_env=False)
@@ -196,6 +210,12 @@ func Begin(site string) (map[string]any, error) {
 		return nil, &Error{Msg: "登录状态响应缺少 authUrl/state"}
 	}
 	site = siteKey(site)
+	if !isPublicSite(site) {
+		u, err := url.Parse(authURL)
+		if err != nil || u.Scheme != "https" || u.User != nil || u.Host == "" {
+			return nil, &Error{Msg: "企业授权页地址无效", Fatal: true}
+		}
+	}
 	now := time.Now()
 	expires := now.Add(loginLifetime)
 	logins.Lock()
@@ -216,6 +236,9 @@ func Poll(state, site string) (map[string]any, error) {
 	logins.Lock()
 	poll := logins.polls[loginKey{siteKey(site), state}]
 	logins.Unlock()
+	if poll == nil && !isPublicSite(site) {
+		return map[string]any{"status": "expired"}, nil
+	}
 	if poll != nil {
 		if !poll.TryLock() {
 			return pending(""), nil
@@ -229,6 +252,9 @@ func Poll(state, site string) (map[string]any, error) {
 	if err == nil {
 		if poll != nil {
 			poll.missed = 0
+			if result["status"] == "ready" && !isPublicSite(site) {
+				poll.finished = true
+			}
 		}
 		return result, nil
 	}
@@ -291,6 +317,13 @@ func pollOnce(state, site string) (map[string]any, string, error) {
 	token := unwrap(t)
 	if str(token["accessToken"]) == "" {
 		return pending("等待浏览器完成 WorkBuddy 授权…"), "token", nil
+	}
+	if host, err := EnterpriseHost(site); err == nil {
+		token["domain"] = host
+		endpoint, e := siterouting.EndpointForAuth(token)
+		if e != nil || endpoint != "https://"+host {
+			return nil, "token", &Error{Msg: "企业登录域名与授权来源不一致", Fatal: true}
+		}
 	}
 	// 2) account (may be prepared asynchronously)
 	accHeaders := map[string]string{

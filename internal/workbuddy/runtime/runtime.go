@@ -75,14 +75,15 @@ type Runtime struct {
 }
 
 type creditState struct {
-	Identity       string
-	Manager        *credentials.Manager
-	Updated        float64
-	CreditRevision uint64
-	Failed         bool
-	Kind           string
-	Reauthorize    bool
-	LoginExpired   bool
+	Identity        string
+	Manager         *credentials.Manager
+	Updated         float64
+	CreditRevision  uint64
+	NoPersonalLimit bool
+	Failed          bool
+	Kind            string
+	Reauthorize     bool
+	LoginExpired    bool
 }
 
 func New(cfg *config.Config, db *store.DB) (*Runtime, error) {
@@ -348,7 +349,7 @@ func PersistAccountFor(db *store.DB, id string, raw map[string]any) (string, err
 		id = str(account["uid"])
 	}
 	return db.UpsertProviderAccount(store.ProviderAccount{
-		UID: id, Provider: "workbuddy", Nickname: str(account["nickname"]), EnterpriseID: workBuddyIdentity(account, auth).enterprise, Domain: str(auth["domain"]), Profile: profile, Auth: raw,
+		UID: id, Provider: "workbuddy", Nickname: credentials.AccountNickname(auth, account), EnterpriseID: workBuddyIdentity(account, auth).enterprise, Domain: str(auth["domain"]), Profile: profile, Auth: raw,
 	})
 }
 
@@ -507,6 +508,7 @@ func (r *Runtime) refreshCreditsFor(ctx context.Context, db *store.DB, acc *pool
 	state.Reauthorize = state.Reauthorize || state.LoginExpired
 	if err == nil {
 		state.Updated = nowSec()
+		state.NoPersonalLimit = cr.NoPersonalLimit
 	}
 	r.creditStates[acc.UID] = state
 	r.creditMu.Unlock()
@@ -520,9 +522,16 @@ func (r *Runtime) refreshCreditsFor(ctx context.Context, db *store.DB, acc *pool
 	if cr.UnknownTotal {
 		total = nil
 	}
-	r.Pool.SetCredits(acc.UID, &cr.Remain, total, cr.ExpireAt, cr.Packages)
+	remain := &cr.Remain
+	if cr.NoPersonalLimit {
+		remain = nil
+	}
+	r.Pool.SetCredits(acc.UID, remain, total, cr.ExpireAt, cr.Packages)
 	r.Pool.SetCreditCumulative(acc.UID, cr.Granted, cr.Used)
 	fields := map[string]any{"credits_remaining": cr.Remain, "credits_total": cr.Total}
+	if cr.NoPersonalLimit {
+		fields["credits_remaining"] = nil
+	}
 	if cr.UnknownTotal {
 		fields["credits_total"] = nil
 	}

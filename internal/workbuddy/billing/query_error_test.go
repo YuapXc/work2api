@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -122,5 +123,94 @@ func TestMeterProbeConfirmsOnlyAuthorizationRefusal(t *testing.T) {
 		if got != tc.denied {
 			t.Fatal(tc, got)
 		}
+	}
+}
+
+type tenantCredential struct{ checkinCredential }
+
+func (tenantCredential) GetHeaders() (map[string]string, error) {
+	return map[string]string{"X-Enterprise-Id": "e1"}, nil
+}
+
+func TestTenantMeter(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		status             int
+		body               string
+		remain             float64
+		unlimited, invalid bool
+	}{
+		{"measured", 200, `{"code":0,"data":{"limitNum":100,"credit":"22.5","cycleResetTime":"2027-01-01 00:00:00"}}`, 77.5, false, false},
+		{"no limit", 200, `{"data":{"limitNum":0,"credit":10}}`, 0, true, false},
+		{"exhausted", 200, `{"data":{"limitNum":10,"credit":12}}`, 0, false, false},
+		{"missing usage", 200, `{"data":{"limitNum":100}}`, 0, false, true},
+		{"missing quota", 200, `{"data":{"credit":22}}`, 0, false, true},
+		{"rejected", 401, `{}`, 0, false, true},
+		{"business error", 200, `{"code":12153,"data":{"limitNum":100,"credit":1}}`, 0, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var n atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Enterprise-Id") != "e1" {
+					t.Error("tenant header missing")
+				}
+				if n.Add(1) == 1 && strings.HasSuffix(r.URL.Path, "/get-user-resource-summary") {
+					http.NotFound(w, r)
+					return
+				}
+				if !strings.HasSuffix(r.URL.Path, "/get-enterprise-user-usage") {
+					t.Error(r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer s.Close()
+			cr, err := FetchCredits(t.Context(), tenantCredential{checkinCredential{s.URL}})
+			if n.Load() != 2 || (err != nil) != tc.invalid || (cr == nil) != tc.invalid {
+				t.Fatal(n.Load(), cr, err)
+			}
+			if cr != nil && (cr.Remain != tc.remain || cr.NoPersonalLimit != tc.unlimited || cr.UnknownTotal != tc.unlimited) {
+				t.Fatal(cr)
+			}
+			if tc.name == "measured" && (*cr.Used != 22.5 || cr.Packages[0]["reset_time"] != "2027-01-01 00:00 UTC+8") {
+				t.Fatal(cr)
+			}
+		})
+	}
+	for _, status := range []int{401, 403, 404, 500} {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/get-enterprise-user-usage") {
+				t.Error("unexpected fallback")
+			}
+			w.WriteHeader(status)
+		}))
+		var c Credential = tenantCredential{checkinCredential{s.URL}}
+		if status == 404 {
+			c = checkinCredential{s.URL}
+		}
+		FetchCredits(t.Context(), c)
+		s.Close()
+	}
+}
+
+func TestTenantCheckinConfirmation(t *testing.T) {
+	var calls atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch r.URL.Path {
+		case "/v2/billing/meter/daily-checkin":
+			w.WriteHeader(401)
+		case "/billing/meter/get-user-resource-summary":
+			w.WriteHeader(404)
+		case "/billing/meter/get-enterprise-user-usage":
+			w.Write([]byte(`{"data":{"credit":1,"limitNum":3}}`))
+		default:
+			t.Error(r.URL.Path)
+		}
+	}))
+	defer s.Close()
+	result, err := DailyCheckin(t.Context(), tenantCredential{checkinCredential{s.URL}})
+	if err != nil || result.Outcome != "ineligible" || calls.Load() != 3 {
+		t.Fatal(err, result, calls.Load())
 	}
 }

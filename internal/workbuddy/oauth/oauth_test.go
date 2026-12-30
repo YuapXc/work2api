@@ -93,3 +93,64 @@ func TestLoginPollKeepsRealDenialsTerminal(t *testing.T) {
 		})
 	}
 }
+
+func TestCloudLogin(t *testing.T) {
+	const host = "acme.sso.copilot.tencent.com"
+	for _, bad := range []string{"", "http://" + host, host + ":443", host + "/extra", "user@" + host, "tencent.sso.copilot.tencent.com", "tencent.sso.codebuddy.cn", "www.workbuddy.cn", host + ".example.org"} {
+		if _, err := EnterpriseHost(bad); err == nil {
+			t.Fatal(bad)
+		}
+	}
+	for _, good := range []string{host, "acme.copilot.qq.com", "acme.sso.codebuddy.cn"} {
+		if got, err := EnterpriseHost("https://" + strings.ToUpper(good) + "/"); err != nil || got != good {
+			t.Fatal(got, err)
+		}
+	}
+	old := httpClient
+	t.Cleanup(func() {
+		httpClient = old
+		logins.Lock()
+		delete(logins.polls, loginKey{host, "trial"})
+		logins.Unlock()
+	})
+	client := *old
+	httpClient = &client
+	calls := 0
+	client.Transport = pollTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != host || req.URL.Scheme != "https" {
+			t.Fatal("unexpected login destination")
+		}
+		calls++
+		var body string
+		switch calls {
+		case 1:
+			if req.URL.Query().Get("platform") != "workbuddy" {
+				t.Fatal("platform")
+			}
+			body = `{"code":0,"data":{"authUrl":"https://example.test/authorize","state":"trial"}}`
+		case 2:
+			body = `{"accessToken":"fixture","enterpriseId":"e1","domain":"www.workbuddy.cn"}`
+		case 3:
+			if req.Header.Get("X-Domain") != host || req.Header.Get("X-Enterprise-Id") != "e1" || req.Header.Get("Authorization") != "Bearer fixture" {
+				t.Fatal("missing tenant identity")
+			}
+			body = `{"uid":"user","enterpriseId":"e1"}`
+		default:
+			t.Fatal("unexpected round trip")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	if _, err := Begin(host); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Poll("trial", "other.copilot.qq.com"); err != nil || got["status"] != "expired" || calls != 1 {
+		t.Fatal("state crossed tenant")
+	}
+	result, err := Poll("trial", host)
+	if err != nil || result["status"] != "ready" || asMap(result["auth"])["domain"] != host || calls != 3 {
+		t.Fatal(result, err)
+	}
+	if got, err := Poll("trial", host); err != nil || got["status"] != "expired" {
+		t.Fatal("state reused")
+	}
+}
