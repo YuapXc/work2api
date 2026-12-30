@@ -462,6 +462,9 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 					return out, err, true
 				}
 			}
+			if task.oversize && !task.preferred {
+				return report, rejectionError(upstream.ErrContextWindow, 400, 0), true
+			}
 			if (!task.preferred || task.channelRejected) && task.refusal != nil {
 				report.UpstreamRoute = "agent_task"
 				report.EffectiveLimits = map[string]int{}

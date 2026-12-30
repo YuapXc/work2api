@@ -180,6 +180,57 @@ func TestTaskHTTPRefusal(t *testing.T) {
 		}
 	}
 }
+func TestTaskInputLimit(t *testing.T) {
+	a := &auth.Auth{UID: "one", Variant: "cn", AccessToken: "fixture"}
+	for _, tc := range []struct {
+		prompt string
+		over   bool
+	}{
+		{strings.Repeat("x", (taskInputLimit-140)/2), false},
+		{strings.Repeat("x", (taskInputLimit-140)/2+1), true},
+		{strings.Repeat("\"", 45000), true},
+		{strings.Repeat("中", 40000), false},
+	} {
+		_, err := taskRequest(a, "m", conversationID(""), "", tc.prompt, "", nil)
+		if (err == errTaskInputLimit) != tc.over || err != nil && !tc.over {
+			t.Fatal(len(tc.prompt), err)
+		}
+	}
+	for _, mode := range []string{"preferred", "fallback", "sse", "success"} {
+		t.Run(mode, func(t *testing.T) {
+			var n atomic.Int32
+			r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path != upstream.EpChat {
+					t.Error("oversize task sent")
+				}
+				n.Add(1)
+				switch mode {
+				case "success":
+					io.WriteString(w, "event: output\ndata: {\"response\":\"OK\"}\n\nevent: done\ndata: {}\n\n")
+				case "sse":
+					io.WriteString(w, "event: error\ndata: {\"code\":4011}\n\n")
+				default:
+					w.WriteHeader(429)
+					io.WriteString(w, `{"code":4011}`)
+				}
+			})
+			account := taskAccount(a, "qwen4-max")
+			r.accounts[accountID(a.UID)] = account
+			if mode != "fallback" {
+				account.task = taskRoute{a, time.Now().Add(time.Hour)}
+			}
+			before := account.task
+			req := taskInput("qwen4-max", false)
+			req.Payload["messages"] = []any{map[string]any{"role": "user", "content": strings.Repeat("a", 131072)}}
+			_, err := r.Serve(t.Context(), req)
+			var api *provider.APIError
+			if n.Load() != 1 || account.task != before || (mode == "success" && err != nil) || (mode != "success" && (!errors.As(err, &api) || api.Status != 400)) {
+				t.Fatal(n.Load(), err)
+			}
+		})
+	}
+}
+
 func BenchmarkTaskRequestLong(b *testing.B) {
 	for _, n := range []int{65536, 1048576} {
 		for _, style := range []string{"text", "code"} {
@@ -196,6 +247,9 @@ func BenchmarkTaskRequestLong(b *testing.B) {
 				for i := 0; i < b.N; i++ {
 					prompt, sys, tools := taskPrompt(body)
 					req, err := taskRequest(a, "m", conversationID(""), "", prompt, sys, tools)
+					if err == errTaskInputLimit && n >= taskInputLimit {
+						continue
+					}
 					if err != nil {
 						b.Fatal(err)
 					}

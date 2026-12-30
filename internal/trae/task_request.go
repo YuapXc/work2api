@@ -9,6 +9,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -67,9 +69,33 @@ func taskVariables(device, model, prompt, system string, now time.Time) (string,
 	return string(raw), err
 }
 
+const taskInputLimit = 256 << 10
+
+var errTaskInputLimit = errors.New("Trae task user_input exceeds 256 KiB")
+
 func taskRequest(a *auth.Auth, model, conv, effort, prompt, system string, tools taskTools) (*http.Request, error) {
 	if system != "" {
 		prompt = system + "\n\n" + prompt
+	}
+	if len(prompt) > taskInputLimit/2 {
+		return nil, errTaskInputLimit
+	}
+	queryBytes, err := jsonutil.MarshalWire([]any{map[string]any{"type": "text", "data": map[string]string{"content": prompt}}})
+	if err != nil {
+		return nil, err
+	}
+	query := string(queryBytes)
+	var input any = map[string]any{"id": randomID()[:24], "messages": []any{map[string]string{"type": "text", "text_content": prompt}}, "query": query}
+	// The serialized query already includes one escaped prompt; nesting adds at most one escape per byte.
+	if 3*len(queryBytes)+256 > taskInputLimit {
+		raw, err := jsonutil.MarshalWire(input)
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) > taskInputLimit {
+			return nil, errTaskInputLimit
+		}
+		input = json.RawMessage(raw)
 	}
 	device, _ := taskDevice(a)
 	now := time.Now()
@@ -78,11 +104,6 @@ func taskRequest(a *auth.Auth, model, conv, effort, prompt, system string, tools
 	if err != nil {
 		return nil, err
 	}
-	queryBytes, err := jsonutil.MarshalWire([]any{map[string]any{"type": "text", "data": map[string]string{"content": prompt}}})
-	if err != nil {
-		return nil, err
-	}
-	query := string(queryBytes)
 	rules := []any{}
 	if system != "" {
 		rules = append(rules, map[string]string{"file_path": "SYSTEM_INSTRUCTIONS.md", "content": system, "rule_type": "always_apply"})
@@ -94,7 +115,7 @@ func taskRequest(a *auth.Auth, model, conv, effort, prompt, system string, tools
 		"ide_version": taskVersion, "plugin_channel": "stable_cn", "agent_type": "solo_agent", "function": "solo_agent",
 		"config_name": model, "model_name": model, "config_source": 1, "agent_version": "v3", "mode_type": 2, "is_solo_mode": true,
 		"session_type": "side_chat", "permission_profile_id": "auto_approval", "extra": map[string]string{"auth_token": token, "user_scope": "marscode"},
-		"query": query, "user_input": map[string]any{"id": randomID()[:24], "messages": []any{map[string]string{"type": "text", "text_content": prompt}}, "query": query},
+		"query": query, "user_input": input,
 		"history_id_list": []any{}, "missing_history": nil, "available_tool_list": []any{}, "mcp_tool_list": list, "mcp_tool_name": names,
 		"render_context": map[string]any{"variables": variables, "references": map[string]any{}},
 		"request_seq":    1, "queue_id": nil, "custom_agent_list": []any{}, "custom_subagent_info": map[string]any{},
