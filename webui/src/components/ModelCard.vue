@@ -7,7 +7,7 @@ import WSelect from './ui/WSelect.vue'
 import WIcon from './ui/WIcon.vue'
 import { api } from '@/api/client'
 import { toast } from '@/lib/toast'
-import { dt } from '@/lib/format'
+import { dt, testSourceLabel } from '@/lib/format'
 const props = defineProps<{ model: Record<string, any>; provider: string; benchmarkBinding?: boolean }>()
 const emit = defineEmits<{ 'bind-benchmark': []; saved: [] }>()
 const m = computed(() => props.model)
@@ -16,10 +16,10 @@ function accountHint(a: Record<string, any>): string {
   const lines = [a.label || a.uid, a.site_label, a.enabled === false ? '已停用' : '']
   if (a.model_cooldown) {
     lines.push(`当前模型：${m.value.id}`, a.model_cooldown_reason || '当前模型暂不可用')
-    if (a.model_cooldown_until) lines.push(`预计恢复：${dt(a.model_cooldown_until, 'YYYY-MM-DD HH:mm:ss')}`)
+    if (a.model_cooldown_until) lines.push(`可重试时间：${dt(a.model_cooldown_until, 'YYYY-MM-DD HH:mm:ss')}`)
     lines.push('此冷却仅针对当前模型，其他模型状态单独判断')
   } else if (a.cooldown_until) {
-    lines.push(`账号冷却，预计恢复：${dt(a.cooldown_until, 'YYYY-MM-DD HH:mm:ss')}`)
+    lines.push(`账号冷却，可重试时间：${dt(a.cooldown_until, 'YYYY-MM-DD HH:mm:ss')}`)
   } else if (!a.healthy) lines.push('当前不可用，请到账号页查看健康详情')
   return lines.filter(Boolean).join('\n')
 }
@@ -39,6 +39,7 @@ interface TestResult {
   latency_ms: number
   content?: string
   error?: string
+  source?: string
   finish_reason?: string
 }
 const testResult = ref<TestResult | null>(null)
@@ -116,14 +117,14 @@ async function runTest() {
           :class="testResult.ok ? 'border-live/30 bg-live/5 text-muted' : 'border-fault/30 bg-fault/5 text-fault'">
           <span class="mono">{{ testResult.latency_ms }}ms</span>
           <template v-if="testResult.ok"> · <span class="text-live">通过</span><template v-if="testResult.finish_reason"> · {{ testResult.finish_reason }}</template> · <span>{{ testResult.content }}</span></template>
-          <template v-else> · <span>{{ testResult.error || '失败' }}</span></template>
+          <template v-else> · <span v-if="testSourceLabel(testResult.source)">{{ testSourceLabel(testResult.source) }} · </span><span>{{ testResult.error || '失败' }}</span></template>
         </div>
       </div>
     </template>
     <template #footer>
       <!-- Account rows start at the same shared track, including wrapped labels. -->
       <div v-if="accounts.length" class="flex flex-wrap items-center gap-1.5">
-        <span class="text-micro text-faint">可用账号</span>
+        <span class="text-micro text-faint">{{ provider === 'trae' ? '账号状态' : '可用账号' }}</span>
         <span
           v-for="a in accounts.slice(0, 6)"
           :key="a.uid"

@@ -416,9 +416,9 @@ func TestUsageTimingFinalizedAfterResponseAndRetainedAfterRestart(t *testing.T) 
 		streamwatch.QueueWait(r.Context(), 5*time.Millisecond, true)
 		streamwatch.StartAttempt(r.Context())
 		streamwatch.AttemptHeaders(r.Context(), 200)
-		streamwatch.Generation(r.Context())
+		streamwatch.Generation(r.Context(), false)
 		time.Sleep(3 * time.Millisecond)
-		streamwatch.Generation(r.Context())
+		streamwatch.Generation(r.Context(), true)
 		for i := 0; i < 2; i++ {
 			o.recordUsage(r.Context(), store.UsageParams{Timestamp: timestamp, Status: "ok", Model: "test", Protocol: "chat", Diagnostics: &store.UsageDiagnostics{RequestedLimits: limits}})
 		}
@@ -452,7 +452,7 @@ func TestUsageTimingFinalizedAfterResponseAndRetainedAfterRestart(t *testing.T) 
 		if p == nil || p.RequestID == "" || p.FirstByteMS == nil || p.ExecutionMS == nil || p.QueueMS != 10 || p.AccountWaitMS != 5 || p.Attempts != 1 || len(p.Stages) != 1 {
 			t.Fatal(p)
 		}
-		if p.FirstGenerationMS == nil || p.GenerationMS == nil || *p.GenerationMS < 1 {
+		if p.FirstGenerationMS == nil || p.FirstTextMS == nil || *p.FirstTextMS < *p.FirstGenerationMS || p.GenerationMS == nil || *p.GenerationMS < 1 {
 			t.Fatal("generation window not persisted", p)
 		}
 	}

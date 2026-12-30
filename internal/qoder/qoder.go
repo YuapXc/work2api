@@ -136,7 +136,7 @@ func New(logLevel string) *Runtime {
 		if salt, err := account.EnsureMachineSalt(); err == nil {
 			cosy.SetInstallSalt(salt)
 		} else {
-			logger.Error("qoder: ensure machine salt: %v", err)
+			logger.Error("qoder: ensure machine salt: %T", err)
 		}
 		if st, err := account.LoadSettings(); err == nil && st != nil {
 			logger.SetLevel(st.LogLevel)
@@ -173,7 +173,7 @@ func (r *Runtime) detectLocal() []localcred.Credential {
 	r.localOnce.Do(func() {
 		creds, err := localcred.Detect()
 		if err != nil {
-			logger.Info("qoder: 本地凭据探测未命中: %v", err)
+			logger.Info("qoder: 本地凭据探测未命中: %T", err)
 			return
 		}
 		r.localCreds = creds
@@ -529,13 +529,13 @@ func (r *Runtime) refreshAccountModels(ctx context.Context, acct *account.Accoun
 	b, err := r.bridgeFor(ctx, acct, secret)
 	if err != nil {
 		r.markCatalogStale(key)
-		logger.Error("qoder: models bridge build failed: %v", err)
+		logger.Error("qoder: models bridge build failed: %T", err)
 		return err
 	}
 	models, err := b.ListAvailableModelsContext(ctx)
 	if err != nil {
 		r.markCatalogStale(key)
-		logger.Error("qoder: ListAvailableModels failed (%v), retaining last snapshot", err)
+		logger.Error("qoder: ListAvailableModels failed (%T), retaining last snapshot", err)
 		return fmt.Errorf("qoder model discovery failed: %v", err)
 	}
 	out := make([]provider.CatalogModel, 0, len(models))

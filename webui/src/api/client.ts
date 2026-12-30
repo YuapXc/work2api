@@ -138,7 +138,7 @@ export const api = {
   saveModelDefaults: (model: string, effort: string | null, window: number | null) =>
     http.post('/admin/models/defaults', { model, effort, window }),
   modelTest: (model: string, prompt: string) =>
-    http.post<unknown, { ok: boolean; model: string; latency_ms: number; content?: string; error?: string; finish_reason?: string }>(
+    http.post<unknown, { ok: boolean; model: string; latency_ms: number; content?: string; error?: string; source?: string; finish_reason?: string }>(
       '/admin/models/test',
       { model, prompt },
       { timeout: 100000 },

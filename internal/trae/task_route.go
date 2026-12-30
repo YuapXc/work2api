@@ -24,6 +24,7 @@ type taskRoute struct {
 type taskAttempt struct {
 	before          taskRoute
 	attempted       bool
+	oversize        bool
 	preferred       bool
 	refusal         error
 	channelRejected bool
@@ -138,6 +139,10 @@ func (t *taskAttempt) try(ctx context.Context, r *Runtime, ref provider.AccountR
 	}
 	effort, _ := info.NativeEffort(protocol.ExplicitReasoningEffort(body))
 	req, err := taskRequest(identity, info.ID, conv, effort, prompt, system, tools)
+	if err == errTaskInputLimit {
+		t.oversize = true
+		return nil
+	}
 	if err != nil {
 		return err
 	}

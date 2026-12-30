@@ -56,7 +56,7 @@ func StartLogin(region Region) (*OAuthSession, error) {
 	params.Set("client_id", oauthClientID)
 	loginURL := ep.DeviceLoginBase + "?" + params.Encode()
 
-	logger.Info("OAuth: StartLogin loginID=%s region=%s", loginID, region)
+	logger.Info("OAuth: StartLogin region=%s", region)
 
 	pendingMu.Lock()
 	for id, p := range pending {
@@ -87,15 +87,14 @@ func StartLogin(region Region) (*OAuthSession, error) {
 
 // WaitLogin 等待用户完成 OAuth 授权
 func WaitLogin(loginID string, claims ...func(string) error) (*Account, error) {
-	logger.Debug("OAuth: WaitLogin called loginID=%s", loginID)
 
 	pendingMu.Lock()
 	p := pending[loginID]
 	pendingMu.Unlock()
 
 	if p == nil || p.loginID != loginID {
-		logger.Error("OAuth: no pending login for id %s", loginID)
-		return nil, fmt.Errorf("no pending login for id %s", loginID)
+		logger.Error("OAuth: no pending login")
+		return nil, fmt.Errorf("no pending login")
 	}
 
 	defer func() {
@@ -128,10 +127,10 @@ func WaitLogin(loginID string, claims ...func(string) error) (*Account, error) {
 			logger.Info("OAuth: Got token, building account")
 			acct, err := buildAccountFromToken(p.ctx, deviceToken, refreshToken, p.region, ep, claims...)
 			if err != nil {
-				logger.Error("OAuth: Build account error: %v", err)
+				logger.Error("OAuth: Build account error: %T", err)
 				return nil, err
 			}
-			logger.Info("OAuth: Success! Account: %s", acct.Name)
+			logger.Info("OAuth: Success")
 			return acct, nil
 		}
 	}
@@ -152,8 +151,6 @@ func pollToken(ctx context.Context, nonce, verifier string, ep Endpoints) (strin
 		ep.PollEndpoint,
 		url.QueryEscape(nonce),
 		url.QueryEscape(verifier))
-
-	logger.Debug("OAuth: Polling %s", ep.PollEndpoint)
 
 	result, err := oauthJSON(ctx, reqURL, "")
 	if err != nil {
@@ -342,20 +339,8 @@ func FetchQuotaContext(ctx context.Context, token string, region Region) (*Quota
 		ExpiresAt:       int64(toFloat(result, "expiresAt")),
 	}
 
-	if uq := extractBucket(result, "userQuota"); uq != nil {
-		info.UserQuota = uq
-		logger.Debug("FetchQuota userQuota: %+v", uq)
-	} else {
-		logger.Debug("FetchQuota userQuota missing")
-	}
-
-	if aq := extractBucket(result, "addOnQuota"); aq != nil {
-		info.AddonQuota = aq
-		logger.Debug("FetchQuota addonQuota: %+v", aq)
-	} else {
-		logger.Debug("FetchQuota addonQuota missing")
-	}
-
+	info.UserQuota = extractBucket(result, "userQuota")
+	info.AddonQuota = extractBucket(result, "addOnQuota")
 	info.DedicatedPackages = extractDedicatedPackages(result)
 	return info, nil
 }

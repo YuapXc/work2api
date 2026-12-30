@@ -30,7 +30,7 @@ export function resultLabel(r: Partial<UsageRecord>) {
   if (reason === 'content_filter') return '审核拒绝'
   if (r.status === 'incomplete') return reason === 'length' ? '输出上限' : '输出未完成'
   if (r.status === 'ok') return reason === 'tool_calls' ? '工具调用' : '成功'
-  return ({cancelled:'已取消',timeout:'超时',response_limit:'响应过大',local_network:'网络异常'} as Record<string,string>)[r.diagnostics?.error_kind || ''] || '失败'
+  return ({cancelled:'已取消',timeout:'超时',response_limit:'响应过大',local_network:'网络异常',channel_denied:'渠道拒绝',soft_rate:'上游限流',model_cooldown:'模型冷却',account_cooldown:'账号冷却'} as Record<string,string>)[r.diagnostics?.error_kind || ''] || '失败'
 }
 export function resultClass(r: Partial<UsageRecord>) {
   return r.status === 'ok' ? 'border-live/25 bg-live/10 text-live' : r.status === 'incomplete' ? 'border-warn/25 bg-warn/10 text-warn' : 'border-fault/25 bg-fault/10 text-fault'

@@ -270,6 +270,7 @@ export interface UsageDiagnostics {
     total_ms: number
     first_byte_ms?: number
 	first_generation_ms?: number
+	first_text_ms?: number
 	generation_ms?: number
     execution_ms?: number
     attempts: number

@@ -162,6 +162,10 @@ func postWithBillingHeaders(ctx context.Context, headers map[string]string, url 
 	switch {
 	case resp.StatusCode == 401:
 		noteQuery(ctx, "unauthorized", nil)
+		if q, ok := ctx.Value(queryKey{}).(*QueryError); ok {
+			q.InvalidToken = strings.Contains(strings.ToLower(resp.Header.Get("WWW-Authenticate")), "invalid_token")
+			q.Bare401 = !q.InvalidToken
+		}
 	case resp.StatusCode == 403:
 		noteQuery(ctx, "forbidden", nil)
 	case resp.StatusCode >= 500:
@@ -195,6 +199,15 @@ func postWithBillingHeaders(ctx context.Context, headers map[string]string, url 
 			noteQuery(ctx, "invalid_response", nil)
 		}
 		return map[string]any{}, resp.StatusCode, nil
+	}
+	if resp.StatusCode == 401 {
+		if q, ok := ctx.Value(queryKey{}).(*QueryError); ok {
+			nested, _ := data["error"].(map[string]any)
+			q.InvalidToken = q.InvalidToken || data["error"] == "invalid_token" || nested["code"] == "invalid_token"
+			if num(data["code"]) != 0 || num(nested["code"]) != 0 || q.InvalidToken {
+				q.Bare401 = false
+			}
+		}
 	}
 	if code := data["code"]; code == float64(12153) || code == "12153" {
 		noteQuery(ctx, "login_expired", nil)
@@ -895,9 +908,11 @@ func FetchCredits(ctx context.Context, mgr Credential) (*Credit, error) {
 
 type queryKey struct{}
 type QueryError struct {
-	Kind   string
-	Reason string
-	cause  error
+	Bare401      bool
+	InvalidToken bool
+	Kind         string
+	Reason       string
+	cause        error
 }
 
 func (e *QueryError) Unwrap() error { return e.cause }
@@ -915,6 +930,9 @@ func (e *QueryError) message() string {
 	case "incomplete":
 		return "额度明细读取不完整，保留上次额度"
 	case "unauthorized":
+		if e.Bare401 {
+			return "额度接口暂未通过鉴权，已保留登录状态，请稍后重试"
+		}
 		return "额度接口鉴权失败，请重新授权"
 	case "credential":
 		return "无法获取有效授权，请核实登录状态"
@@ -1000,10 +1018,12 @@ func CheckinStatus(ctx context.Context, mgr Credential) (CheckinResult, error) {
 	return CheckinResult{Outcome: "available"}, nil
 }
 
-func MeterRejectsAuthorization(ctx context.Context, endpoint string, headers map[string]string) bool {
+func MeterRejectsAuthorization(ctx context.Context, endpoint string, headers map[string]string) (denied, bare bool) {
+	observation := &QueryError{}
+	ctx = context.WithValue(ctx, queryKey{}, observation)
 	data, status, _, err := readMeter(ctx, endpoint, withBillingIdentity(headers))
 	code := knownCredit(data["code"])
-	return err == nil && (status == http.StatusUnauthorized || code != nil && *code == 12153)
+	return err == nil && (status == http.StatusUnauthorized || code != nil && *code == 12153), observation.Bare401
 }
 
 func CheckinIfAvailable(ctx context.Context, mgr Credential) (CheckinResult, error) {

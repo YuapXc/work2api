@@ -223,15 +223,17 @@ func (s *Server) adminAccountTest(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &api) {
 			rec.code = api.Status
 			detail, _ := api.Body["error"].(map[string]any)
-			if api.Status == 429 && detail["code"] == int64(4011) && rt.Name() == "trae" {
-				result.Message, _ = detail["message"].(string)
-				result.Code = "4011"
-				result.Source = "upstream"
-			} else if detail["type"] == "account_cooldown" {
-				result.Source = "gateway_cooldown"
+			switch source := testErrorSource(detail); source {
+			case "upstream":
+				if rt.Name() == "trae" {
+					result.Message, _ = detail["message"].(string)
+					result.Code, result.Source = "4011", source
+				}
+			case "gateway_cooldown":
+				result.Source = source
 				result.Message = "账号正在网关冷却，本次未发送到上游"
-			} else if detail["source"] == "gateway_selection" {
-				result.Source = "gateway_selection"
+			case "gateway_selection":
+				result.Source = source
 				result.Message, _ = detail["message"].(string)
 			}
 			if api.RetryAfter > 0 {

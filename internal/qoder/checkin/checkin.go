@@ -436,10 +436,10 @@ func readDailyCheckinStats(ctx context.Context, deviceToken string, res *Checkin
 	// full campaigns request timeout. Parent cancellation still takes priority.
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	status, body, raw := doCheckinRequest(ctx, "GET", "/sash/api/v1/me/daily-check-in/status", deviceToken, nil)
+	status, body, _ := doCheckinRequest(ctx, "GET", "/sash/api/v1/me/daily-check-in/status", deviceToken, nil)
 	if status != 200 {
 		if status != 404 && status != 401 {
-			logger.Info("[Checkin] daily-check-in/status HTTP %d: %s", status, truncate(raw, 150))
+			logger.Info("[Checkin] daily-check-in/status HTTP %d", status)
 		}
 		return
 	}
@@ -449,9 +449,6 @@ func readDailyCheckinStats(ctx context.Context, deviceToken string, res *Checkin
 	if json.Unmarshal(b, &st) != nil || st.Status == "" {
 		return
 	}
-	logger.Info("[Checkin] daily-check-in(status only) state=%s key=%s streak=%d",
-		st.Status, st.CampaignKey, st.CurrentStreakDays)
-
 	// 仅当 legacy 返回非 0 统计时才补充（DISABLED 时恒 0，不覆盖本地数据）
 	if st.CurrentStreakDays > 0 || st.TotalClaimDays > 0 {
 		if st.CurrentStreakDays > res.StreakDays {
@@ -644,7 +641,7 @@ func CheckinAllContext(ctx context.Context, skip ...func(string) bool) []Checkin
 			}
 		}
 		r := checkinAccount(ctx, acct)
-		logger.Info("[Checkin] account=%s status=%s msg=%s", r.Account, r.Status, r.Message)
+		logger.Info("[Checkin] status=%s", r.Status)
 		return r
 	})
 }
@@ -711,7 +708,7 @@ func CheckinOne(accountID string) CheckinResult {
 		}
 	}
 	r := checkinAccount(ctx, acct)
-	logger.Info("[Checkin] single account=%s status=%s msg=%s", r.Account, r.Status, r.Message)
+	logger.Info("[Checkin] single status=%s", r.Status)
 	return r
 }
 

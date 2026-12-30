@@ -26,6 +26,10 @@ func (s *Server) persistUsageTiming(rows *usageTimingRows, t streamwatch.TimingS
 		ms := t.FirstByte.Milliseconds()
 		value.FirstByteMS = &ms
 	}
+	if t.TextSeen {
+		ms := t.FirstText.Milliseconds()
+		value.FirstTextMS = &ms
+	}
 	if t.GenerationEvents > 0 {
 		first := t.FirstGeneration.Milliseconds()
 		value.FirstGenerationMS = &first

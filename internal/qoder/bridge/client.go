@@ -143,8 +143,6 @@ func (c *BearerClient) callCatalogGet(ctx context.Context, fullURL, clientType s
 	if resp.StatusCode != 200 {
 		return nil, NewUpstreamError(resp.StatusCode, string(data))
 	}
-	preview := string(data[:min(len(data), 2000)])
-	logger.Debug("callGet %s response (%d bytes): %s", fullURL, len(data), preview)
 	var result map[string]interface{}
 	err = json.Unmarshal(data, &result)
 	return result, err
@@ -188,8 +186,8 @@ func (c *BearerClient) callPost(fullURL string, jsonBody interface{}) (map[strin
 		if err != nil {
 			lastErr = err
 			if IsTransientTransport(err) && attempt < TransientMaxRetries {
-				logger.Info("transient transport error on POST %s (try %d/%d): %s - retry in %ds",
-					fullURL, attempt+1, TransientMaxRetries+1, err.Error(), attempt+1)
+				logger.Info("transient transport error on POST (try %d/%d): %T - retry in %ds",
+					attempt+1, TransientMaxRetries+1, err, attempt+1)
 				continue
 			}
 			return nil, WrapTransportError(err)
@@ -199,8 +197,8 @@ func (c *BearerClient) callPost(fullURL string, jsonBody interface{}) (map[strin
 		if resp.StatusCode != 200 {
 			detail := string(data)
 			if IsTransientUpstream(resp.StatusCode, detail) && attempt < TransientMaxRetries {
-				logger.Info("transient upstream HTTP %d on POST %s (try %d/%d) - retry in %ds",
-					resp.StatusCode, fullURL, attempt+1, TransientMaxRetries+1, attempt+1)
+				logger.Info("transient upstream HTTP %d on POST (try %d/%d) - retry in %ds",
+					resp.StatusCode, attempt+1, TransientMaxRetries+1, attempt+1)
 				continue
 			}
 			return nil, NewUpstreamError(resp.StatusCode, detail)
@@ -267,8 +265,8 @@ func (c *BearerClient) openStreamLines(ctx context.Context, fullURL string, json
 				return ctx.Err()
 			}
 			if IsTransientTransport(err) && attempt < TransientMaxRetries {
-				logger.Info("transient transport error opening stream %s (try %d/%d): %s - retry in %ds",
-					fullURL, attempt+1, TransientMaxRetries+1, err.Error(), attempt+1)
+				logger.Info("transient transport error opening stream (try %d/%d): %T - retry in %ds",
+					attempt+1, TransientMaxRetries+1, err, attempt+1)
 				continue
 			}
 			return &streamOpenError{WrapTransportError(err)}
@@ -280,8 +278,8 @@ func (c *BearerClient) openStreamLines(ctx context.Context, fullURL string, json
 			}
 			detail := string(body)
 			if IsTransientUpstream(resp.StatusCode, detail) && attempt < TransientMaxRetries {
-				logger.Info("transient upstream HTTP %d opening stream %s (try %d/%d) - retry in %ds",
-					resp.StatusCode, fullURL, attempt+1, TransientMaxRetries+1, attempt+1)
+				logger.Info("transient upstream HTTP %d opening stream (try %d/%d) - retry in %ds",
+					resp.StatusCode, attempt+1, TransientMaxRetries+1, attempt+1)
 				continue
 			}
 			upstream := NewUpstreamError(resp.StatusCode, detail)

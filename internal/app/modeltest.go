@@ -179,12 +179,8 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 				if code := e["code"]; code != nil {
 					resp["code"] = code
 				}
-				if rec.code == 429 && e["code"] == float64(4011) {
-					resp["source"] = "upstream"
-				} else if e["type"] == "account_cooldown" {
-					resp["source"] = "gateway_cooldown"
-				} else if e["source"] == "gateway_selection" {
-					resp["source"] = "gateway_selection"
+				if source := testErrorSource(e); source != "" {
+					resp["source"] = source
 				}
 			}
 		}
@@ -230,4 +226,20 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 	resp["ok"] = true
 	resp["content"] = content
 	writeJSON(w, 200, resp)
+}
+
+func testErrorSource(detail map[string]any) string {
+	if detail["type"] == "account_cooldown" {
+		return "gateway_cooldown"
+	}
+	if detail["type"] == "model_cooldown" || detail["source"] == "gateway_selection" {
+		return "gateway_selection"
+	}
+	if detail["type"] == "channel_rejected" || detail["type"] == "rate_limit_exceeded" {
+		switch detail["code"] {
+		case int64(4011), float64(4011), "4011", 4011:
+			return "upstream"
+		}
+	}
+	return ""
 }

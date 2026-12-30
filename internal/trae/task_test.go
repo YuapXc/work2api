@@ -180,6 +180,57 @@ func TestTaskHTTPRefusal(t *testing.T) {
 		}
 	}
 }
+func TestTaskInputLimit(t *testing.T) {
+	a := &auth.Auth{UID: "one", Variant: "cn", AccessToken: "fixture"}
+	for _, tc := range []struct {
+		prompt string
+		over   bool
+	}{
+		{strings.Repeat("x", (taskInputLimit-140)/2), false},
+		{strings.Repeat("x", (taskInputLimit-140)/2+1), true},
+		{strings.Repeat("\"", 45000), true},
+		{strings.Repeat("中", 40000), false},
+	} {
+		_, err := taskRequest(a, "m", conversationID(""), "", tc.prompt, "", nil)
+		if (err == errTaskInputLimit) != tc.over || err != nil && !tc.over {
+			t.Fatal(len(tc.prompt), err)
+		}
+	}
+	for _, mode := range []string{"preferred", "fallback", "sse", "success"} {
+		t.Run(mode, func(t *testing.T) {
+			var n atomic.Int32
+			r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path != upstream.EpChat {
+					t.Error("oversize task sent")
+				}
+				n.Add(1)
+				switch mode {
+				case "success":
+					io.WriteString(w, "event: output\ndata: {\"response\":\"OK\"}\n\nevent: done\ndata: {}\n\n")
+				case "sse":
+					io.WriteString(w, "event: error\ndata: {\"code\":4011}\n\n")
+				default:
+					w.WriteHeader(429)
+					io.WriteString(w, `{"code":4011}`)
+				}
+			})
+			account := taskAccount(a, "qwen4-max")
+			r.accounts[accountID(a.UID)] = account
+			if mode != "fallback" {
+				account.task = taskRoute{a, time.Now().Add(time.Hour)}
+			}
+			before := account.task
+			req := taskInput("qwen4-max", false)
+			req.Payload["messages"] = []any{map[string]any{"role": "user", "content": strings.Repeat("a", 131072)}}
+			_, err := r.Serve(t.Context(), req)
+			var api *provider.APIError
+			if n.Load() != 1 || account.task != before || (mode == "success" && err != nil) || (mode != "success" && (!errors.As(err, &api) || api.Status != 400)) {
+				t.Fatal(n.Load(), err)
+			}
+		})
+	}
+}
+
 func BenchmarkTaskRequestLong(b *testing.B) {
 	for _, n := range []int{65536, 1048576} {
 		for _, style := range []string{"text", "code"} {
@@ -196,6 +247,9 @@ func BenchmarkTaskRequestLong(b *testing.B) {
 				for i := 0; i < b.N; i++ {
 					prompt, sys, tools := taskPrompt(body)
 					req, err := taskRequest(a, "m", conversationID(""), "", prompt, sys, tools)
+					if err == errTaskInputLimit && n >= taskInputLimit {
+						continue
+					}
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -594,5 +648,58 @@ func TestTaskHistoryDelivery(t *testing.T) {
 	}
 	if sends.Load() != 2 {
 		t.Fatal(sends.Load())
+	}
+}
+
+func TestTaskInlineFile(t *testing.T) {
+	body, ok := taskContent([]any{map[string]any{"type": "file", "file": map[string]any{"filename": "a.md", "file_data": "T0s="}}, map[string]any{"type": "input_file", "filename": "bad.txt", "file_data": "QQBC"}}, true, nil)
+	if !ok || !strings.Contains(body, "OK") || !strings.Contains(body, "not read") {
+		t.Fatal(body)
+	}
+}
+
+func TestModelDenialAcrossIdentities(t *testing.T) {
+	r := fixtureRuntime(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected upstream call") })
+	cn := &auth.Auth{UID: "test", Variant: "cn", AccessToken: "fixture"}
+	solo := &auth.Auth{UID: "test", Variant: "solo", AccessToken: "fixture"}
+	a := taskAccount(cn, "m")
+	a.Identities["solo"] = solo
+	vision := false
+	a.Catalogs["solo"] = []upstream.ModelInfo{{ID: "m", Multimodal: &vision}, {ID: "m-1214"}}
+	a.mergeModels()
+	id := accountID("test")
+	r.accounts[id] = a
+	now := time.Now()
+	a.channelDenials = map[channelKey]time.Time{{cn, "m"}: now.Add(50 * time.Second), {solo, "m"}: now.Add(12 * time.Second)}
+	check := func(image bool, kind string, retry int) {
+		t.Helper()
+		selected, err := r.selectAccountFor(taskInput("M", false), "M", "", nil, nil, image)
+		if kind == "" {
+			if selected != id || err != nil {
+				t.Fatal(selected, err)
+			}
+			return
+		}
+		var api *provider.APIError
+		if !errors.As(err, &api) || asBillingMap(api.Body["error"])["type"] != kind || api.RetryAfter < retry-1 || api.RetryAfter > retry {
+			t.Fatal(err, api)
+		}
+	}
+	check(false, "model_cooldown", 12)
+	check(true, "model_cooldown", 50)
+	data := r.AdminData(t.Context())
+	rows, _ := data.Models[0]["accounts"].([]map[string]any)
+	if len(rows) != 1 || rows[0]["model_cooldown_until"] != float64(a.channelDenials[channelKey{solo, "m"}].UnixMilli())/1000 || data.Models[1]["accounts"] != nil || data.Accounts[0]["healthy"] != true {
+		t.Fatal(data.Models)
+	}
+	a.Cooldown = now.Add(30 * time.Second)
+	check(false, "account_cooldown", 30)
+	a.Cooldown = time.Time{}
+	a.ModelCooldowns = map[*auth.Auth]map[string]time.Time{cn: {"m": now.Add(time.Hour)}}
+	check(false, "model_cooldown", 12)
+	delete(a.channelDenials, channelKey{solo, "m"})
+	check(false, "", 0)
+	if r.AdminData(t.Context()).Models[0]["accounts"] != nil {
+		t.Fatal("alternate identity is available")
 	}
 }

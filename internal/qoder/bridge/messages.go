@@ -2,8 +2,11 @@ package bridge
 
 import (
 	"encoding/json"
+	"maps"
 	"regexp"
 	"strings"
+
+	"work2api/internal/core/protocol"
 )
 
 var claudeCodeIdentity = regexp.MustCompile(`You\s+are\s+Claude\s+Code,\s+Anthropic's\s+official\s+CLI\s+for\s+Claude(?:,\s+running\s+within\s+the\s+Claude\s+Agent\s+SDK)?\.`)
@@ -254,12 +257,34 @@ func normalizeOutboundMessages(msgs []interface{}) []interface{} {
 	return msgs
 }
 
+func inlineFileParts(parts []any) []any {
+	var fixed []any
+	for i, raw := range parts {
+		part, _ := raw.(map[string]any)
+		switch part["type"] {
+		case "file", "input_file", "document":
+			if fixed == nil {
+				fixed = append([]any(nil), parts...)
+			}
+			fixed[i] = map[string]any{"type": "text", "text": protocol.AttachmentText(part)}
+		}
+	}
+	return fixed
+}
+
 func ConvertIncomingMessage(msg map[string]interface{}, toolsEnabled bool) map[string]interface{} {
 	role, _ := msg["role"].(string)
 	content := msg["content"]
 
 	// Handle Claude Messages API content blocks (array of typed blocks)
 	if contentArr, ok := content.([]interface{}); ok && len(contentArr) > 0 {
+		if role == "user" {
+			if parts := inlineFileParts(contentArr); parts != nil {
+				msg = maps.Clone(msg)
+				content = parts
+				msg["content"] = parts
+			}
+		}
 		firstBlock, _ := contentArr[0].(map[string]interface{})
 		blockType, _ := firstBlock["type"].(string)
 
