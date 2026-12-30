@@ -895,7 +895,7 @@ func (s *Server) dispatchModelRoute(w http.ResponseWriter, r *http.Request, prot
 			}
 			return true
 		}
-		if i == len(members)-1 || result.noReplay || !proxy.canTryNext(attempt.EffectiveModel) {
+		if !proxy.fallback || result.noReplay || !proxy.canTryNext(attempt.EffectiveModel) {
 			proxy.finish()
 			return true
 		}
@@ -914,18 +914,29 @@ func (w *routeWriter) canTryNext(model string) bool {
 			Reason  string          `json:"reason"`
 		} `json:"error"`
 	}
-	if w.status == 429 || w.status >= 500 {
-		if json.Unmarshal(w.errorBody.Bytes(), &body) == nil {
-			switch body.Error.Type {
-			case "internal_task_error", "response_too_large", "reply_loop":
-				return false
-			}
-			return string(body.Error.Code) != `"reply_loop"`
-		}
-		return true
-	}
+	transient := w.status == 429 || w.status >= 500
 	if json.Unmarshal(w.errorBody.Bytes(), &body) != nil {
+		return transient
+	}
+	switch body.Error.Type {
+	case "internal_task_error", "response_too_large", "reply_loop":
 		return false
+	}
+	if string(body.Error.Code) == `"reply_loop"` {
+		return false
+	}
+	channel, _, _ := strings.Cut(physicalModel(model), "/")
+	code := strings.Trim(string(body.Error.Code), `"`)
+	if channel == "trae" && (w.status == 400 || w.status == 403) {
+		switch body.Error.Type {
+		case "channel_rejected", "rate_limit_exceeded":
+			return code == "4011"
+		case "model_cooldown", "account_cooldown":
+			return true
+		}
+	}
+	if transient {
+		return true
 	}
 	if w.status == 400 || w.status == 413 || w.status == 422 {
 		if body.Error.Type == "context_length_exceeded" || string(body.Error.Code) == `"context_length_exceeded"` {
@@ -936,11 +947,9 @@ func (w *routeWriter) canTryNext(model string) bool {
 			return true
 		}
 	}
-	channel, _, _ := strings.Cut(physicalModel(model), "/")
 	if (w.status != 400 || channel != "workbuddy") && (channel != "trae" || w.status != 403 && w.status != 400) {
 		return false
 	}
-	code := strings.Trim(string(body.Error.Code), `"`)
 	return channel == "workbuddy" && (code == "11133" || code == "11166" || code == "model_not_found" && body.Error.Reason == "model_offline") ||
 		channel == "trae" && body.Error.Type == "model_unavailable" &&
 			(w.status == 403 && code == "1005" || w.status == 400 && code == "4001")

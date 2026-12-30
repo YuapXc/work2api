@@ -657,3 +657,49 @@ func TestTaskInlineFile(t *testing.T) {
 		t.Fatal(body)
 	}
 }
+
+func TestModelDenialAcrossIdentities(t *testing.T) {
+	r := fixtureRuntime(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected upstream call") })
+	cn := &auth.Auth{UID: "test", Variant: "cn", AccessToken: "fixture"}
+	solo := &auth.Auth{UID: "test", Variant: "solo", AccessToken: "fixture"}
+	a := taskAccount(cn, "m")
+	a.Identities["solo"] = solo
+	vision := false
+	a.Catalogs["solo"] = []upstream.ModelInfo{{ID: "m", Multimodal: &vision}, {ID: "m-1214"}}
+	a.mergeModels()
+	id := accountID("test")
+	r.accounts[id] = a
+	now := time.Now()
+	a.channelDenials = map[channelKey]time.Time{{cn, "m"}: now.Add(50 * time.Second), {solo, "m"}: now.Add(12 * time.Second)}
+	check := func(image bool, kind string, retry int) {
+		t.Helper()
+		selected, err := r.selectAccountFor(taskInput("M", false), "M", "", nil, nil, image)
+		if kind == "" {
+			if selected != id || err != nil {
+				t.Fatal(selected, err)
+			}
+			return
+		}
+		var api *provider.APIError
+		if !errors.As(err, &api) || asBillingMap(api.Body["error"])["type"] != kind || api.RetryAfter < retry-1 || api.RetryAfter > retry {
+			t.Fatal(err, api)
+		}
+	}
+	check(false, "model_cooldown", 12)
+	check(true, "model_cooldown", 50)
+	data := r.AdminData(t.Context())
+	rows, _ := data.Models[0]["accounts"].([]map[string]any)
+	if len(rows) != 1 || rows[0]["model_cooldown_until"] != float64(a.channelDenials[channelKey{solo, "m"}].UnixMilli())/1000 || data.Models[1]["accounts"] != nil || data.Accounts[0]["healthy"] != true {
+		t.Fatal(data.Models)
+	}
+	a.Cooldown = now.Add(30 * time.Second)
+	check(false, "account_cooldown", 30)
+	a.Cooldown = time.Time{}
+	a.ModelCooldowns = map[*auth.Auth]map[string]time.Time{cn: {"m": now.Add(time.Hour)}}
+	check(false, "model_cooldown", 12)
+	delete(a.channelDenials, channelKey{solo, "m"})
+	check(false, "", 0)
+	if r.AdminData(t.Context()).Models[0]["accounts"] != nil {
+		t.Fatal("alternate identity is available")
+	}
+}

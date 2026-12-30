@@ -5,7 +5,7 @@ import { api } from '@/api/client'
 import type { FreeWindowEstimate, ProviderSummary, OAuthOption, ResourceSummary } from '@/types'
 import { toast } from '@/lib/toast'
 import { confirm } from '@/lib/confirm'
-import { credits as fmtCredits, dt, cooldown, int } from '@/lib/format'
+import { credits as fmtCredits, dt, cooldown, int, testSourceLabel } from '@/lib/format'
 import { providerMeta, siteLabel } from '@/lib/providers'
 import WPage from '@/components/ui/WPage.vue'
 import WCard from '@/components/ui/WCard.vue'
@@ -1126,7 +1126,7 @@ async function saveConfig() {
           <WButton :loading="testing" :disabled="checking || !checkModel || checkTarget?.raw.enabled === false" @click="runAccountTest">测试调用</WButton>
           <p v-if="checkTarget?.raw.enabled === false" class="text-micro text-faint">已手动停用的账号可做只读检查；实际调用需先由你启用。</p>
           <div v-if="modelTestResult" class="rounded-lg border border-line bg-bg/70 p-3 text-small" :class="modelTestResult.status === 'valid' ? 'text-live' : 'text-warn'">
-            <p>{{ modelTestResult.message }}<span v-if="modelTestResult.retry_after">（Retry-After: {{ modelTestResult.retry_after }}）</span></p><p class="mt-1 text-micro text-faint">{{ modelTestResult.model }} · {{ modelTestResult.latency_ms }} ms · {{ dt(modelTestResult.checked_at) }}</p>
+            <p><span v-if="testSourceLabel(modelTestResult.source)">{{ testSourceLabel(modelTestResult.source) }} · </span>{{ modelTestResult.message }}<span v-if="modelTestResult.retry_after">（Retry-After: {{ modelTestResult.retry_after }}）</span></p><p class="mt-1 text-micro text-faint">{{ modelTestResult.model }} · {{ modelTestResult.latency_ms }} ms · {{ dt(modelTestResult.checked_at) }}</p>
           </div>
         </section>
       </div>

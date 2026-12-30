@@ -273,6 +273,10 @@ func TestModelAndAccountDiagnosticResults(t *testing.T) {
 	upstream := provider.NewAPIError(429, "今日用量已达上限", "rate_limit_exceeded")
 	upstream.Body["error"].(map[string]any)["code"] = int64(4011)
 	upstream.RetryAfter = 120
+	denial := provider.NewAPIError(403, "当前入口拒绝 U002", "channel_rejected")
+	denial.Body["error"].(map[string]any)["code"] = "4011"
+	modelCooldown := provider.NewAPIError(429, "网关暂缓重试", "model_cooldown")
+	modelCooldown.RetryAfter = 17
 	cooldown := provider.NewAPIError(429, "账号正在网关冷却", "account_cooldown")
 	cooldown.RetryAfter = 21
 	selection := provider.NewAPIError(503, "暂无可用账号", "account_unavailable")
@@ -289,6 +293,8 @@ func TestModelAndAccountDiagnosticResults(t *testing.T) {
 		{"filtered", `{"choices":[{"finish_reason":"content-filter","message":{"content":"part"}}]}`, "未正常结束", "", "", nil},
 		{"failed", `{"choices":[{"finish_reason":"failed","message":{"content":"part"}}]}`, "未正常结束", "", "", nil},
 		{"4011", "", "今日用量", "upstream", "120", upstream},
+		{"denial", "", "当前入口拒绝 U002", "upstream", "", denial},
+		{"model-cooldown", "", "网关暂缓重试", "gateway_selection", "17", modelCooldown},
 		{"cooldown", "", "网关冷却", "gateway_cooldown", "21", cooldown},
 		{"selection", "", "暂无可用账号", "gateway_selection", "", selection},
 	} {
@@ -314,7 +320,7 @@ func TestModelAndAccountDiagnosticResults(t *testing.T) {
 				t.Fatalf("%s pinned=%t HTTP %d %s", tc.name, pinned, w.Code, w.Body)
 			}
 			pass := result["ok"] == true || result["status"] == "valid"
-			if pass != (tc.name == "ok" || tc.name == "long") || !strings.Contains(w.Body.String(), tc.message) || strings.Contains(w.Body.String(), "private") || strOr(result["source"], "") != tc.source || strOr(result["retry_after"], "") != tc.retry || strings.Contains(w.Body.String(), "4011") != (tc.name == "4011") {
+			if pass != (tc.name == "ok" || tc.name == "long") || !strings.Contains(w.Body.String(), tc.message) || strings.Contains(w.Body.String(), "private") || strOr(result["source"], "") != tc.source || strOr(result["retry_after"], "") != tc.retry || strings.Contains(w.Body.String(), "4011") != (tc.name == "4011" || tc.name == "denial") {
 				t.Errorf("%s pinned=%t result=%s", tc.name, pinned, w.Body)
 			}
 		}

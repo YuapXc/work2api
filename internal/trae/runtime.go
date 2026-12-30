@@ -118,19 +118,21 @@ func (a *accountState) modelIdentityFor(model string, image bool, available ...f
 	var fallbackModel string
 	for _, product := range products {
 		identity := a.Identities[product]
-		if identity == nil || len(available) > 0 && !available[0](identity) {
+		if identity == nil {
 			continue
 		}
 		for _, m := range a.Catalogs[product] {
 			if m.MatchesID(model) {
-				if !image {
+				if image && m.Multimodal != nil && !*m.Multimodal {
+					continue
+				}
+				if len(available) > 0 && !available[0](identity) {
+					continue
+				}
+				if !image || m.Multimodal != nil {
 					return a.Identities[product], m.ID
 				}
-				if m.Multimodal != nil {
-					if *m.Multimodal {
-						return a.Identities[product], m.ID
-					}
-				} else if fallback == nil {
+				if fallback == nil {
 					fallback, fallbackModel = a.Identities[product], m.ID
 				}
 			}
@@ -720,6 +722,9 @@ func (r *Runtime) AdminData(context.Context) provider.AdminData {
 	defer r.mu.Unlock()
 	data := provider.AdminData{DisplayName: "Trae", Capabilities: []string{"accounts", "models", "credits", "checkin", "add_account", "oauth", "local_import"}, Accounts: []map[string]any{}, Resources: []provider.ResourceSummary{}, Notes: "添加国内 IDE 或 Work/SOLO 账号；产品身份保留，模型调用自动选择符合条件的账号。"}
 	data.Maintenance = []provider.MaintenanceOption{{Key: "trae_settled_usage", Label: "回填已结算用量", Description: "默认关闭；国内个人网关额外查询已结算账单，最多等待3秒，结算完成立即返回；企业额度与直连不参与"}, {Key: "trae_max_mode", Label: "Trae Max 大窗口", Description: "实时目录明确支持且窗口更大时启用；关闭后使用默认窗口，更多输入可能增加消费"}, {Key: "trae_auto_quota", Label: "自动刷新 Trae 额度", Description: "启动自动读取一次；开启后每 30 分钟刷新，未知额度保持未知"}, {Key: "trae_auto_checkin", Label: "自动 Trae 签到", Description: "仅使用已授权设备身份，不轮换设备"}, {Key: "trae_long_rate_cooldown", Label: "持续 4011 延长冷却", Description: "默认关闭；国内账号持续限流或闲置后的首个请求被限流时，冷却至少 30 分钟，避免反复尝试"}}
+	now := time.Now()
+	accountRows := make(map[string]map[string]any, len(r.accounts))
+	denied := make(map[string]map[string]time.Time)
 	for id, a := range r.accounts {
 		label := a.Alias
 		if label == "" {
@@ -764,6 +769,19 @@ func (r *Runtime) AdminData(context.Context) provider.AdminData {
 			row["cooldown_until"] = float64(a.Cooldown.UnixMilli()) / 1000
 			row["cooldown_kind"] = a.CooldownKind.String()
 		}
+		accountRows[id] = row
+		for key, until := range a.channelDenials {
+			if !a.Enabled || !now.Before(until) || a.Identities[key.identity.Variant] != key.identity {
+				continue
+			}
+			access := a.modelAccess(key.model, false, now, r.identityAvailableLocked)
+			if access.channelUntil.After(now) && access.channelUntil.After(a.Cooldown) {
+				if denied[key.model] == nil {
+					denied[key.model] = make(map[string]time.Time)
+				}
+				denied[key.model][id] = access.channelUntil
+			}
+		}
 		if !a.QuotaAt.IsZero() {
 			row["quota_updated_at"] = float64(a.QuotaAt.Unix())
 		}
@@ -805,6 +823,24 @@ func (r *Runtime) AdminData(context.Context) provider.AdminData {
 			if key != "account_uids" {
 				item[key] = value
 			}
+		}
+		if blocked := denied[strings.TrimPrefix(model.ID, "trae/")]; len(blocked) > 0 {
+			ids, _ := model.Extra["account_uids"].([]string)
+			sort.Strings(ids)
+			rows := make([]map[string]any, 0, len(ids))
+			for _, id := range ids {
+				account := accountRows[id]
+				row := map[string]any{"uid": id, "label": account["label"], "healthy": account["healthy"]}
+				if until, ok := blocked[id]; ok {
+					row["healthy"], row["model_cooldown"] = false, true
+					row["model_cooldown_reason"] = "Trae 拒绝当前模型入口（U002），网关暂缓重试"
+					row["model_cooldown_until"] = float64(until.UnixMilli()) / 1000
+				} else if until := account["cooldown_until"]; until != nil {
+					row["cooldown_until"] = until
+				}
+				rows = append(rows, row)
+			}
+			item["accounts"] = rows
 		}
 		data.Models = append(data.Models, item)
 	}
@@ -910,21 +946,18 @@ func (r *Runtime) selectAccountFor(req provider.ServeRequest, model, session str
 		if !a.Enabled || tried[id] || !accountInScope(req.Caller, id, excluded) {
 			continue
 		}
-		if now.Before(a.Cooldown) && req.AppName != "model-test" && req.Caller.TestAccount == "" {
-			continue
-		}
-		if identity, _ := a.modelIdentityFor(model, image, func(candidate *auth.Auth) bool { return r.modelIdentityAvailableLocked(a, candidate, model) }); identity == nil {
-			if eligible, _ := a.modelIdentityFor(model, image, r.identityAvailableLocked); eligible != nil {
-				until := a.channelDenials[channelKey{eligible, strings.ToLower(model)}]
-				if now.Before(until) {
-					if channelUntil.IsZero() || until.Before(channelUntil) {
-						channelUntil = until
-					}
-				} else {
-					modelBlocked = true
-				}
+		access := a.modelAccess(model, image, now, r.identityAvailableLocked)
+		if !access.ready {
+			modelBlocked = modelBlocked || access.plan
+			if access.channelUntil.IsZero() {
+				continue
 			}
-			continue
+			if access.channelUntil.After(a.Cooldown) {
+				if channelUntil.IsZero() || access.channelUntil.Before(channelUntil) {
+					channelUntil = access.channelUntil
+				}
+				continue
+			}
 		}
 		if now.Before(a.Cooldown) {
 			if coolingUntil.IsZero() || a.Cooldown.Before(coolingUntil) {
@@ -973,7 +1006,11 @@ func (r *Runtime) selectAccountFor(req provider.ServeRequest, model, session str
 			return "", e
 		}
 		if !coolingUntil.IsZero() {
-			e := provider.NewAPIError(429, "可调用该模型的账号正在网关冷却，本次未发送到 Trae", "account_cooldown")
+			status := 503
+			if req.AppName == "model-test" || req.Caller.TestAccount != "" {
+				status = 429
+			}
+			e := provider.NewAPIError(status, "可调用该模型的账号正在网关冷却，本次未发送到 Trae", "account_cooldown")
 			e.RetryAfter = int(math.Ceil(coolingUntil.Sub(now).Seconds()))
 			return "", e
 		}

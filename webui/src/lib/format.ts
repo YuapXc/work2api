@@ -70,3 +70,12 @@ export function pct(n: number | undefined | null): string | null {
   if (n == null || !Number.isFinite(n) || n < 0 || n > 1) return null
   return Math.round(n * 100) + '%'
 }
+
+export function testSourceLabel(source?: string): string {
+  switch (source) {
+    case 'upstream': return '上游返回'
+    case 'gateway_selection': return '网关选路'
+    case 'gateway_cooldown': return '网关冷却'
+    default: return ''
+  }
+}

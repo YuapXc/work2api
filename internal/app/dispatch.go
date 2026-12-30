@@ -190,7 +190,23 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 	}
 	if !report.Recorded {
 		report.RequestedLimits = requestedLimits
-		s.o.logRuntimeUsageDiagnostic(report, string(proto), resolved, t0, principal.AppName, principal.UserID, principal.AppID, requestdiag.UsageDiagnostics(ctx), usageCtx)
+		diagnostics := requestdiag.UsageDiagnostics(ctx)
+		var api *provider.APIError
+		if rt.Name() == "trae" && errors.As(err, &api) && report.Status == "error" {
+			if diagnostics == nil {
+				diagnostics = &store.UsageDiagnostics{}
+			}
+			detail, _ := api.Body["error"].(map[string]any)
+			switch detail["type"] {
+			case "channel_rejected":
+				diagnostics.ErrorKind = "channel_denied"
+			case "rate_limit_exceeded":
+				diagnostics.ErrorKind = "soft_rate"
+			case "model_cooldown", "account_cooldown":
+				diagnostics.ErrorKind, _ = detail["type"].(string)
+			}
+		}
+		s.o.logRuntimeUsageDiagnostic(report, string(proto), resolved, t0, principal.AppName, principal.UserID, principal.AppID, diagnostics, usageCtx)
 	}
 	if !report.Recorded {
 		streamwatch.Outcome(r.Context(), report.Status)

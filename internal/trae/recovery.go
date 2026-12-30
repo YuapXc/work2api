@@ -316,17 +316,49 @@ func (a *accountState) denyChannel(identity *auth.Auth, model string) {
 	}
 }
 
-func (r *Runtime) modelIdentityAvailableLocked(a *accountState, identity *auth.Auth, model string) bool {
-	now := time.Now()
-	if !r.identityAvailableLocked(identity) {
-		return false
+type modelAccess struct {
+	ready, plan  bool
+	channelUntil time.Time
+}
+
+func (a *accountState) modelAccess(model string, image bool, now time.Time, authorized func(*auth.Auth) bool) modelAccess {
+	var access modelAccess
+	identity, _ := a.modelIdentityFor(model, image, func(candidate *auth.Auth) bool {
+		if !authorized(candidate) {
+			return false
+		}
+		return access.allow(a, candidate, model, now)
+	})
+	if identity != nil {
+		return modelAccess{ready: true}
 	}
+	return access
+}
+
+func (access *modelAccess) allow(a *accountState, identity *auth.Auth, model string, now time.Time) bool {
 	if len(a.ModelCooldowns) == 0 && len(a.channelDenials) == 0 {
 		return true
 	}
 	key := strings.ToLower(model)
-	return !now.Before(a.ModelCooldowns[identity][key]) && !now.Before(a.channelDenials[channelKey{identity, key}])
+	until := a.channelDenials[channelKey{identity, key}]
+	if plan := a.ModelCooldowns[identity][key]; now.Before(plan) && !plan.Before(until) {
+		access.plan = true
+		return false
+	}
+	if !now.Before(until) {
+		return true
+	}
+	if access.channelUntil.IsZero() || until.Before(access.channelUntil) {
+		access.channelUntil = until
+	}
+	return false
 }
+
+func (r *Runtime) modelIdentityAvailableLocked(a *accountState, identity *auth.Auth, model string) bool {
+	var access modelAccess
+	return r.identityAvailableLocked(identity) && access.allow(a, identity, model, time.Now())
+}
+
 func (r *Runtime) coolRejection(id, model string, identity *auth.Auth, kind upstream.ErrKind, delay time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
