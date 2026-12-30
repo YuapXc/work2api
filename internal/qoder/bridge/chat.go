@@ -163,7 +163,7 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 
 		err := b.CallQoderWithOpts(callCtx, InferAgent(model), messages, model, tools, requestCallOpts(req), func(d Delta) {
 			if d.Err != nil {
-				logger.Error("[Chat][%s] upstream error in stream callback: %v", reqID, d.Err)
+				logger.Error("[Chat][%s] upstream error in stream callback: %T", reqID, d.Err)
 				return
 			}
 			result.updateUsage(d, &totalInputTokens, &totalOutputTokens)
@@ -185,7 +185,7 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 			}
 			data, err := json.Marshal(chunk)
 			if err != nil {
-				logger.Error("[Chat][%s] marshal chunk failed: %v", reqID, err)
+				logger.Error("[Chat][%s] marshal chunk failed: %T", reqID, err)
 				return
 			}
 			send("data: " + string(data) + "\n\n")
@@ -198,7 +198,7 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 			return result, writeErr
 		}
 		if err != nil {
-			logger.Error("[Chat][%s] stream 请求失败: %v (耗时 %dms)", reqID, err, time.Since(startTime).Milliseconds())
+			logger.Error("[Chat][%s] stream 请求失败: %T (耗时 %dms)", reqID, err, time.Since(startTime).Milliseconds())
 			detail := wireError(err, "qoder_error")
 			if !opened && (detail["type"] == ErrTypeContentFilter || detail["type"] == ErrTypeContextLength) {
 				WriteErr(w, err)
@@ -247,7 +247,7 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 		result.Output = full.String()
 		result.Reasoning = reasoning.String()
 		if err != nil {
-			logger.Error("[Chat][%s] 请求失败: %v (耗时 %dms)", reqID, err, time.Since(startTime).Milliseconds())
+			logger.Error("[Chat][%s] 请求失败: %T (耗时 %dms)", reqID, err, time.Since(startTime).Milliseconds())
 			WriteErr(w, err)
 			return result, err
 		}

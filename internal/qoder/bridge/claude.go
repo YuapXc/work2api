@@ -194,7 +194,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 			return result, writeErr
 		}
 		if err != nil {
-			logger.Error("[Claude][%s] stream 请求失败: %v (耗时 %dms)", reqID, err, time.Since(startTime).Milliseconds())
+			logger.Error("[Claude][%s] stream 请求失败: %T (耗时 %dms)", reqID, err, time.Since(startTime).Milliseconds())
 			detail := wireError(err, "api_error")
 			if !opened && (detail["type"] == ErrTypeContentFilter || detail["type"] == ErrTypeContextLength) {
 				WriteClaudeErr(w, err)
@@ -281,7 +281,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 		result.Output = full.String()
 		result.Reasoning = reasoningBuf.String()
 		if err != nil {
-			logger.Error("[Claude][%s] 请求失败: %v (耗时 %dms)", reqID, err, time.Since(startTime).Milliseconds())
+			logger.Error("[Claude][%s] 请求失败: %T (耗时 %dms)", reqID, err, time.Since(startTime).Milliseconds())
 			WriteClaudeErr(w, err)
 			return result, err
 		}
@@ -336,7 +336,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 func (b *Bridge) HandleListModels(w http.ResponseWriter, r *http.Request) {
 	models, err := b.ListAvailableModels()
 	if err != nil {
-		logger.Error("[models] listAvailableModels failed: %v, using fallback", err)
+		logger.Error("[models] listAvailableModels failed: %T, using fallback", err)
 		models = nil
 	}
 	const fallbackContextWindow = 180000

@@ -43,7 +43,7 @@ func (d Delta) UpdateUsage(input, output *int) {
 func ExtractDelta(dataLine string) Delta {
 	var wrapper map[string]interface{}
 	if err := json.Unmarshal([]byte(dataLine), &wrapper); err != nil {
-		logger.Debug("[delta] unmarshal wrapper failed: %v (%d bytes)", err, len(dataLine))
+		logger.Debug("[delta] unmarshal wrapper failed: %T (%d bytes)", err, len(dataLine))
 		return Delta{}
 	}
 	// ---- 信封状态检查（第 3 步，hub iter_inner_sse 形态） ----
@@ -55,7 +55,7 @@ func ExtractDelta(dataLine string) Delta {
 	if raw, ok := wrapper["statusCodeValue"]; ok {
 		if status := toEnvelopeStatus(raw); status != 200 {
 			ue := NewUpstreamError(status, envelopeDetail(wrapper))
-			logger.Error("[delta] envelope statusCodeValue=%v -> %s", raw, ue.Message)
+			logger.Error("[delta] envelope statusCodeValue=%d", status)
 			return Delta{Err: ue}
 		}
 	}
@@ -66,7 +66,7 @@ func ExtractDelta(dataLine string) Delta {
 	}
 	var innerJSON map[string]interface{}
 	if err := jsonutil.UnmarshalPayload([]byte(inner), &innerJSON); err != nil {
-		logger.Debug("[delta] unmarshal inner failed: %v", err)
+		logger.Debug("[delta] unmarshal inner failed: %T", err)
 		return Delta{}
 	}
 	// Classify the original object before rendering prose. Rendering first loses
@@ -76,7 +76,7 @@ func ExtractDelta(dataLine string) Delta {
 		if err.ErrType == ErrTypeUpstream {
 			err.Message = fmt.Sprintf("upstream error code=%s: %s", code, describeUpstreamError(innerJSON))
 		}
-		logger.Error("[delta] %v", err)
+		logger.Error("[delta] business error: %s", err.ErrType)
 		return Delta{Err: err}
 	}
 	// 先捕获顶层 usage（上游可能在最后一个 chunk 中与 choices 一起返回），

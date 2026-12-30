@@ -123,7 +123,7 @@ watch(()=>[route.query.channel,route.query.account_uid],([channel,uid])=>{
  const a=c && typeof uid==='string'?uid:undefined
  if(c===filters.value.channel && a===filters.value.account_uid)return
  filters.value.channel=c;filters.value.account_uid=a
- if(page.value===1)loadLogs();else page.value=1
+ resetLogPage()
 })
 
 const filtersRead=useLiveRead(signal=>api.usageFilters(signal), f=>{
@@ -141,18 +141,22 @@ function syncAccountFilter(){void router.replace({query:{...route.query,channel:
 function applyFilter() {
  syncAccountFilter()
   filters.value.search = searchInput.value.trim() || undefined
-  // page 变化会触发 watch 加载；已在第 1 页时手动加载一次，避免重复请求
-  if (page.value === 1) loadLogs()
-  else page.value = 1
+  resetLogPage()
 }
 function resetFilter() {
   filters.value = {}
   syncAccountFilter()
   searchInput.value = ''
-  if (page.value === 1) loadLogs()
-  else page.value = 1
+  resetLogPage()
 }
-watch(page, loadLogs)
+const logFilterVersion = ref(0)
+function resetLogPage() {
+  page.value = 1
+  logFilterVersion.value++
+}
+watch([tab, page, logFilterVersion], () => {
+  if (tab.value === 'logs') void loadLogs()
+}, { flush: 'post', immediate: true })
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 
 // 详情
@@ -250,7 +254,6 @@ function loadTab(value: string) {
   if (value === 'logs') {
     void loadFilters().catch(() => {})
     void loadAccountLabels()
-    void loadLogs().catch(() => {})
   }
 }
 onMounted(() => loadTab(tab.value))

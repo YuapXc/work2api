@@ -86,9 +86,6 @@ func FetchUserInfoWithTokenContext(ctx context.Context, token string, region acc
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return nil, err
 	}
-	// DEBUG 用途排查原始 userinfo 响应结构：降为 Debug 级并截断至 500 字节，
-	// 默认日志级别不再落盘用户名/组织等 PII，保留低级别排查能力
-	logger.Debug("userinfo raw (%d bytes): %s", len(raw), truncate(string(raw), 500))
 	return result, nil
 }
 
@@ -178,15 +175,6 @@ func readThinkingConfig(model map[string]any) qoderThinking {
 	return out
 }
 
-// tokenPrefix 安全截取 token 前 n 字节用于日志展示（不足 n 返回全串）。
-// 防止用户误粘贴短 token 时 pat[:10] 之类切片越界 panic；日志只输出前缀不输出全文。
-func tokenPrefix(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n]
-}
-
 // NewBridge 创建 API 转换桥接。
 // 支持两种认证方式：
 //  1. OAuth device token (dt-xxx): 直接使用，调用 /api/v1/userinfo 获取用户信息
@@ -196,8 +184,6 @@ func NewBridge(pat string, region account.Region, templateBase map[string]interf
 }
 
 func NewBridgeContext(ctx context.Context, pat string, region account.Region, templateBase map[string]interface{}, fingerprints ...*account.CheckinFingerprint) (*Bridge, error) {
-	logger.Debug("Bridge using token: %s (prefix: %s)", tokenPrefix(pat, 10), tokenPrefix(pat, 4))
-
 	var identity cosy.AuthIdentity
 	var name, id string
 
@@ -239,13 +225,11 @@ func NewBridgeContext(ctx context.Context, pat string, region account.Region, te
 		}
 	}
 
-	logger.Debug("Bridge session for %s (%s)", name, id)
 	// 稳定设备指纹：优先 uid 派生（双区统一、重启不变），uid 缺失退回凭证种子
 	seed := cosy.FingerprintSeed(id, pat)
 	mid := cosy.DeriveMachineID(seed)
 	mtoken := cosy.DeriveMachineToken(seed)
 	mtype := cosy.DeriveMachineType(seed)
-	logger.Debug("Bridge fingerprint machineid=%s (stable derive)", mid)
 	sess, err := cosy.NewSession(identity, mid, mtoken, mtype)
 	if err != nil {
 		return nil, err
@@ -854,7 +838,7 @@ func (b *Bridge) callQoderWithOpts(ctx context.Context, messages []interface{}, 
 			if serr := sleepCtx(ctx, RetryBackoff(attempt)); serr != nil {
 				return lastErr
 			}
-			logger.Info("reopen upstream after in-stream error (try %d/%d): %v",
+			logger.Info("reopen upstream after in-stream error (try %d/%d): %T",
 				attempt+1, TransientMaxRetries+1, lastErr)
 		}
 		resume = false
@@ -967,64 +951,6 @@ func isRetryableStreamError(err error) bool {
 		return IsTransientUpstream(ue.Status, ue.Detail)
 	}
 	return IsTransientTransport(err)
-}
-
-// RedactRequestBodyJSON 接收原始请求 JSON 字节，深拷贝后把可能含敏感对话内容的字段
-// （messages[*].content / system / input / tools[*].description 等）的字符串值替换为
-// `<redacted len=N>`，保留 JSON 结构和长度信息便于排查问题，但不泄露用户对话原文。
-//
-// 设计：
-//  1. 只对 string 类型脱敏，结构和数字保留
-//  2. 长度阈值：>32 才脱敏（避免把短角色名 "user" 也替换掉）
-//  3. 按字段名递归：content/text/system/input/instructions/prompt/description
-//  4. 失败时退回原始内容（脱敏只是日志辅助，不能影响主流程）
-func RedactRequestBodyJSON(raw []byte) string {
-	var v interface{}
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return string(raw)
-	}
-	redactValue(v, "")
-	out, err := json.Marshal(v)
-	if err != nil {
-		return string(raw)
-	}
-	return string(out)
-}
-
-// sensitiveFieldNames 命中后其字符串子值会被脱敏（递归进数组/对象继续处理）
-var sensitiveFieldNames = map[string]bool{
-	"content":      true,
-	"text":         true,
-	"system":       true,
-	"input":        true,
-	"instructions": true,
-	"prompt":       true,
-	"description":  true,
-}
-
-func redactValue(v interface{}, parentField string) {
-	switch x := v.(type) {
-	case map[string]interface{}:
-		for k, child := range x {
-			if s, ok := child.(string); ok {
-				if (sensitiveFieldNames[k] || sensitiveFieldNames[parentField]) && len(s) > 32 {
-					x[k] = fmt.Sprintf("<redacted len=%d>", len(s))
-				}
-				continue
-			}
-			redactValue(child, k)
-		}
-	case []interface{}:
-		for i, item := range x {
-			if s, ok := item.(string); ok {
-				if sensitiveFieldNames[parentField] && len(s) > 32 {
-					x[i] = fmt.Sprintf("<redacted len=%d>", len(s))
-				}
-				continue
-			}
-			redactValue(item, parentField)
-		}
-	}
 }
 
 func StrVal(m map[string]interface{}, key string) string {
