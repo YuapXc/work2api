@@ -462,7 +462,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 					return out, err, true
 				}
 			}
-			if !task.preferred && task.refusal != nil {
+			if (!task.preferred || task.channelRejected) && task.refusal != nil {
 				report.UpstreamRoute = "agent_task"
 				report.EffectiveLimits = map[string]int{}
 				return report, task.refusal, true
@@ -791,7 +791,45 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 		}
 	}
 	var textTools protocol.TextToolParser
+	var taskText writtenTools
+	var taskFiltered, taskSpoke bool
+	toolsSeen := false
 	emitText := func(text string, final bool) error {
+		if events.v5 != nil && len(events.v5.tools) > 0 {
+			if text == "" {
+				return nil
+			}
+			return emit(map[string]any{"content": text}, nil, nil)
+		}
+		if events.task != nil && len(events.task.tools) > 0 {
+			tools := events.task.tools
+			plain, calls, err := taskText.feed(text, final, tools)
+			if err != nil {
+				return err
+			}
+			if plain != "" {
+				taskSpoke = taskSpoke || strings.TrimSpace(plain) != ""
+				if err := emit(map[string]any{"content": plain}, nil, nil); err != nil {
+					return err
+				}
+			}
+			for _, c := range calls {
+				name, args := tools.unwrapCall(c.name, c.args)
+				if taskInternal(name) && !tools.declared(name) {
+					taskFiltered = true
+					continue
+				}
+				if args == nil || name == "" {
+					return errors.New("Trae 工具参数无效")
+				}
+				call := map[string]any{"id": "call_" + randomID()[:24], "type": "function", "function": map[string]any{"name": name, "arguments": taskJSON(args)}}
+				if err := emit(map[string]any{"tool_calls": []any{call}}, nil, nil); err != nil {
+					return err
+				}
+				toolsSeen = true
+			}
+			return nil
+		}
 		parts, err := textTools.Feed(text, final)
 		if err != nil {
 			return err
@@ -810,7 +848,6 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 		}
 		return nil
 	}
-	toolsSeen := false
 	var settlementUsage map[string]any
 	if events.settle != nil {
 		settlementUsage = tokenusage.Merge(nil, initialUsage)
@@ -902,6 +939,9 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 
 			if err := emitText("", true); err != nil {
 				return err
+			}
+			if taskFiltered && !taskSpoke && !toolsSeen {
+				return errTraeEmptyReply
 			}
 			finish := e.FinishReason
 			if finish == "" {

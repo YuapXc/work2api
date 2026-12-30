@@ -22,6 +22,7 @@ import (
 type v5Call struct {
 	id, name string
 	pieces   []string
+	written  bool
 }
 
 type v5Turn struct {
@@ -41,6 +42,7 @@ type v5Turn struct {
 	contextID      string
 	calls          map[string]*v5Call
 	order          []*v5Call
+	written        writtenTools
 	size           int
 	usage          map[string]any
 	pending        []*upstream.SOLOEvent
@@ -102,6 +104,7 @@ func (v *v5Turn) open(payload map[string]any) (int, http.Header, []byte, error) 
 	v.reader.v5 = v
 	v.calls = map[string]*v5Call{}
 	v.order = nil
+	v.written = writtenTools{}
 	v.refused = ""
 	return resp.StatusCode, resp.Header, nil, nil
 }
@@ -200,11 +203,14 @@ func (v *v5Turn) parse(name, data string) (*upstream.SOLOEvent, error) {
 				e.Reasoning = delta
 				v.reasoned = true
 			} else {
-				e.Response = delta
-				if v.exchange != nil {
-					io.WriteString(v.exchange.output, delta)
+				response, err := v.readWritten(delta, false)
+				if err != nil {
+					return nil, err
 				}
-				v.output = v.output || strings.TrimSpace(delta) != ""
+				e.Response = response
+				if response == "" {
+					e.Event = ""
+				}
 			}
 		}
 	case "token_usage":
@@ -285,17 +291,17 @@ func (v *v5Turn) addUsage(d map[string]any) {
 	}
 	if v.usage == nil {
 		v.usage = map[string]any{"prompt_tokens": p}
+		for _, key := range []string{"cache_read_input_tokens", "cache_creation_input_tokens"} {
+			if n := number(d[key]); n > 0 {
+				v.usage[key] = n
+			}
+		}
 	}
 	u := v.usage
 	u["completion_tokens"] = number(u["completion_tokens"]) + c
 	u["total_tokens"] = number(u["prompt_tokens"]) + number(u["completion_tokens"])
 	if n := number(d["reasoning_tokens"]); n > 0 {
 		u["completion_tokens_details"] = map[string]any{"reasoning_tokens": number(asBillingMap(u["completion_tokens_details"])["reasoning_tokens"]) + n}
-	}
-	for _, key := range []string{"cache_read_input_tokens", "cache_creation_input_tokens"} {
-		if n := number(d[key]); n > number(u[key]) {
-			u[key] = n
-		}
 	}
 }
 
@@ -325,8 +331,38 @@ func (v *v5Turn) next() (*upstream.SOLOEvent, error) {
 	return e, nil
 }
 
+func (v *v5Turn) readWritten(delta string, final bool) (string, error) {
+	response, calls, err := v.written.feed(delta, final, v.tools)
+	if err != nil {
+		return "", err
+	}
+	for _, c := range calls {
+		args := taskJSON(c.args)
+		v.size += len(args) + len(c.name)
+		if len(v.order) >= 1024 || v.size+v.historyBytes > streamwatch.DefaultMaxEventBytes {
+			return "", streamwatch.ErrSSEEventTooLarge
+		}
+		v.order = append(v.order, &v5Call{name: c.name, pieces: []string{args}, written: true})
+	}
+	if response != "" {
+		if v.exchange != nil {
+			io.WriteString(v.exchange.output, response)
+		}
+		v.output = v.output || strings.TrimSpace(response) != ""
+	}
+	return response, nil
+}
+
 func (v *v5Turn) complete(finish string) error {
+	tail, err := v.readWritten("", true)
+	if err != nil {
+		return err
+	}
+	if tail != "" {
+		v.pending = append(v.pending, &upstream.SOLOEvent{Event: "output", Response: tail})
+	}
 	var calls, searches []any
+	var writtenSearch []any
 	for _, call := range v.order {
 		if call.id == "" {
 			call.id = "call_" + randomID()[:24]
@@ -335,27 +371,22 @@ func (v *v5Turn) complete(finish string) error {
 		if err != nil {
 			return err
 		}
-		if call.name == "ToolSearch" {
-			searches = append(searches, map[string]any{"tool_call_id": call.id, "tool_name": "ToolSearch", "status": "success", "content": v.tools.search(args), "is_truncated": false})
+		name, args := v.tools.unwrapCall(call.name, args)
+		if args == nil {
+			return errors.New("Trae 工具参数无效")
+		}
+		if name == "ToolSearch" && !v.tools.ownsCall(name, "tool_names", args) {
+			if call.written {
+				writtenSearch = append(writtenSearch, searchNames(args)...)
+			} else {
+				searches = append(searches, map[string]any{"tool_call_id": call.id, "tool_name": call.name, "status": "success", "content": v.tools.search(args), "is_truncated": false})
+			}
 			continue
 		}
-		name := call.name
-		if name == "DeferExecuteTool" {
-			name = taskField(args, "toolName", "tool_name", "name")
-			outer := args
-			args = map[string]any{}
-			for _, k := range []string{"params", "arguments", "input", "args"} {
-				if outer[k] != nil {
-					inner := taskObject(outer[k])
-					if inner == nil {
-						return errors.New("Trae 工具参数无效")
-					}
-					args = inner
-					break
-				}
-			}
-		}
 		fn := v.tools.find(name, false)
+		if fn == nil && call.written && !taskInternal(call.name) {
+			fn = map[string]any{"name": name}
+		}
 		if fn == nil {
 			if call.name == "DeferExecuteTool" {
 				return errors.New("Trae 请求了客户端未声明的工具")
@@ -363,7 +394,14 @@ func (v *v5Turn) complete(finish string) error {
 			continue
 		}
 		encoded := taskJSON(args)
-		v.rememberTool(call, text(fn["name"]), encoded)
+		if call.written {
+			// Text calls have no upstream ID to continue against.
+			if v.exchange != nil {
+				v.exchange.next.count = 0
+			}
+		} else {
+			v.rememberTool(call, text(fn["name"]), encoded)
+		}
 		calls = append(calls, map[string]any{"id": call.id, "type": "function", "function": map[string]string{"name": text(fn["name"]), "arguments": encoded}})
 	}
 	if len(calls) == 0 && finish == "tool_calls" && len(searches) > 0 {
@@ -371,6 +409,12 @@ func (v *v5Turn) complete(finish string) error {
 			return errors.New("Trae 工具查询缺少上下文")
 		}
 		return v.resume(map[string]any{"tool_results": map[string]any{"results": searches, "materials": map[string]any{"goal": map[string]int{"reason": 4}, "session_initial_items": nil}}})
+	}
+	if len(calls) == 0 && len(writtenSearch) > 0 && (finish == "stop" || finish == "tool_calls") {
+		if v.contextID == "" {
+			return errors.New("Trae 工具查询缺少上下文")
+		}
+		return v.followUp(v.tools.search(map[string]any{"tool_names": writtenSearch}) + "\n\nThis answers the ToolSearch call you wrote in the text of your reply. A call written as text is not run: make the next one as a real tool call, DeferExecuteTool with \"toolName\" and \"params\".")
 	}
 	if len(calls) == 0 && v.contextID != "" && (finish == "stop" || finish == "tool_calls") {
 		if finish == "tool_calls" && len(v.order) > 0 {

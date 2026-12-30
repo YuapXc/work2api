@@ -299,7 +299,7 @@ func (l *settlementLease) settle(ctx context.Context, a *auth.Auth, session stri
 
 func applySettlement(share settledRecord, asked *float64, usage map[string]any) *float64 {
 	streamCache := billingField(asBillingMap(usage["prompt_tokens_details"]), "cached_tokens")
-	if asked != nil && *asked > 0 && share.cache != nil && math.Trunc(*share.cache) == *share.cache && (streamCache == nil || *streamCache == 0) && number(usage["cache_read_input_tokens"]) == 0 {
+	if asked != nil && *asked > 0 && share.cache != nil && *share.cache > 0 && math.Trunc(*share.cache) == *share.cache && (streamCache == nil || *streamCache == 0) && number(usage["cache_read_input_tokens"]) == 0 {
 		details := map[string]any{}
 		for k, v := range asBillingMap(usage["prompt_tokens_details"]) {
 			details[k] = v

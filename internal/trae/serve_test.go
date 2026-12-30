@@ -2728,6 +2728,9 @@ func TestSettledBillingIsOptionalAndTracksOwnTurns(t *testing.T) {
 			t.Fatal(err)
 		}
 		if i == 0 {
+			if report.CachedTokens != nil {
+				t.Fatal("unreported cache recorded as zero")
+			}
 			if billing.Load() != 0 || report.Credits != nil {
 				t.Fatal("disabled billing queried")
 			}

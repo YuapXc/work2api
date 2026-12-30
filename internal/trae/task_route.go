@@ -22,14 +22,15 @@ type taskRoute struct {
 }
 
 type taskAttempt struct {
-	before    taskRoute
-	attempted bool
-	preferred bool
-	refusal   error
-	stream    io.ReadCloser
-	events    *eventReader
-	first     *upstream.SOLOEvent
-	watch     *streamwatch.Watch
+	before          taskRoute
+	attempted       bool
+	preferred       bool
+	refusal         error
+	channelRejected bool
+	stream          io.ReadCloser
+	events          *eventReader
+	first           *upstream.SOLOEvent
+	watch           *streamwatch.Watch
 }
 
 var taskAccountRefusal = regexp.MustCompile(`(?i)not ?log(ged)? ?in|unauthori[sz]ed|token (is )?(expired|invalid)|jwt|未登录|登录(已)?(过期|失效)|quota|credit|insufficient|exceed|limit|额度|积分|次数|上限|用完`)
@@ -64,6 +65,7 @@ func (t *taskAttempt) rejectHTTP(status int, raw []byte) {
 }
 func (t *taskAttempt) reject(status int, code int64, kind upstream.ErrKind) {
 	if kind == upstream.ErrChannelRejected {
+		t.channelRejected = true
 		t.refusal = rejectionError(kind, status, code)
 		return
 	}
@@ -167,6 +169,10 @@ func (t *taskAttempt) try(ctx context.Context, r *Runtime, ref provider.AccountR
 			t.stream.Close()
 		}
 		return ctx.Err()
+	}
+	if t.channelRejected {
+		r.coolRejection(ref.LocalID, model, identity, upstream.ErrChannelRejected, 0)
+		return nil
 	}
 	r.mu.Lock()
 	if t.preferred && t.stream == nil && t.refusal == nil && r.accounts[ref.LocalID] == a && a.Identities[identity.Variant] == identity && a.task == t.before {

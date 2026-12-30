@@ -169,7 +169,7 @@ func (tools taskTools) find(name string, loose bool) map[string]any {
 	return nil
 }
 
-func (tools taskTools) search(args map[string]any) string {
+func searchNames(args map[string]any) []any {
 	names := taskList(args["tool_names"])
 	if len(names) == 0 {
 		names = taskList(args["names"])
@@ -177,6 +177,10 @@ func (tools taskTools) search(args map[string]any) string {
 	if len(names) == 0 {
 		names = []any{taskField(args, "tool_name", "query")}
 	}
+	return names
+}
+func (tools taskTools) search(args map[string]any) string {
+	names := searchNames(args)
 	var matched taskTools
 	seen := map[string]bool{}
 	for _, n := range names {

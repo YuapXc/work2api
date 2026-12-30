@@ -621,8 +621,8 @@ func TestPaygoQuotaIsIndependent(t *testing.T) {
 		}
 		for _, limit := range []any{nil, 0.0, -1.0, 9999999999.0} {
 			q["paygo_currency_quota"] = limit
-			if parse().PaygoLimit != nil {
-				t.Fatal(limit)
+			if x := parse(); x.PaygoLimit != nil || (x.PaygoUsed != nil) != (limit == 9999999999.0 && v == "3.5") {
+				t.Fatal(limit, v, x)
 			}
 		}
 	}

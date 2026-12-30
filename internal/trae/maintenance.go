@@ -284,9 +284,11 @@ func (r *Runtime) refreshQuotaRaw(ctx context.Context, id string, force bool, ex
 			primary["name"], primary["display_only"], primary["remain"] = "企业席位额度", false, a.Remaining
 			a.QuotaFailed = enterprise.Partial
 		}
-		if enterprise != nil && enterprise.PaygoLimit != nil {
+		if enterprise != nil && (enterprise.PaygoLimit != nil || enterprise.PaygoUsed != nil) {
 			paygo := map[string]any{"kind": "enterprise_paygo", "name": "企业按量付费额度", "unit": "CNY", "display_only": true, "total": enterprise.PaygoLimit, "used": enterprise.PaygoUsed, "remain": nil}
-			if enterprise.PaygoUsed != nil {
+			if enterprise.PaygoLimit == nil {
+				paygo["name"] = "企业按量付费（未设上限）"
+			} else if enterprise.PaygoUsed != nil {
 				paygo["remain"] = max(0.0, *enterprise.PaygoLimit-*enterprise.PaygoUsed)
 			}
 			packages = append(packages, paygo)

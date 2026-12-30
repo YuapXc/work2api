@@ -291,14 +291,51 @@ func (r *Runtime) switchToConsumer(identity *auth.Auth) bool {
 	return true
 }
 
+type channelKey struct {
+	identity *auth.Auth
+	model    string
+}
+
+// U002 is an entry refusal, not an account quota or a model entitlement.
+func (a *accountState) denyChannel(identity *auth.Auth, model string) {
+	if identity.EnterpriseConsole || identity.EnterpriseID != "" || identity.Variant != "cn" && identity.Variant != "solo" {
+		return
+	}
+	now := time.Now()
+	if a.channelDenials == nil {
+		a.channelDenials = make(map[channelKey]time.Time)
+	}
+	for k, until := range a.channelDenials {
+		if !now.Before(until) {
+			delete(a.channelDenials, k)
+		}
+	}
+	key := channelKey{identity, strings.ToLower(model)}
+	if len(a.channelDenials) < 256 || !a.channelDenials[key].IsZero() {
+		a.channelDenials[key] = now.Add(time.Minute)
+	}
+}
+
 func (r *Runtime) modelIdentityAvailableLocked(a *accountState, identity *auth.Auth, model string) bool {
-	return r.identityAvailableLocked(identity) && !time.Now().Before(a.ModelCooldowns[identity][strings.ToLower(model)])
+	now := time.Now()
+	if !r.identityAvailableLocked(identity) {
+		return false
+	}
+	if len(a.ModelCooldowns) == 0 && len(a.channelDenials) == 0 {
+		return true
+	}
+	key := strings.ToLower(model)
+	return !now.Before(a.ModelCooldowns[identity][key]) && !now.Before(a.channelDenials[channelKey{identity, key}])
 }
 func (r *Runtime) coolRejection(id, model string, identity *auth.Auth, kind upstream.ErrKind, delay time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	a := r.accounts[id]
 	if a == nil || a.Identities[identity.Variant] != identity {
+		return
+	}
+	if kind == upstream.ErrChannelRejected {
+		a.denyChannel(identity, model)
 		return
 	}
 	if kind != upstream.ErrModelPlan {

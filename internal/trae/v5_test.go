@@ -133,7 +133,7 @@ func TestV5ToolDiscovery(t *testing.T) {
 					io.WriteString(w, "event: context_config\ndata: {\"context_id\":\"ctx\"}\n\n")
 				}
 				if n == 1 || mode == "budget" {
-					io.WriteString(w, "event: token_usage\ndata: {\"prompt_tokens\":11,\"completion_tokens\":2}\n\nevent: tool_call_delta\ndata: {\"tool_name\":\"ToolSearch\",\"tool_call_id\":\"t\",\"arguments_delta\":\"{}\"}\n\nevent: request_completion\ndata: {\"finish_reason\":\"tool_calls\"}\n\n")
+					io.WriteString(w, "event: token_usage\ndata: {\"prompt_tokens\":11,\"completion_tokens\":2,\"cache_read_input_tokens\":1}\n\nevent: tool_call_delta\ndata: {\"tool_name\":\"ToolSearch\",\"tool_call_id\":\"t\",\"arguments_delta\":\"{}\"}\n\nevent: request_completion\ndata: {\"finish_reason\":\"tool_calls\"}\n\n")
 					return
 				}
 				for i, arg := range []string{`{"toolName":"lookup","params":{"query":"hel"}}`, `{"params":{"query":"lo","id":1234567890123456789}}`} {
@@ -172,7 +172,7 @@ func TestV5ToolDiscovery(t *testing.T) {
 			}
 			if err == nil {
 				out := req.Writer.(*httptest.ResponseRecorder).Body.String()
-				if !strings.Contains(out, "hello") || !strings.Contains(out, "1234567890123456789") || strings.Contains(out, "ToolSearch") || report.InputTokens != 11 || report.OutputTokens != 7 || report.CachedTokens == nil || *report.CachedTokens != 3 {
+				if !strings.Contains(out, "hello") || !strings.Contains(out, "1234567890123456789") || strings.Contains(out, "ToolSearch") || report.InputTokens != 11 || report.OutputTokens != 7 || report.CachedTokens == nil || *report.CachedTokens != 1 {
 					t.Fatal(out, report)
 				}
 			}
@@ -672,5 +672,15 @@ func BenchmarkTraeV5Request(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestV5CacheUnknownAcrossRounds(t *testing.T) {
+	var v v5Turn
+	v.addUsage(map[string]any{"prompt_tokens": 100.0, "completion_tokens": 5.0})
+	v.addUsage(map[string]any{"prompt_tokens": 200.0, "completion_tokens": 9.0, "cache_read_input_tokens": 180.0})
+	zero, asked, credits := 0.0, 100.0, 0.25
+	if applySettlement(settledRecord{cache: &zero, credits: &credits}, &asked, v.usage) == nil || v.usage["cache_read_input_tokens"] != nil || v.usage["prompt_tokens_details"] != nil || number(v.usage["total_tokens"]) != 114 {
+		t.Fatal(v.usage)
 	}
 }

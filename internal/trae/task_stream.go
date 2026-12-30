@@ -35,6 +35,7 @@ type taskStream struct {
 	output, thought                    float64
 	multiple                           bool
 	done, said                         bool
+	historyCandidate                   any
 	finish                             string
 	hold                               bool
 	preamble                           []*upstream.SOLOEvent
@@ -70,7 +71,14 @@ func (s *taskStream) recordUsage(u map[string]any) {
 		cached := max(number(details["cached_tokens"]), number(asBillingMap(u["input_tokens_details"])["cached_tokens"]), n("prompt_cache_hit_tokens"), n("cached_tokens"))
 		write := number(details["cache_write_tokens"])
 		if cached != 0 || write != 0 {
-			s.usage["prompt_tokens_details"] = map[string]any{"cached_tokens": cached, "cache_write_tokens": write}
+			cacheDetails := map[string]any{}
+			if cached > 0 {
+				cacheDetails["cached_tokens"] = cached
+			}
+			if write > 0 {
+				cacheDetails["cache_write_tokens"] = write
+			}
+			s.usage["prompt_tokens_details"] = cacheDetails
 		} else {
 			if x := n("cache_read_input_tokens", "cacheReadInputTokens"); x > 0 {
 				s.usage["cache_read_input_tokens"] = x
@@ -200,7 +208,7 @@ func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
 	}
 	switch name {
 	case "history":
-		if len(s.tools) > 0 {
+		if !s.said || len(s.tools) > 0 {
 			s.history(d)
 		}
 	case "thought", "output", "message":
@@ -231,12 +239,16 @@ func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
 			return &upstream.SOLOEvent{}, nil
 		}
 		s.flushPreamble(false, false)
-		s.said = s.said || e.Response != ""
+		s.said = s.said || strings.TrimSpace(e.Response) != ""
+		if s.said {
+			s.historyCandidate = nil
+		}
 		if len(s.pending) > 0 {
 			s.pending = append(s.pending, e)
 			return &upstream.SOLOEvent{}, nil
 		}
 	case "tool_call":
+		s.historyCandidate = nil
 		if d["require_local_execution"] == false {
 			return e, nil
 		}
@@ -246,6 +258,9 @@ func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
 	case "turn_completion", "done", "chat_done":
 		s.flushPreamble(false, false)
 		s.done = true
+		if d["task_completion"] == false {
+			s.historyCandidate = nil
+		}
 		// Drain late usage/tool frames until EOF, but bound a completed turn kept open by heartbeats.
 		if s.body != nil && s.tail == nil && (d["task_completion"] != false || len(s.order) > 0 || name != "turn_completion") {
 			s.tail = time.AfterFunc(time.Second, func() { s.tailExpired.Store(true); s.body.Close() })
@@ -266,7 +281,21 @@ func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
 
 func (s *taskStream) history(data map[string]any) {
 	h := taskObject(data["history_data"])
-	msgs := taskList(taskObject(h["messages"])["raw_messages"])
+	s.historyCandidate = nil
+	if text(h["parent_agent_run_id"]) != "" || len(taskList(h["replaces_history_ids"])) > 0 || len(taskList(data["replaces_history_ids"])) > 0 {
+		return
+	}
+	if !s.said && !s.done {
+		s.historyCandidate = h["messages"]
+	}
+	if len(s.tools) == 0 {
+		return
+	}
+	messages := taskObject(h["messages"])
+	msgs := taskList(messages["raw_messages"])
+	if s.historyCandidate != nil {
+		s.historyCandidate = lastTaskMessage(messages)
+	}
 	var m map[string]any
 	if len(msgs) > 0 {
 		m = asBillingMap(msgs[0])
@@ -282,6 +311,36 @@ func (s *taskStream) history(data map[string]any) {
 	s.flushPreamble(search, deferTool)
 	s.hold = role == "user" || role == "tool"
 }
+
+func lastTaskMessage(messages any) map[string]any {
+	rows := taskList(taskObject(messages)["raw_messages"])
+	if len(rows) == 0 {
+		return nil
+	}
+	return asBillingMap(rows[len(rows)-1])
+}
+
+// Only the final assistant message can fill a completed turn with no visible output.
+func historyAnswer(last map[string]any) string {
+	if !strings.EqualFold(text(last["role"]), "assistant") || len(taskList(last["tool_calls"])) > 0 || last["function_call"] != nil || text(last["parent_agent_run_id"]) != "" {
+		return ""
+	}
+	if value, ok := last["content"].(string); ok {
+		return value
+	}
+	var b strings.Builder
+	for _, item := range taskList(last["content"]) {
+		block := asBillingMap(item)
+		if block["type"] == "tool_use" || block["type"] == "tool_call" {
+			return ""
+		}
+		if strings.EqualFold(text(block["type"]), "text") {
+			b.WriteString(text(block["text"]))
+		}
+	}
+	return b.String()
+}
+
 func (s *taskStream) flushPreamble(drop, hideReason bool) {
 	if !s.hold {
 		return
@@ -293,7 +352,7 @@ func (s *taskStream) flushPreamble(drop, hideReason bool) {
 			}
 			if ev.Response != "" || ev.Reasoning != "" {
 				s.pending = append(s.pending, ev)
-				s.said = s.said || ev.Response != ""
+				s.said = s.said || strings.TrimSpace(ev.Response) != ""
 			}
 		}
 	}
@@ -341,8 +400,22 @@ func (s *taskStream) end() error {
 			s.finish = "tool_calls"
 		}
 	} else if !s.said {
-		return errTraeEmptyReply
+		if s.finish != "" && s.finish != "stop" {
+			return errTraeEmptyReply
+		}
+		var final map[string]any
+		if len(s.tools) == 0 {
+			final = lastTaskMessage(s.historyCandidate)
+		} else {
+			final = asBillingMap(s.historyCandidate)
+		}
+		answer := historyAnswer(final)
+		if strings.TrimSpace(answer) == "" {
+			return errTraeEmptyReply
+		}
+		s.pending = append(s.pending, &upstream.SOLOEvent{Event: "output", Response: answer})
 	}
+	s.historyCandidate = nil
 	if s.usage != nil {
 		s.pending = append(s.pending, &upstream.SOLOEvent{Event: "token_usage", Usage: s.usage})
 	}

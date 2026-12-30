@@ -27,6 +27,7 @@ type accountState struct {
 	task                     taskRoute
 	checkID                  string
 	ModelCooldowns           map[*auth.Auth]map[string]time.Time
+	channelDenials           map[channelKey]time.Time
 	Auth                     *auth.Auth
 	Identities               map[string]*auth.Auth
 	Catalogs                 map[string][]upstream.ModelInfo
@@ -901,7 +902,7 @@ func (r *Runtime) selectAccountFor(req provider.ServeRequest, model, session str
 	defer r.mu.Unlock()
 	choices := []provider.Candidate{}
 	waiting := false
-	var coolingUntil time.Time
+	var coolingUntil, channelUntil time.Time
 	modelBlocked := false
 	now := time.Now()
 	nowFloat := float64(now.UnixNano()) / 1e9
@@ -914,7 +915,14 @@ func (r *Runtime) selectAccountFor(req provider.ServeRequest, model, session str
 		}
 		if identity, _ := a.modelIdentityFor(model, image, func(candidate *auth.Auth) bool { return r.modelIdentityAvailableLocked(a, candidate, model) }); identity == nil {
 			if eligible, _ := a.modelIdentityFor(model, image, r.identityAvailableLocked); eligible != nil {
-				modelBlocked = true
+				until := a.channelDenials[channelKey{eligible, strings.ToLower(model)}]
+				if now.Before(until) {
+					if channelUntil.IsZero() || until.Before(channelUntil) {
+						channelUntil = until
+					}
+				} else {
+					modelBlocked = true
+				}
 			}
 			continue
 		}
@@ -957,6 +965,12 @@ func (r *Runtime) selectAccountFor(req provider.ServeRequest, model, session str
 	if id == "" {
 		if waiting {
 			return "", nil
+		}
+		if !channelUntil.IsZero() && (coolingUntil.IsZero() || channelUntil.Before(coolingUntil)) {
+			e := provider.NewAPIError(429, "Trae 刚刚拒绝了该模型的调用入口（U002），网关暂缓重复请求，本次未发送到上游", "model_cooldown")
+			e.Body["error"].(map[string]any)["source"] = "gateway_selection"
+			e.RetryAfter = int(math.Ceil(channelUntil.Sub(now).Seconds()))
+			return "", e
 		}
 		if !coolingUntil.IsZero() {
 			e := provider.NewAPIError(429, "可调用该模型的账号正在网关冷却，本次未发送到 Trae", "account_cooldown")

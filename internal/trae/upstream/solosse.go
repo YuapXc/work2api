@@ -113,6 +113,20 @@ func ParseSOLOLine(eventName, dataLine string) (*SOLOEvent, error) {
 			ev.ToolCalls, _ = json.Marshal(tc)
 		}
 	case "token_usage":
+		// Trae uses zero for an unreported cache read, even on discounted turns.
+		for _, key := range []string{"prompt_tokens_details", "input_tokens_details"} {
+			if details, ok := raw[key].(map[string]any); ok && details["cached_tokens"] == float64(0) {
+				delete(details, "cached_tokens")
+				if len(details) == 0 {
+					delete(raw, key)
+				}
+			}
+		}
+		for _, key := range []string{"cache_read_input_tokens", "cached_tokens", "prompt_cache_hit_tokens"} {
+			if raw[key] == float64(0) {
+				delete(raw, key)
+			}
+		}
 		ev.Usage = raw
 	case "extra_info":
 		ev.Usage = raw

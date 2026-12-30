@@ -1800,9 +1800,11 @@ func parseEnterpriseQuota(quota, spent, core, user map[string]any) (*EnterpriseQ
 	if data == nil {
 		data = core
 	}
-	if cap, known := enterpriseNumber(q["paygo_currency_quota"]); known && cap > 0 && cap < 9999999999 {
-		result.PaygoLimit = &cap
-		if used, ok := enterpriseNumber(data["PayAsYouGoUsed"]); ok && used >= 0 {
+	if cap, known := enterpriseNumber(q["paygo_currency_quota"]); known && cap > 0 {
+		if cap < 9999999999 {
+			result.PaygoLimit = &cap
+		}
+		if used, ok := enterpriseNumber(data["PayAsYouGoUsed"]); ok && (used > 0 || used == 0 && result.PaygoLimit != nil) {
 			result.PaygoUsed = &used
 		}
 	}

@@ -428,3 +428,171 @@ func BenchmarkTaskRequest(b *testing.B) {
 		}
 	}
 }
+
+func TestTaskHistoryFinalAnswer(t *testing.T) {
+	const answer = `{"role":"assistant","content":[{"type":"text","text":"O"},{"type":"thinking","text":"private"},{"type":"text","text":"K"}]}`
+	history := func(messages string) string {
+		data, _ := json.Marshal(map[string]any{"history_data": map[string]any{"history_id": "h", "messages": `{"raw_messages":[` + messages + `]}`}})
+		return fmt.Sprintf("event: history\ndata: %s\n\n", data)
+	}
+	const done = "event: turn_completion\ndata: {}\n\n"
+	const output = "event: output\ndata: {\"response\":\"live\"}\n\n"
+	for _, tc := range []struct{ name, stream, want string }{
+		{"only", history(answer) + done, "OK"},
+		{"latest", history(`{"role":"assistant","content":"old"},{"role":"user","content":"test"},`+answer) + done, "OK"},
+		{"snapshot", history(answer) + history(answer) + done, "OK"},
+		{"live first", output + history(answer) + done, "live"},
+		{"whitespace", strings.Replace(output, "live", " ", 1) + history(answer) + done, " OK"},
+		{"tool after history", history(answer) + "event: tool_call\ndata: {\"name\":\"ToolSearch\"}\n\n" + done, ""},
+		{"tool block", history(`{"role":"assistant","content":[{"type":"text","text":"private"},{"type":"tool_use","name":"ToolSearch"}]}`) + done, ""},
+		{"live last", history(answer) + output + done, "live"},
+		{"stale", history(answer) + history(`{"role":"user","content":"new"}`) + done, ""},
+		{"tool", history(`{"role":"assistant","content":"private","tool_calls":[{"name":"ToolSearch"}]}`) + done, ""},
+		{"child", strings.Replace(history(answer), `"history_data":`, `"parent_agent_run_id":"child","history_data":`, 1) + done, ""},
+		{"compaction", strings.Replace(history(answer), `"history_data":`, `"replaces_history_ids":["old"],"history_data":`, 1) + done, ""},
+		{"refused", history(answer) + "event: turn_completion\ndata: {\"finish_reason\":\"content_filter\"}\n\n", ""},
+		{"intermediate", history(answer) + "event: turn_completion\ndata: {\"task_completion\":false}\n\n", ""},
+		{"unfinished", history(answer), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, tools := range []taskTools{nil, {{"name": "lookup"}}} {
+				events := newEvents(strings.NewReader(tc.stream))
+				events.task = &taskStream{tools: tools}
+				var out strings.Builder
+				for {
+					e, err := events.next()
+					if err != nil {
+						if tc.want != "" || err != errTraeEmptyReply && !errors.Is(err, io.ErrUnexpectedEOF) {
+							t.Fatal(err)
+						}
+						break
+					}
+					if e.Event == "done" {
+						if tc.want == "" {
+							t.Fatal("empty success")
+						}
+						break
+					}
+					out.WriteString(e.Response)
+				}
+				if out.String() != tc.want {
+					t.Fatal(out.String())
+				}
+			}
+		})
+	}
+}
+func TestChannelDenialIsScoped(t *testing.T) {
+	for _, route := range []string{"v5", "consumer", "task", "fallback"} {
+		t.Run(route, func(t *testing.T) {
+			var n atomic.Int32
+			r := fixtureRuntime(t, func(w http.ResponseWriter, q *http.Request) {
+				count := n.Add(1)
+				if route == "fallback" && count == 1 {
+					io.WriteString(w, "event: error\ndata: {\"code\":4011}\n\n")
+					return
+				}
+				if count == 1 || route == "fallback" && count == 2 {
+					if route == "consumer" {
+						io.WriteString(w, "event: error\ndata: {\"code\":4011,\"message\":\"access_rejected [U002]\"}\n\n")
+						return
+					}
+					w.WriteHeader(403)
+					io.WriteString(w, `{"code":4011,"message":"access_rejected [U002]"}`)
+					return
+				}
+				if q.URL.Path == upstream.EpChat {
+					io.WriteString(w, "event: output\ndata: {\"response\":\"ok\"}\n\nevent: done\ndata: {}\n\n")
+					return
+				}
+				if route == "task" {
+					io.WriteString(w, "event: output\ndata: {\"response\":\"ok\"}\n\nevent: turn_completion\ndata: {}\n\n")
+					return
+				}
+				io.WriteString(w, "event: output_text_delta\ndata: {\"delta\":\"ok\"}\n\nevent: request_completion\ndata: {}\n\n")
+			})
+			identity := &auth.Auth{UID: "test", Variant: "cn", AccessToken: "fixture"}
+			a := taskAccount(identity, "m")
+			if route == "v5" {
+				a.Catalogs["cn"][0].ConfigName = "m"
+			}
+			if route == "task" {
+				a.task = taskRoute{identity, time.Now().Add(time.Hour)}
+			}
+			a.Catalogs["cn"] = append(a.Catalogs["cn"], upstream.ModelInfo{ID: "other"})
+			a.Models = a.Catalogs["cn"]
+			id := accountID("test")
+			r.accounts[id] = a
+			want := int32(1)
+			if route == "fallback" {
+				want = 2
+			}
+			_, err := r.Serve(t.Context(), taskInput("m", false))
+			var api *provider.APIError
+			if !errors.As(err, &api) || asBillingMap(api.Body["error"])["type"] != "channel_rejected" || n.Load() != want {
+				t.Fatal(err, n.Load())
+			}
+			req := taskInput("M", false)
+			req.AppName = "model-test"
+			_, err = r.Serve(t.Context(), req)
+			if !errors.As(err, &api) || api.Status != 429 || api.RetryAfter < 1 || api.RetryAfter > 60 || asBillingMap(api.Body["error"])["source"] != "gateway_selection" || n.Load() != want {
+				t.Fatal(err, n.Load())
+			}
+			if !a.Cooldown.IsZero() || !a.RateSince.IsZero() || a.Failures != 0 || len(r.Models(t.Context())) != 2 {
+				t.Fatal("denial leaked to account or catalog")
+			}
+			if _, err = r.Serve(t.Context(), taskInput("other", false)); err != nil || n.Load() != want+1 {
+				t.Fatal(err, n.Load())
+			}
+			a.channelDenials[channelKey{identity, "m"}] = time.Now().Add(-time.Second)
+			if _, err = r.Serve(t.Context(), taskInput("m", false)); err != nil || n.Load() != want+2 {
+				t.Fatal(err, n.Load())
+			}
+		})
+	}
+}
+
+func TestChannelDenialDoesNotFollowReauthorization(t *testing.T) {
+	old := &auth.Auth{UID: "u", Variant: "cn"}
+	current := &auth.Auth{UID: "u", Variant: "cn"}
+	solo := &auth.Auth{UID: "u", Variant: "solo"}
+	a := taskAccount(current, "m")
+	a.Identities["solo"] = solo
+	r := &Runtime{accounts: map[string]*accountState{"account": a}}
+	r.coolRejection("account", "m", old, upstream.ErrChannelRejected, 0)
+	if len(a.channelDenials) != 0 {
+		t.Fatal("stale rejection")
+	}
+	r.coolRejection("account", "m", current, upstream.ErrChannelRejected, 0)
+	if r.modelIdentityAvailableLocked(a, current, "m") || !r.modelIdentityAvailableLocked(a, solo, "m") {
+		t.Fatal("denial crossed products")
+	}
+}
+
+func TestTaskHistoryDelivery(t *testing.T) {
+	const answer = `{"raw_messages":[{"role":"assistant","content":[{"type":"text","text":"answer"}]}]}`
+	data, _ := json.Marshal(map[string]any{"history_data": map[string]any{"history_id": "h", "messages": answer}})
+	var sends atomic.Int32
+	r := fixtureRuntime(t, func(w http.ResponseWriter, q *http.Request) {
+		sends.Add(1)
+		if "https://"+q.Host+q.URL.Path != taskURL {
+			t.Error("unexpected route")
+		}
+		fmt.Fprintf(w, "event: history\ndata: %s\n\nevent: token_usage\ndata: {\"prompt_tokens\":21,\"completion_tokens\":5}\n\nevent: turn_completion\ndata: {}\n\n", data)
+	})
+	identity := &auth.Auth{UID: "one", Variant: "cn", AccessToken: "fixture"}
+	a := taskAccount(identity, "m")
+	a.task = taskRoute{identity, time.Now().Add(time.Hour)}
+	r.accounts[accountID("one")] = a
+	for _, stream := range []bool{true, false} {
+		req := taskInput("m", stream)
+		report, err := r.Serve(t.Context(), req)
+		out := req.Writer.(*httptest.ResponseRecorder).Body.String()
+		if err != nil || report.Status != "ok" || report.UpstreamRoute != "agent_task" || report.InputTokens != 21 || report.OutputTokens != 5 || strings.Count(out, "answer") != 1 || strings.Contains(out, "[DONE]") != stream {
+			t.Fatal(err, report, out)
+		}
+	}
+	if sends.Load() != 2 {
+		t.Fatal(sends.Load())
+	}
+}
