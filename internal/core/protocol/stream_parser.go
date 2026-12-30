@@ -38,6 +38,7 @@ type bridgeStreamParser struct {
 	toolOrder                []string
 	responseArgs             map[string]bool
 	responseTextSeen         map[responseTextKey]bool
+	refusals                 *responseRefusals
 	translateResponseCalls   bool
 	peekResponseTools        bool
 	responseCustomCalls      map[string]*responseCustomCall
@@ -52,7 +53,69 @@ type responseTextKey struct {
 	refusal    bool
 }
 
+type refusalSpan struct {
+	start int
+	done  bool
+}
+
+type responseRefusals struct {
+	sent  strings.Builder
+	spans map[responseTextKey]refusalSpan
+}
+
+func (p *bridgeStreamParser) refusal(key responseTextKey, value string, delta bool) []bridgeStreamEvent {
+	if value == "" || p.limitErr != nil {
+		return nil
+	}
+	if p.refusals == nil {
+		p.refusals = &responseRefusals{spans: make(map[responseTextKey]refusalSpan)}
+	}
+	r := p.refusals
+	item := responseTextKey{item: key.item, refusal: true, part: -1}
+	parent, exists := r.spans[item]
+	if !exists {
+		if p.limitErr = p.kept.Keep(0, 0, 1); p.limitErr != nil {
+			return nil
+		}
+		parent.start = r.sent.Len()
+		r.spans[item] = parent
+	}
+	if parent.done && key != item {
+		return nil
+	}
+	span, ok := r.spans[key]
+	if !ok {
+		if p.limitErr = p.kept.Keep(0, 0, 1); p.limitErr != nil {
+			return nil
+		}
+		span.start = r.sent.Len()
+	}
+	if delta {
+		if span.done {
+			return nil
+		}
+	} else {
+		value, ok = strings.CutPrefix(value, r.sent.String()[span.start:])
+		if !ok {
+			return nil
+		}
+		span.done = true
+	}
+	r.spans[key] = span
+	if value == "" {
+		return nil
+	}
+	if p.limitErr = p.kept.Keep(len(value), 0, 0); p.limitErr != nil {
+		return nil
+	}
+	r.sent.WriteString(value)
+	return []bridgeStreamEvent{{Kind: "text", Text: value}}
+}
+
 func (p *bridgeStreamParser) responseText(key responseTextKey, value string, delta bool) []bridgeStreamEvent {
+	if key.refusal && p.translateResponseCalls {
+		return p.refusal(key, value, delta)
+	}
 	if value == "" || !delta && p.responseTextSeen[key] {
 		return nil
 	}
@@ -155,14 +218,15 @@ func (parser *bridgeStreamParser) observeGeneration(eventName string, value map[
 	if parser.generationCtx == nil {
 		return
 	}
-	generated := false
+	generated, visible := false, false
 	kind := jsonutil.FirstString(jsonutil.StringAt(value, "type"), eventName)
 	switch parser.protocol {
 	case Chat:
-		generated = streamwatch.ChatGeneration(value)
+		generated, visible = streamwatch.ChatGeneration(value)
 	case Anthropic:
 		if kind == "content_block_delta" {
 			delta := jsonutil.MapAt(value, "delta")
+			visible = strings.TrimSpace(jsonutil.StringAt(delta, "text")) != ""
 			for _, key := range []string{"text", "thinking", "partial_json"} {
 				generated = generated || jsonutil.StringAt(delta, key) != ""
 			}
@@ -171,10 +235,11 @@ func (parser *bridgeStreamParser) observeGeneration(eventName string, value map[
 		switch kind {
 		case "response.output_text.delta", "response.refusal.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
 			generated = jsonutil.StringAt(value, "delta") != ""
+			visible = (kind == "response.output_text.delta" || kind == "response.refusal.delta") && strings.TrimSpace(jsonutil.StringAt(value, "delta")) != ""
 		}
 	}
 	if generated {
-		streamwatch.Generation(parser.generationCtx)
+		streamwatch.Generation(parser.generationCtx, visible)
 	}
 }
 
@@ -386,6 +451,26 @@ func (parser *bridgeStreamParser) parseAnthropicEvent(eventName string, value ma
 	return nil, nil
 }
 
+func (p *bridgeStreamParser) messageParts(item map[string]any, index int, refusals *strings.Builder) []bridgeStreamEvent {
+	var events []bridgeStreamEvent
+	for i, raw := range jsonutil.SliceAt(item, "content") {
+		part, _ := raw.(map[string]any)
+		switch jsonutil.StringAt(part, "type") {
+		case "output_text", "text":
+			key := responseTextKey{item: index, part: i}
+			events = append(events, p.responseText(key, jsonutil.StringAt(part, "text"), false)...)
+		case "refusal":
+			text := jsonutil.StringAt(part, "refusal")
+			if len(text) > streamwatch.MaxReplyText-refusals.Len() {
+				p.limitErr = streamwatch.ErrReplyLimit
+				return nil
+			}
+			refusals.WriteString(text)
+		}
+	}
+	return events
+}
+
 func (parser *bridgeStreamParser) parseResponses(eventName string, value map[string]any) []bridgeStreamEvent {
 	if parser.limitErr != nil {
 		return nil
@@ -443,6 +528,12 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 	case "response.output_text.delta", "response.refusal.delta":
 		key := responseTextKey{jsonutil.IntAt(value, "output_index"), jsonutil.IntAt(value, "content_index"), typeName == "response.refusal.delta"}
 		return parser.responseText(key, jsonutil.StringAt(value, "delta"), true)
+	case "response.content_part.done":
+		part := jsonutil.MapAt(value, "part")
+		if parser.translateResponseCalls && jsonutil.StringAt(part, "type") == "refusal" {
+			key := responseTextKey{jsonutil.IntAt(value, "output_index"), jsonutil.IntAt(value, "content_index"), true}
+			return parser.refusal(key, jsonutil.StringAt(part, "refusal"), false)
+		}
 	case "response.output_text.done", "response.refusal.done":
 		if parser.translateResponseCalls {
 			key := responseTextKey{jsonutil.IntAt(value, "output_index"), jsonutil.IntAt(value, "content_index"), typeName == "response.refusal.done"}
@@ -509,19 +600,11 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 	case "response.output_item.done":
 		item := jsonutil.MapAt(value, "item")
 		if parser.translateResponseCalls && jsonutil.StringAt(item, "type") == "message" {
-			var events []bridgeStreamEvent
-			for i, raw := range jsonutil.SliceAt(item, "content") {
-				part, _ := raw.(map[string]any)
-				key := responseTextKey{item: jsonutil.IntAt(value, "output_index"), part: i}
-				switch jsonutil.StringAt(part, "type") {
-				case "output_text", "text":
-					events = append(events, parser.responseText(key, jsonutil.StringAt(part, "text"), false)...)
-				case "refusal":
-					key.refusal = true
-					events = append(events, parser.responseText(key, jsonutil.StringAt(part, "refusal"), false)...)
-				}
-			}
-			return events
+			var refusals strings.Builder
+			index := jsonutil.IntAt(value, "output_index")
+			events := parser.messageParts(item, index, &refusals)
+			key := responseTextKey{item: index, part: -1, refusal: true}
+			return append(events, parser.refusal(key, refusals.String(), false)...)
 		}
 		if jsonutil.StringAt(item, "type") == "reasoning" {
 			key := responseToolKey(value, item)
@@ -602,6 +685,8 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 			}
 			return nil
 		}
+		var terminalRefusal strings.Builder
+		priorRefusal := parser.refusals
 		known := len(output) == 0
 		for i, raw := range output {
 			item, _ := raw.(map[string]any)
@@ -621,8 +706,20 @@ func (parser *bridgeStreamParser) parseResponses(eventName string, value map[str
 			default:
 				known = known || serverResponsesItem(item)
 			}
-			if kind == "function_call" || kind == "custom_tool_call" || kind == "message" {
+			if kind == "message" && priorRefusal != nil {
+				if len(jsonutil.SliceAt(item, "content")) > streamwatch.MaxReplyItems {
+					parser.limitErr = streamwatch.ErrReplyLimit
+					return nil
+				}
+				events = append(events, parser.messageParts(item, i, &terminalRefusal)...)
+			} else if kind == "function_call" || kind == "custom_tool_call" || kind == "message" {
 				events = append(events, parser.parseResponses("response.output_item.done", map[string]any{"output_index": float64(i), "item": item})...)
+			}
+		}
+		if priorRefusal != nil && terminalRefusal.Len() > 0 {
+			if tail, ok := strings.CutPrefix(terminalRefusal.String(), priorRefusal.sent.String()); ok && tail != "" {
+				priorRefusal.sent.WriteString(tail)
+				events = append(events, bridgeStreamEvent{Kind: "text", Text: tail})
 			}
 		}
 		if parser.translateResponseCalls && !known {
@@ -937,7 +1034,7 @@ func (p *bridgeStreamParser) simpleChatDelta(data string) (bridgeStreamEvent, bo
 	}
 	p.chatOutput = true
 	if p.generationCtx != nil {
-		streamwatch.Generation(p.generationCtx)
+		streamwatch.Generation(p.generationCtx, ev.Kind == "text" && strings.TrimSpace(ev.Text) != "")
 	}
 	return ev, true
 }

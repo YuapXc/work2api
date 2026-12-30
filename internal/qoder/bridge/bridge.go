@@ -638,7 +638,7 @@ func (b *Bridge) CallQoderWithOpts(ctx context.Context, agent string, messages [
 		}
 		err := current.callQoderWithOpts(ctx, messages, model, physical, tools, opts, began, func(d Delta) {
 			if d.Content != "" || d.Reasoning != "" || streamwatch.HasToolArguments(d.ToolCalls) {
-				streamwatch.Generation(ctx)
+				streamwatch.Generation(ctx, strings.TrimSpace(d.Content) != "")
 			}
 			if !d.isEmpty() {
 				emitted = true

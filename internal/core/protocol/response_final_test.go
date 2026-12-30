@@ -121,3 +121,32 @@ func BenchmarkCustomToolFragmentedFrame(b *testing.B) {
 		}
 	}
 }
+
+func TestResponsesRefusalSnapshots(t *testing.T) {
+	const delta = `{"type":"response.refusal.delta","content_index":1,"delta":"not "}`
+	const done = `{"type":"response.refusal.done","content_index":1,"refusal":"not allowed"}`
+	const part = `{"type":"response.content_part.done","content_index":1,"part":{"type":"refusal","refusal":"not allowed"}}`
+	const item = `{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"refusal","refusal":"not allowed"}]}}`
+	const final = `{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"not allowed"}]}],"usage":{"output_tokens":5,"input_tokens":2}}}`
+	for _, tc := range [][]string{{part}, {strings.Replace(delta, "content_index", `output_index":2,"content_index`, 1)}, {delta, done, part, delta}, {delta, item}, {delta}, {done, item}, {delta, `{"type":"response.refusal.done","content_index":1,"refusal":"wrong"}`}} {
+		p := bridgeStreamParser{protocol: Responses, translateResponseCalls: true}
+		var text string
+		for _, line := range append(tc, final) {
+			evs, err := p.Parse("", line)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range evs {
+				if e.Kind == "text" {
+					text += e.Text
+				}
+			}
+			if line == part && text != "not allowed" {
+				t.Fatal("missing part")
+			}
+		}
+		if text != "not allowed" {
+			t.Fatal(tc, text)
+		}
+	}
+}

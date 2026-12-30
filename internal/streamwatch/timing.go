@@ -17,6 +17,8 @@ type Timing struct {
 	Queue, Account                  time.Duration
 	FirstByte                       time.Duration
 	FirstGeneration, LastGeneration time.Duration
+	FirstText                       time.Duration
+	TextSeen                        bool
 	GenerationEvents                int
 	BytesSeen                       bool
 	Attempts, Upstream429           int
@@ -66,6 +68,7 @@ func StartAttempt(ctx context.Context) {
 		t.StreamErrorStatus = 0
 		t.streamError = false
 		t.FirstGeneration, t.LastGeneration, t.GenerationEvents = 0, 0, 0
+		t.FirstText, t.TextSeen = 0, false
 		t.lastAttempt = time.Now()
 		if len(t.AttemptStages) < 16 {
 			t.AttemptStages = append(t.AttemptStages, AttemptStage{Number: t.Attempts})
@@ -76,13 +79,16 @@ func StartAttempt(ctx context.Context) {
 
 // Generation records one nonempty model delta, never role, heartbeat, usage,
 // signature or terminal snapshots. It retains timestamps only, not content.
-func Generation(ctx context.Context) {
+func Generation(ctx context.Context, visible bool) {
 	if t := TimingFrom(ctx); t != nil {
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		elapsed := time.Since(t.Start)
 		if t.GenerationEvents == 0 {
 			t.FirstGeneration = elapsed
+		}
+		if visible && !t.TextSeen {
+			t.FirstText, t.TextSeen = elapsed, true
 		}
 		t.LastGeneration = elapsed
 		t.GenerationEvents++
@@ -101,22 +107,23 @@ func HasToolArguments(calls []any) bool {
 }
 
 // ChatGeneration uses the already decoded chunk; no second JSON parse.
-func ChatGeneration(chunk map[string]any) bool {
+func ChatGeneration(chunk map[string]any) (generated, visible bool) {
 	choices, _ := chunk["choices"].([]any)
 	for _, raw := range choices {
 		choice, _ := raw.(map[string]any)
 		delta, _ := choice["delta"].(map[string]any)
 		for _, key := range []string{"content", "reasoning_content", "refusal"} {
 			if text, _ := delta[key].(string); text != "" {
-				return true
+				if key != "reasoning_content" && strings.TrimSpace(text) != "" {
+					return true, true
+				}
+				generated = true
 			}
 		}
 		calls, _ := delta["tool_calls"].([]any)
-		if HasToolArguments(calls) {
-			return true
-		}
+		generated = generated || HasToolArguments(calls)
 	}
-	return false
+	return generated, false
 }
 
 // AttemptHeaders records only connection/header wait, not body generation time.
@@ -222,6 +229,8 @@ type TimingSnapshot struct {
 	Queue, Account, FirstByte       time.Duration
 	BytesSeen                       bool
 	FirstGeneration, LastGeneration time.Duration
+	FirstText                       time.Duration
+	TextSeen                        bool
 	GenerationEvents                int
 	Attempts, Upstream429           int
 	StreamErrorStatus               int
@@ -234,5 +243,5 @@ type TimingSnapshot struct {
 func (t *Timing) Snapshot() TimingSnapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return TimingSnapshot{Start: t.Start, Queue: t.Queue, Account: t.Account, FirstByte: t.FirstByte, BytesSeen: t.BytesSeen, FirstGeneration: t.FirstGeneration, LastGeneration: t.LastGeneration, GenerationEvents: t.GenerationEvents, Attempts: t.Attempts, Upstream429: t.Upstream429, StreamErrorStatus: t.StreamErrorStatus, Outcome: t.Outcome, RequestID: t.RequestID, FirstAttempt: t.FirstAttempt, WaitAtAttempt: t.WaitAtAttempt, AttemptStages: append([]AttemptStage(nil), t.AttemptStages...)}
+	return TimingSnapshot{Start: t.Start, Queue: t.Queue, Account: t.Account, FirstByte: t.FirstByte, BytesSeen: t.BytesSeen, FirstText: t.FirstText, TextSeen: t.TextSeen, FirstGeneration: t.FirstGeneration, LastGeneration: t.LastGeneration, GenerationEvents: t.GenerationEvents, Attempts: t.Attempts, Upstream429: t.Upstream429, StreamErrorStatus: t.StreamErrorStatus, Outcome: t.Outcome, RequestID: t.RequestID, FirstAttempt: t.FirstAttempt, WaitAtAttempt: t.WaitAtAttempt, AttemptStages: append([]AttemptStage(nil), t.AttemptStages...)}
 }

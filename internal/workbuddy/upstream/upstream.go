@@ -394,8 +394,8 @@ func streamSSE(resp *http.Response, yield LineFunc, body *PreparedStreamBody) er
 		if err := state.observe(chunk); err != nil {
 			return err
 		}
-		if streamwatch.ChatGeneration(chunk) {
-			streamwatch.Generation(resp.Request.Context())
+		if generated, visible := streamwatch.ChatGeneration(chunk); generated {
+			streamwatch.Generation(resp.Request.Context(), visible)
 		}
 		// Keep ordinary single-line payloads; only multiline SSE needs folding.
 		line := "data: " + data
