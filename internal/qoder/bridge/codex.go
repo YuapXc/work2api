@@ -110,7 +110,7 @@ func (b *Bridge) ServeCodex(ctx context.Context, w http.ResponseWriter, req map[
 	if err != nil {
 		if opened {
 			detail := wireError(err, "server_error")
-			if detail["type"] == ErrTypeContentFilter || detail["type"] == "response_too_large" {
+			if (detail["type"] == ErrTypeContentFilter || detail["type"] == ErrTypeContextLength) || detail["type"] == "response_too_large" {
 				send(conv.FailWithError(detail))
 			} else {
 				message, _ := FriendlyError(err)

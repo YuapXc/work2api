@@ -970,3 +970,15 @@ func TestKimiCallOnlyTextPreservesToolsAndOtherContent(t *testing.T) {
 		t.Fatal("not idempotent")
 	}
 }
+
+func TestContextLimitInsideProviderFailure(t *testing.T) {
+	const detail = `{"type":"provider_error","message":"Error in upstream response","details":{"error":{"message":"This model's maximum context length is 1,048,576 tokens. However, you requested 1050184 tokens."}}}`
+	for _, e := range []*UpstreamError{NewUpstreamError(400, detail), NewStreamBusinessError(detail), NewUpstreamError(502, detail)} {
+		if ErrorStatus(e) != 400 || isRetryableStreamError(e) || wireError(e, "")["type"] != "context_length_exceeded" || !strings.Contains(e.Message, "1050184") {
+			t.Fatal(e)
+		}
+	}
+	if e := NewUpstreamError(400, `{"type":"provider_error","message":"Error in upstream response"}`); ErrorStatus(e) != 502 || !isRetryableStreamError(e) {
+		t.Fatal(e)
+	}
+}

@@ -29,6 +29,7 @@ import (
 const (
 	ErrTypeContentPolicy  = "content_policy_rejected"
 	ErrTypeContentFilter  = "content_filter"
+	ErrTypeContextLength  = "context_length_exceeded"
 	ErrTypeTransient      = "upstream_transient_error"
 	ErrTypeUpstream       = "upstream_error"
 	ErrTypeWorkspaceQuota = "workspace_quota"
@@ -115,9 +116,10 @@ func IsContentPolicy(detail string) bool {
 //   - 其余 4xx 带 provider_error（"Error in upstream response"）→ 瞬时
 //   - 401/403/429：凭证/频控各有专门路径，不属瞬时重试类
 func IsTransientUpstream(code int, detail string) bool {
-	if resourceFailureForStatus(code, detail) != "" {
-		return false
-	}
+	return !contextOverflow(code, detail) && resourceFailureForStatus(code, detail) == "" && transientStatus(code, detail)
+}
+
+func transientStatus(code int, detail string) bool {
 	if code == 401 || code == 403 || code == 429 {
 		return false
 	}
@@ -190,6 +192,12 @@ type UpstreamError struct {
 	cause         error
 }
 
+var contextLength = regexp.MustCompile(`(?i)\bmaximum context length is [0-9][0-9,]* tokens\b`)
+
+func contextOverflow(status int, detail string) bool {
+	return (status == 0 || status == 400 || status == 418 || status == 502) && strings.ContainsAny(detail, "mM") && strings.ContainsAny(detail, "0123456789") && contextLength.MatchString(detail)
+}
+
 var illegalToolRef = regexp.MustCompile(`(?i)\billegal ref\b`)
 
 func (e *UpstreamError) rejectsToolRef() bool {
@@ -235,7 +243,18 @@ func FriendlyUpstreamError(code int, detail string) (string, string) {
 				"工具定义或粘贴的代码/文本）后重试。上游详情：" + truncateRunes(detail, 300),
 			ErrTypeContentPolicy
 	}
-	if IsTransientUpstream(code, detail) ||
+	if contextOverflow(code, detail) {
+		if strings.HasPrefix(detail, "{") {
+			var envelope map[string]any
+			if json.Unmarshal([]byte(detail), &envelope) == nil {
+				if msg := describeUpstreamError(envelope); contextLength.MatchString(msg) {
+					detail = msg
+				}
+			}
+		}
+		return truncateRunes(detail, 1024), ErrTypeContextLength
+	}
+	if transientStatus(code, detail) ||
 		(strings.Contains(detail, "provider_error") && !strings.Contains(detail, "invalid_")) {
 		d := truncateRunes(detail, 300)
 		if d == "" {
@@ -270,7 +289,7 @@ func NewStreamBusinessError(detail string) *UpstreamError {
 		}
 		return &UpstreamError{Status: status, Detail: detail, ErrType: kind, Message: msg}
 	}
-	if sessionBlocked(0, detail) {
+	if sessionBlocked(0, detail) || contextOverflow(0, detail) {
 		return NewUpstreamError(0, detail)
 	}
 	if IsContentPolicy(detail) {
@@ -483,7 +502,7 @@ func ErrorStatus(err error) int {
 	var ue *UpstreamError
 	if errors.As(err, &ue) {
 		switch ue.ErrType {
-		case ErrTypeContentPolicy, ErrTypeContentFilter:
+		case ErrTypeContentPolicy, ErrTypeContentFilter, ErrTypeContextLength:
 			return 400
 		case ErrTypeTransient:
 			return 502

@@ -470,7 +470,7 @@ func TestQueueStateProgressAndBounds(t *testing.T) {
 func TestQueuedRequestsAcrossPublicProtocols(t *testing.T) {
 	for _, proto := range []string{"chat", "messages", "responses"} {
 		for _, streaming := range []bool{false, true} {
-			for _, outcome := range []string{"queue-failure", "ok", "queued-406", "http-406", "sse-406", "partial-406"} {
+			for _, outcome := range []string{"queue-failure", "ok", "queued-406", "http-406", "sse-406", "partial-406", "http-context", "sse-context", "partial-context"} {
 				t.Run(fmt.Sprintf("%s/stream=%v/%s", proto, streaming, outcome), func(t *testing.T) {
 					var sends atomic.Int32
 					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -489,6 +489,21 @@ func TestQueuedRequestsAcrossPublicProtocols(t *testing.T) {
 						w.Header().Set("Content-Type", "text/event-stream")
 						var raw string
 						if sends.Add(1) == 1 {
+							if outcome == "http-context" || outcome == "sse-context" || outcome == "partial-context" {
+								if outcome == "partial-context" {
+									first, _ := json.Marshal(map[string]any{"statusCodeValue": 200, "body": `{"choices":[{"delta":{"content":"partial"}}]}`})
+									fmt.Fprintf(w, "data: %s\n\n", first)
+								}
+								body := `{"code":400,"message":"Error in upstream response","type":"provider_error","details":{"error":{"message":"This model's maximum context length is 1048576 tokens. However, you requested 1050184 tokens."}}}`
+								if outcome == "http-context" {
+									w.WriteHeader(400)
+									fmt.Fprint(w, body)
+								} else {
+									frame, _ := json.Marshal(map[string]any{"statusCodeValue": 200, "body": body})
+									fmt.Fprintf(w, "data: %s\n\n", frame)
+								}
+								return
+							}
 							if outcome == "http-406" {
 								w.WriteHeader(406)
 								fmt.Fprint(w, "Session blocked")
@@ -532,6 +547,17 @@ func TestQueuedRequestsAcrossPublicProtocols(t *testing.T) {
 					case "ok":
 						if err != nil || !strings.Contains(text, "OK") || sends.Load() != 2 {
 							t.Fatal(err, text, sends.Load())
+						}
+					case "http-context", "sse-context", "partial-context":
+						want := 400
+						if outcome == "partial-context" && streaming {
+							want = 200
+							if !strings.Contains(text, "partial") {
+								t.Fatal(text)
+							}
+						}
+						if err == nil || ErrorStatus(err) != 400 || w.Code != want || sends.Load() != 1 || !strings.Contains(text, "context_length_exceeded") {
+							t.Fatal(err, w.Code, sends.Load(), text)
 						}
 					case "queued-406", "http-406", "sse-406", "partial-406":
 						var rejected *UpstreamError

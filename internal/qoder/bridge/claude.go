@@ -196,7 +196,7 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 		if err != nil {
 			logger.Error("[Claude][%s] stream 请求失败: %v (耗时 %dms)", reqID, err, time.Since(startTime).Milliseconds())
 			detail := wireError(err, "api_error")
-			if !opened && detail["type"] == ErrTypeContentFilter {
+			if !opened && (detail["type"] == ErrTypeContentFilter || detail["type"] == ErrTypeContextLength) {
 				WriteClaudeErr(w, err)
 				return result, err
 			}

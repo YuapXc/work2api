@@ -200,7 +200,7 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 		if err != nil {
 			logger.Error("[Chat][%s] stream 请求失败: %v (耗时 %dms)", reqID, err, time.Since(startTime).Milliseconds())
 			detail := wireError(err, "qoder_error")
-			if !opened && detail["type"] == ErrTypeContentFilter {
+			if !opened && (detail["type"] == ErrTypeContentFilter || detail["type"] == ErrTypeContextLength) {
 				WriteErr(w, err)
 				return result, err
 			}
