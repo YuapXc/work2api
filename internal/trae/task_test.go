@@ -650,3 +650,10 @@ func TestTaskHistoryDelivery(t *testing.T) {
 		t.Fatal(sends.Load())
 	}
 }
+
+func TestTaskInlineFile(t *testing.T) {
+	body, ok := taskContent([]any{map[string]any{"type": "file", "file": map[string]any{"filename": "a.md", "file_data": "T0s="}}, map[string]any{"type": "input_file", "filename": "bad.txt", "file_data": "QQBC"}}, true, nil)
+	if !ok || !strings.Contains(body, "OK") || !strings.Contains(body, "not read") {
+		t.Fatal(body)
+	}
+}

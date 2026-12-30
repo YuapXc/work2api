@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"encoding/json"
@@ -364,16 +365,18 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 				continue
 			}
 		}
+		bareMeter := false
 		if !started && !authorizationRetried && !authorizationProbed && ctx.Err() == nil && recoveryAvailable(ctx) &&
 			(rejected != nil && rejected.StatusCode == 550 && strings.TrimSpace(string(rejected.Raw)) == "" ||
 				err != nil && prepared.Size() >= 2<<20 && errors.Is(err, syscall.ECONNRESET)) {
 			if mgr := r.Manager(acc.UID); mgr != nil {
 				authorizationProbed = true
 				probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-				denied := billing.MeterRejectsAuthorization(probeCtx, acc.Endpoint(), headers)
+				denied, bare := billing.MeterRejectsAuthorization(probeCtx, acc.Endpoint(), headers)
 				cancel()
 				if denied && r.Manager(acc.UID) == mgr {
-					rejected = chatAuthorizationError("WorkBuddy 额度接口确认本次授权已失效")
+					bareMeter = bare
+					rejected = chatAuthorizationError("WorkBuddy 额度接口未通过鉴权")
 					err = rejected
 				}
 			}
@@ -394,7 +397,14 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 		if mgr == nil {
 			return started, err
 		}
-		if refreshErr := mgr.RecoverChatAuthorization(ctx, headers["Authorization"]); refreshErr != nil {
+		recoverAuth := mgr.RecoverChatAuthorization
+		if bareMeter || bareChatDenial(rejected) {
+			recoverAuth = mgr.RecoverBareAuthorization
+		}
+		if refreshErr := recoverAuth(ctx, headers["Authorization"]); refreshErr != nil {
+			if errors.Is(refreshErr, credentials.ErrAuthorizationKept) {
+				return started, chatAuthorizationError(refreshErr.Error())
+			}
 			if ctx.Err() != nil {
 				return started, ctx.Err()
 			}
@@ -412,6 +422,14 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 		responseBytes = 0
 	}
 	return started, err
+}
+
+func bareChatDenial(e *upstream.UpstreamError) bool {
+	if strings.Contains(strings.ToLower(e.Header.Get("WWW-Authenticate")), "invalid_token") {
+		return false
+	}
+	raw := bytes.TrimSpace(e.Raw)
+	return len(raw) > 0 && raw[0] == '<' || strings.Contains(strings.ToLower(e.Header.Get("Content-Type")), "text/html") && !json.Valid(e.Raw)
 }
 
 func replyAfterToolResults(body map[string]any) (map[string]any, bool) {

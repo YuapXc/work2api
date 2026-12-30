@@ -108,7 +108,7 @@ func TestMeterProbeConfirmsOnlyAuthorizationRefusal(t *testing.T) {
 		body   string
 		denied bool
 	}{
-		{401, `{}`, true}, {200, `{"code":12153}`, true},
+		{401, `{}`, true}, {401, `{"code":12153}`, true}, {401, `{"error":"invalid_token"}`, true}, {200, `{"code":12153}`, true},
 		{200, `{"code":0}`, false}, {403, `{}`, false}, {503, `{}`, false},
 	} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -118,9 +118,9 @@ func TestMeterProbeConfirmsOnlyAuthorizationRefusal(t *testing.T) {
 			w.WriteHeader(tc.status)
 			w.Write([]byte(tc.body))
 		}))
-		got := MeterRejectsAuthorization(t.Context(), server.URL, map[string]string{"Authorization": "Bearer original"})
+		got, bare := MeterRejectsAuthorization(t.Context(), server.URL, map[string]string{"Authorization": "Bearer original"})
 		server.Close()
-		if got != tc.denied {
+		if got != tc.denied || bare != (tc.status == 401 && tc.body == "{}") {
 			t.Fatal(tc, got)
 		}
 	}

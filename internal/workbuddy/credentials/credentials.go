@@ -308,8 +308,12 @@ func tokenTimes(token any) (issued, expires float64) {
 	return
 }
 
+func (m *Manager) desktop(s *Session) bool {
+	return s.raw["kind"] == "desktop" || s.raw["source"] == "desktop" || strings.Contains(strings.ToLower(filepath.ToSlash(m.path)), "/codebuddyextension/data/public/auth/")
+}
+
 func (m *Manager) refreshAhead(s *Session) bool {
-	if s.raw["kind"] == "desktop" || s.raw["source"] == "desktop" || strings.Contains(strings.ToLower(filepath.ToSlash(m.path)), "/codebuddyextension/data/public/auth/") {
+	if m.desktop(s) {
 		return false
 	}
 	issued, expires := tokenTimes(s.Auth["accessToken"])
@@ -522,7 +526,7 @@ func (m *Manager) refreshContext(ctx context.Context, force bool) error {
 	code, _ := data["code"].(float64)
 	revoked := refreshRevoked(resp.StatusCode, data, body)
 	if resp.StatusCode == 401 || revoked || code == 11140 || code == 12153 || data["code"] == "12153" {
-		err := m.reissued(ctx, s)
+		err := m.reissued(ctx, s, true)
 		if revoked && errors.Is(err, ErrLoginRequired) {
 			m.rememberRevoked(s)
 		}
@@ -661,7 +665,7 @@ func (m *Manager) saveRenewedLocked(s *Session) error {
 	return nil
 }
 
-func (m *Manager) reissued(ctx context.Context, old *Session) error {
+func (m *Manager) reissued(ctx context.Context, old *Session, wait bool) error {
 	uid, _ := old.Account["uid"].(string)
 	if uid == "" {
 		return ErrLoginRequired
@@ -669,10 +673,18 @@ func (m *Manager) reissued(ctx context.Context, old *Session) error {
 	profile, _ := siterouting.ProfileForAuth(old.Auth)
 	enterprise, known := profiles.EnterpriseIdentity(old.Auth, old.Account)
 	for _, delay := range []time.Duration{0, 250 * time.Millisecond, 500 * time.Millisecond, 750 * time.Millisecond} {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(delay):
+		if delay > 0 && !wait {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
 		}
 		m.mu.Lock()
 		if m.retired {
@@ -1031,6 +1043,32 @@ func itoa(n int) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// A bare edge denial is not evidence that a browser refresh token should be spent.
+var ErrAuthorizationKept = errors.New("上游未接受本次授权，已保留当前登录状态")
+
+func (m *Manager) RecoverBareAuthorization(ctx context.Context, bearer string) error {
+	m.mu.Lock()
+	old := m.cached
+	if old == nil || m.retired {
+		m.mu.Unlock()
+		return ErrCredentialsChanged
+	}
+	if old.Auth["accessToken"] != strings.TrimPrefix(bearer, "Bearer ") {
+		m.mu.Unlock()
+		return nil
+	}
+	protect := !m.desktop(old) && !empty(old.Auth["refreshToken"])
+	m.mu.Unlock()
+	if !protect {
+		return m.RecoverChatAuthorization(ctx, bearer)
+	}
+	err := m.reissued(ctx, old, false)
+	if errors.Is(err, ErrLoginRequired) {
+		return ErrAuthorizationKept
+	}
+	return err
 }
 
 // RecoverChatAuthorization refreshes only the generation rejected by a real

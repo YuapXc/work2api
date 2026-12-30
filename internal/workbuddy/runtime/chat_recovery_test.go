@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"work2api/internal/workbuddy/billing"
 	"work2api/internal/workbuddy/credentials"
 	"work2api/internal/workbuddy/pool"
 	"work2api/internal/workbuddy/upstream"
@@ -319,11 +320,13 @@ func TestWrappedBusinessErrorClassification(t *testing.T) {
 }
 
 func TestConcurrentChat401Recovery(t *testing.T) {
-	for _, mode := range []string{"success", "dead", "still401", "token401"} {
+	for _, mode := range []string{"success", "dead", "still401", "token401", "bare", "rotated"} {
 		t.Run(mode, func(t *testing.T) {
 			dead := mode == "dead"
 			var refresh, old, fresh atomic.Int32
 			allOld := make(chan struct{})
+			path := filepath.Join(t.TempDir(), "auth.info")
+			raw, _ := json.Marshal(map[string]any{"auth": map[string]any{"accessToken": "old", "refreshToken": "r", "domain": "www.workbuddy.cn", "expiresAt": time.Now().Add(time.Hour).UnixMilli()}, "account": map[string]any{"uid": "fixture"}})
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				if strings.Contains(req.URL.Path, "refresh") {
 					refresh.Add(1)
@@ -338,9 +341,17 @@ func TestConcurrentChat401Recovery(t *testing.T) {
 				}
 				if req.Header.Get("Authorization") == "Bearer old" {
 					if old.Add(1) == 8 {
+						if mode == "rotated" {
+							if err := os.WriteFile(path, []byte(strings.Replace(string(raw), "old", "new", 1)), 0600); err != nil {
+								t.Error(err)
+							}
+						}
 						close(allOld)
 					}
 					<-allOld
+					if mode != "bare" && mode != "rotated" {
+						w.Header().Set("WWW-Authenticate", "Bearer error=invalid_token")
+					}
 					w.WriteHeader(401)
 					io.WriteString(w, "<html>Authorization Required</html>")
 					return
@@ -366,8 +377,6 @@ func TestConcurrentChat401Recovery(t *testing.T) {
 			previous := http.DefaultTransport
 			http.DefaultTransport = transport
 			defer func() { http.DefaultTransport = previous; transport.CloseIdleConnections() }()
-			path := filepath.Join(t.TempDir(), "auth.info")
-			raw, _ := json.Marshal(map[string]any{"auth": map[string]any{"accessToken": "old", "refreshToken": "r", "domain": "www.workbuddy.cn", "expiresAt": time.Now().Add(time.Hour).UnixMilli()}, "account": map[string]any{"uid": "fixture"}})
 			os.WriteFile(path, raw, 0600)
 			mgr := credentials.NewManager(path)
 			p := pool.New(map[string]pool.Credential{"fixture": mgr}, "")
@@ -387,7 +396,12 @@ func TestConcurrentChat401Recovery(t *testing.T) {
 			wg.Wait()
 			close(errs)
 			for err := range errs {
-				if dead {
+				if mode == "bare" {
+					e, ok := err.(*upstream.UpstreamError)
+					if !ok || e.StatusCode != 401 || !strings.Contains(string(e.Raw), "保留") {
+						t.Fatal(err)
+					}
+				} else if dead {
 					e, ok := err.(*upstream.UpstreamError)
 					if !ok || e.StatusCode != 401 || !strings.Contains(string(e.Raw), "重新授权") {
 						t.Fatal("waiter lost login guidance", err)
@@ -401,6 +415,12 @@ func TestConcurrentChat401Recovery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if mode == "bare" || mode == "rotated" {
+				if refresh.Load() != 0 || old.Load() != 8 || mode == "bare" && fresh.Load() != 0 || mode == "rotated" && fresh.Load() != 8 || mgr.AuthorizationInvalid() {
+					t.Fatal(refresh.Load(), old.Load(), fresh.Load())
+				}
+				return
+			}
 			if refresh.Load() != 1 || old.Load() != 8 || (!dead && fresh.Load() != 8) || (dead && fresh.Load() != 0) {
 				t.Fatal(refresh.Load(), old.Load(), fresh.Load())
 			}
@@ -411,6 +431,27 @@ func TestConcurrentChat401Recovery(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBareMeterKeepsAuthorization(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.info")
+	raw, _ := json.Marshal(map[string]any{"auth": map[string]any{"accessToken": "old", "refreshToken": "r", "domain": "www.workbuddy.cn", "expiresAt": time.Now().Add(time.Hour).UnixMilli()}, "account": map[string]any{"uid": "fixture"}})
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := credentials.NewManager(path)
+	p := pool.New(map[string]pool.Credential{"fixture": mgr}, "")
+	rt := &Runtime{Managers: map[string]*credentials.Manager{"fixture": mgr}, Pool: p}
+	calls := 0
+	rt.creditQuery = func(context.Context, billing.Credential) (*billing.Credit, error) {
+		calls++
+		return nil, &billing.QueryError{Kind: "unauthorized", Bare401: true}
+	}
+	err := rt.refreshCreditsFor(t.Context(), nil, p.Get("fixture"), mgr)
+	state := rt.creditStates["fixture"]
+	if err == nil || strings.Contains(err.Error(), "重新授权") || calls != 1 || !state.Failed || state.Reauthorize || state.LoginExpired || mgr.AuthorizationInvalid() {
+		t.Fatal(err, state, calls)
 	}
 }
 

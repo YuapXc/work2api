@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"work2api/internal/core/protocol"
 	"work2api/internal/jsonutil"
 )
 
@@ -46,6 +47,8 @@ func taskContent(content any, current bool, images *[]string) (string, bool) {
 		m := asBillingMap(p)
 		t := text(p)
 		switch text(m["type"]) {
+		case "file", "input_file", "document":
+			t = protocol.AttachmentText(m)
 		case "image", "image_url", "input_image":
 			if current {
 				if images == nil {

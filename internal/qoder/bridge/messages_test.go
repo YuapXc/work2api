@@ -982,3 +982,18 @@ func TestContextLimitInsideProviderFailure(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestQoderFilesWithImages(t *testing.T) {
+	file := map[string]any{"type": "input_file", "filename": "note.txt", "file_data": "T0s="}
+	parts := []any{file, map[string]any{"type": "file", "file": map[string]any{"file_url": "https://example.org/private"}}}
+	for _, image := range []bool{false, true} {
+		if image {
+			parts = append(parts, map[string]any{"type": "input_image", "image_url": "https://example.org/image"})
+		}
+		msg := ConvertIncomingMessage(map[string]any{"role": "user", "content": parts}, false)
+		raw, _ := json.Marshal(msg)
+		if !strings.Contains(string(raw), "OK") || !strings.Contains(string(raw), "not read") || strings.Contains(string(raw), "private") || strings.Contains(string(raw), "example.org/image") != image || file["type"] != "input_file" {
+			t.Fatal(string(raw))
+		}
+	}
+}
