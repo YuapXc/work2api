@@ -53,10 +53,17 @@ func (s *Server) readMediaRequest(r *http.Request) (map[string]any, error) {
 			return nil, err
 		}
 		name := part.FormName()
-		data, err := io.ReadAll(part)
+		var field io.Reader = part
+		if name == "model" {
+			field = io.LimitReader(part, maxModelNameBytes+1)
+		}
+		data, err := io.ReadAll(field)
 		part.Close()
 		if err != nil {
 			return nil, err
+		}
+		if name == "model" && len(data) > maxModelNameBytes {
+			return nil, modelNameError()
 		}
 		if name == "file" && r.URL.Path == "/v1/audio/transcriptions" {
 			if payload["audio_data"] != nil {
@@ -110,7 +117,15 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	payload, err := s.readMediaRequest(r)
 	if err != nil {
+		var fault *provider.APIError
+		if errors.As(err, &fault) {
+			writeAPIErr(w, fault)
+			return
+		}
 		writeAPIErr(w, errBody(400, "无效的媒体请求体", "invalid_request_error"))
+		return
+	}
+	if rejectLongModel(w, str2(payload["model"])) {
 		return
 	}
 	if model, ok := payload["model"].(string); !ok || strings.TrimSpace(model) == "" {

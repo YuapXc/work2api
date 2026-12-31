@@ -186,6 +186,9 @@ func TestAccountTestPinsIdentityAndValidatesInput(t *testing.T) {
 			t.Fatal("invalid diagnostic request accepted", w.Code, w.Body.String())
 		}
 	}
+	if w := request(`{"model":"check-probe/m` + strings.Repeat(" ", 500) + `"}`); w.Code != 400 || !strings.Contains(w.Body.String(), "512") || w.Body.Len() > 200 {
+		t.Fatal("model name limit ignored", w.Code, w.Body.String())
+	}
 	w := request(`{"model":"check-probe/m"}`)
 	var result provider.AccountCheck
 	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != 200 || result.Status != "valid" || p.wrong.Load() != 0 {

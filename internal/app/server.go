@@ -562,6 +562,20 @@ func (s *Server) modelCatalog(ctx context.Context) []map[string]any {
 	return append(data, s.routeCatalog(ctx)...)
 }
 
+const maxModelNameBytes = 512
+
+func modelNameError() *apiError {
+	return errBody(400, "model 不能超过 512 个 UTF-8 字节", "invalid_request_error")
+}
+
+func rejectLongModel(w http.ResponseWriter, model string) bool {
+	if len(model) <= maxModelNameBytes {
+		return false
+	}
+	writeAPIErr(w, modelNameError())
+	return true
+}
+
 func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	if _, aerr := s.auth(r); aerr != nil {
 		writeAPIErr(w, aerr)
@@ -570,6 +584,9 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	body, err := readJSON(r)
 	if err != nil {
 		writeJSON(w, 400, errBody(400, "bad json", "invalid_request_error").Body)
+		return
+	}
+	if rejectLongModel(w, str2(body["model"])) {
 		return
 	}
 	// Compatibility estimate, not a provider tokenizer or quota settlement.

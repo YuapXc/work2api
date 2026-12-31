@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -149,4 +150,50 @@ func TestExplicitModelControlsWin(t *testing.T) {
 			t.Fatalf("%s status=%d effort=%q want=%q", tc.path, w.Code, effort, tc.want)
 		}
 	}
+}
+
+func TestModelNameBudget(t *testing.T) {
+	s, up := defaultsFixture(t)
+	up.lines = []string{`data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}`, "data: [DONE]"}
+	send := func(path, kind, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "http://127.0.0.1"+path, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:45000"
+		req.Header.Set("Authorization", "Bearer fixture-key")
+		req.Header.Set("Content-Type", kind)
+		s.Handler().ServeHTTP(w, req)
+		return w
+	}
+	valid := "space-bunny" + strings.Repeat(" ", 501)
+	jsonBody := func(model string) string {
+		return `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"input":"hi"}`
+	}
+	if w := send("/v1/chat/completions", "application/json", jsonBody(valid)); w.Code != 200 || up.calls != 1 {
+		t.Fatal(w.Code, w.Body, up.calls)
+	}
+	check := func(path string, w *httptest.ResponseRecorder) {
+		if w.Code != 400 || !strings.Contains(w.Body.String(), "512") || w.Body.Len() > 200 || up.calls != 1 {
+			t.Fatal(path, w.Code, w.Body.Len(), up.calls)
+		}
+	}
+	for _, path := range []string{"/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/systemone", "/v1/messages/count_tokens", "/v1/audio/speech", "/v1/images/generations", "/v1/videos"} {
+		for _, name := range []string{valid + " ", strings.Repeat("界", 171), strings.Repeat("X", 200<<10)} {
+			check(path, send(path, "application/json", jsonBody(name)))
+		}
+	}
+	check("/v1/responses", send("/v1/responses", "application/json", `{"model":"`+valid+` ","previous_response_id":"missing","input":"hi"}`))
+	for _, path := range []string{"/v1/audio/transcriptions", "/v1/images/edits"} {
+		var b strings.Builder
+		form := multipart.NewWriter(&b)
+		if err := form.WriteField("model", strings.Repeat("界", 171)); err != nil {
+			t.Fatal(err)
+		}
+		if err := form.Close(); err != nil {
+			t.Fatal(err)
+		}
+		check(path, send(path, form.FormDataContentType(), b.String()))
+	}
+	w := httptest.NewRecorder()
+	s.adminModelTest(w, httptest.NewRequest("POST", "/admin/models/test", strings.NewReader(jsonBody(valid+" "))))
+	check("admin", w)
 }

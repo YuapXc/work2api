@@ -76,6 +76,9 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, errBody(400, "bad json", "invalid_request_error").Body)
 		return
 	}
+	if rejectLongModel(w, body.Model) {
+		return
+	}
 	model := strings.TrimSpace(body.Model)
 	if model == "" {
 		writeJSON(w, 400, errBody(400, "缺少 model", "invalid_request_error").Body)

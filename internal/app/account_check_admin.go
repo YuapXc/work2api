@@ -157,6 +157,9 @@ func (s *Server) adminAccountTest(w http.ResponseWriter, r *http.Request) {
 		writeAPIErr(w, errBody(400, "请选择模型", "invalid_request_error"))
 		return
 	}
+	if rejectLongModel(w, body.Model) {
+		return
+	}
 	model := strings.TrimSpace(body.Model)
 	found := false
 	for _, m := range rt.Models(r.Context()) {

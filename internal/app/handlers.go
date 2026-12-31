@@ -26,6 +26,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, errBody(400, "bad json", "invalid_request_error").Body)
 		return
 	}
+	if rejectLongModel(w, str2(payload["model"])) {
+		return
+	}
 	if _, ok := payload["messages"]; !ok {
 		writeJSON(w, 400, errBody(400, "messages is required", "invalid_request_error").Body)
 		return
@@ -90,6 +93,9 @@ func (s *Server) handleConverted(w http.ResponseWriter, r *http.Request, protoco
 	payload, err := readJSON(r)
 	if err != nil {
 		writeJSON(w, 400, errBody(400, "bad json", "invalid_request_error").Body)
+		return
+	}
+	if rejectLongModel(w, str2(payload["model"])) {
 		return
 	}
 	if protocol == "responses" {
