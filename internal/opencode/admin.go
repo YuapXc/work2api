@@ -13,6 +13,7 @@ var _ provider.AdminRuntime = (*Runtime)(nil)
 // AdminData reports opencode's key tiers, models and status for the WebUI.
 func (rt *Runtime) AdminData(ctx context.Context) provider.AdminData {
 	d := provider.AdminData{
+		Maintenance:  []provider.MaintenanceOption{{Key: "opencode_zen_correct_stubs", Label: "纠正 Zen 免费模型占位工具调用", Description: "仅在模型只请求不可执行的占位工具且尚未输出时，允许在原预算内追加一次纠正请求，可能增加用量；默认关闭"}},
 		DisplayName:  "OpenCode",
 		ConfigEditor: "opencode-tiers",
 		Ready:        rt.Ready(),

@@ -23,6 +23,8 @@ const (
 // found it stays inert: Ready() is false, Models() is empty, and Serve()
 // returns an error.
 type Runtime struct {
+	ZenCorrectionEnabled func() bool
+
 	relayMu        sync.RWMutex
 	relayIDs       map[relayKey]bool
 	reasoningMu    sync.Mutex

@@ -98,6 +98,19 @@ func (d *DB) GetSettings() (map[string]string, error) {
 	return out, nil
 }
 
+// SettingEnabled reads a single switch without copying the complete settings map.
+func (d *DB) SettingEnabled(key string) bool {
+	d.mu.Lock()
+	if d.settingsCache != nil {
+		enabled := d.settingsCache[key] == "1"
+		d.mu.Unlock()
+		return enabled
+	}
+	d.mu.Unlock()
+	settings, err := d.GetSettings()
+	return err == nil && settings[key] == "1"
+}
+
 // SaveSettings persists whitelisted settings keys.
 func (d *DB) SaveSettings(kv map[string]string) error {
 	d.mu.Lock()

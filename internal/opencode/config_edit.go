@@ -93,6 +93,7 @@ func (rt *Runtime) SaveConfigDoc(patch map[string]any) error {
 	newRt.subscriptionMu.Lock()
 	newRt.goSubscription = rt.subscription()
 	newRt.subscriptionMu.Unlock()
+	newRt.ZenCorrectionEnabled = rt.ZenCorrectionEnabled
 	newRt.BindRegistry(registry)
 	if err := registry.Replace(rt, newRt); err != nil {
 		_ = newRt.Close()

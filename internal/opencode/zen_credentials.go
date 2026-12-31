@@ -157,6 +157,9 @@ func (rt *Runtime) doGoZenFree(ctx context.Context, route Route, bodies routeBod
 			resp, err := rt.relayAttempt(&client, req, route.Protocol, route.ID, attemptBody, &sent, rt.cfg.Retry.MaxAttempts-offset, func() error {
 				return provider.CheckDispatch(ctx, ref, model)
 			}, false)
+			if ids.correction != nil && err == nil && resp != nil && resp.StatusCode/100 == 2 {
+				ids.correction.client, ids.correction.req = &client, req
+			}
 			var denied *dispatchRecheckError
 			if errors.As(err, &denied) {
 				err = denied.error

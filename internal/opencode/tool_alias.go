@@ -321,6 +321,8 @@ type partialToolCall struct {
 
 type toolAliasWriter struct {
 	http.ResponseWriter
+	prior        *protocol.Usage
+	external     protocol.Protocol
 	names        map[string]string
 	blocked      map[string]bool
 	frames       protocol.SSEBuffer
@@ -465,7 +467,14 @@ func (w *toolAliasWriter) rewrite(raw []byte) []byte {
 		return raw
 	}
 	var obj map[string]any
-	if jsonutil.UnmarshalPayload(raw, &obj) != nil || !w.rewriteObject(obj) {
+	if jsonutil.UnmarshalPayload(raw, &obj) != nil {
+		return raw
+	}
+	if w.prior != nil {
+		if !carryZenUsage(obj, w.external, *w.prior) {
+			return raw
+		}
+	} else if !w.rewriteObject(obj) {
 		return raw
 	}
 	encoded, err := json.Marshal(obj)

@@ -144,6 +144,7 @@ func (o *Orchestrator) registerRuntimes(dataDir, logLevel string) {
 	if oc, err := opencode.New(nil, dataDir); err != nil {
 		log.Printf("opencode 运行时初始化失败（已跳过）: %v", err)
 	} else {
+		oc.ZenCorrectionEnabled = func() bool { return o.db.SettingEnabled("opencode_zen_correct_stubs") }
 		if err := o.runtimes.Register(oc); err != nil {
 			panic(err)
 		}

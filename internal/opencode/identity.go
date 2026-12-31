@@ -22,6 +22,7 @@ type RequestIDs struct {
 	Project       string
 	ParentSession string
 	AccountUID    *string
+	correction    *zenCorrection
 }
 
 // deriveRequestIDs builds the correlation IDs from the client's session

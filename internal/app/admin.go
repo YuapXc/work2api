@@ -803,7 +803,7 @@ func (s *Server) adminSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	delete(kv, "workbuddy_offline_models")
 	delete(kv, "workbuddy_model_defaults")
-	for _, key := range []string{"workbuddy_merge_reasoning", "trae_settled_usage", "trae_long_rate_cooldown", "qoder_continue_with_credits"} {
+	for _, key := range []string{"workbuddy_merge_reasoning", "trae_settled_usage", "trae_long_rate_cooldown", "qoder_continue_with_credits", "opencode_zen_correct_stubs"} {
 		if raw, present := kv[key]; present && raw != "0" && raw != "1" {
 			writeAPIErr(w, errBody(400, "渠道开关需为0或1", "invalid_request_error"))
 			return

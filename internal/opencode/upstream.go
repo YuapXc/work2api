@@ -21,6 +21,9 @@ import (
 
 func (rt *Runtime) doUpstream(ctx context.Context, route Route, bodies routeBody, ids RequestIDs) (*http.Response, Route, error) {
 	resp, effectiveRoute, attempts, err := rt.doUpstreamTiers(ctx, route, bodies, ids, 0)
+	if ids.correction != nil {
+		ids.correction.attempts = attempts
+	}
 	if err != nil || resp == nil || resp.StatusCode != http.StatusBadRequest || rejectionConsumed(resp) || attempts >= rt.cfg.Retry.MaxAttempts {
 		return resp, effectiveRoute, err
 	}
@@ -38,7 +41,10 @@ func (rt *Runtime) doUpstream(ctx context.Context, route Route, bodies routeBody
 	if ids.AccountUID != nil {
 		originalUID = *ids.AccountUID
 	}
-	retryResp, retryRoute, _, retryErr := rt.doUpstreamTiers(ctx, effectiveRoute, stripped, ids, attempts)
+	retryResp, retryRoute, used, retryErr := rt.doUpstreamTiers(ctx, effectiveRoute, stripped, ids, attempts)
+	if ids.correction != nil {
+		ids.correction.attempts = used
+	}
 	if rejectionConsumed(retryResp) || errors.Is(retryErr, streamwatch.ErrResponseTooLarge) {
 		_ = resp.Body.Close()
 		return retryResp, retryRoute, retryErr
@@ -384,6 +390,9 @@ func (rt *Runtime) doAnonymousUpstream(ctx context.Context, route Route, bodies 
 		resp, err := rt.relayAttempt(node.proxy.client, req, route.Protocol, route.ID, attemptBody, &attempts, rt.cfg.Retry.MaxAttempts-attemptOffset, func() error {
 			return provider.CheckDispatch(ctx, provider.AccountRef{Provider: runtimeName, LocalID: "opencode:anonymous"}, runtimePrefix+route.ID)
 		}, false)
+		if ids.correction != nil && err == nil && resp != nil && resp.StatusCode/100 == 2 {
+			ids.correction.client, ids.correction.req = node.proxy.client, req
+		}
 		err = classifyProxyRoute(node.proxy, err)
 		var denied *dispatchRecheckError
 		if errors.As(err, &denied) {
@@ -644,6 +653,9 @@ func (rt *Runtime) doKeyUpstream(ctx context.Context, route Route, bodies routeB
 		resp, err := rt.relayAttempt(proxy.client, req, route.Protocol, route.ID, attemptBody, &attempts, rt.cfg.Retry.MaxAttempts-attemptOffset, func() error {
 			return provider.CheckDispatch(ctx, provider.AccountRef{Provider: runtimeName, LocalID: uid}, runtimePrefix+route.ID)
 		}, false)
+		if ids.correction != nil && err == nil && resp != nil && resp.StatusCode/100 == 2 {
+			ids.correction.client, ids.correction.req = proxy.client, req
+		}
 		err = classifyProxyRoute(proxy, err)
 		var denied *dispatchRecheckError
 		if errors.As(err, &denied) {

@@ -182,7 +182,17 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 
 	requestCtx, cancel := context.WithTimeout(ctx, time.Duration(rt.cfg.Retry.TimeoutSeconds)*time.Second)
 	defer cancel()
+	if compatibilityTools && rt.cfg.Retry.MaxAttempts > 1 && rt.ZenCorrectionEnabled != nil && rt.ZenCorrectionEnabled() {
+		ids.correction = &zenCorrection{}
+	}
 	resp, upstreamRoute, err := rt.doUpstream(requestCtx, route, bodies, ids)
+	if z := ids.correction; z != nil && err == nil && resp != nil && resp.StatusCode/100 == 2 && upstreamRoute.Tier == TierZen && z.attempts < rt.cfg.Retry.MaxAttempts {
+		resp, err = rt.correctZen(requestCtx, resp, upstreamRoute, accountUID, z)
+		if z.continued {
+			defer func() { z.addReport(&result) }()
+			aliasWriter.ResponseWriter = &toolAliasWriter{ResponseWriter: aliasWriter.ResponseWriter, prior: &z.first, external: external}
+		}
+	}
 	if err != nil {
 		if errors.Is(err, streamwatch.ErrResponseTooLarge) {
 			return responseTooLarge(w, external, ids.Request, provider.UsageReport{}), err
@@ -215,6 +225,17 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 	w.Header().Set("x-request-id", ids.Request)
 	if resp.StatusCode/100 != 2 {
 		return copyErrorResponse(w, external, upstreamRoute.Protocol, resp, ids.Request), nil
+	}
+	if z := ids.correction; z != nil && z.repeated != nil {
+		note := "(This session doesn't have the tool " + z.repeated.last + ".)"
+		usage = z.repeated.usage
+		usage.FinishReason = "stop"
+		report := usageReport(usage, usage.InputKnown && usage.OutputKnown)
+		if err := protocol.WriteTextReply(w, external, model, note, usage, stream); err != nil {
+			report.Status, report.Error = "error", err.Error()
+			return report, err
+		}
+		return report, nil
 	}
 	heard = rt.reasoningClaim(req, upstreamRoute, model, accountUID)
 

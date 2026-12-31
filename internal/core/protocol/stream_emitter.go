@@ -147,6 +147,23 @@ type bridgeStreamEmitter struct {
 	responseOutput  []any
 }
 
+// WriteTextReply terminates a locally resolved turn in the requested protocol.
+func WriteTextReply(w http.ResponseWriter, target Protocol, model, text string, usage Usage, stream bool) error {
+	if !stream {
+		w.Header().Set("Content-Type", "application/json")
+		return json.NewEncoder(w).Encode(encodeBridgeResponse(target, bridgeResponse{Model: model, Text: text, Stop: "stop", Usage: usage, Created: time.Now().Unix()}))
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	emitter := newBridgeStreamEmitter(w, w, target, model)
+	emitter.usage = usage
+	if err := emitter.Emit(bridgeStreamEvent{Kind: "text", Text: text}); err != nil {
+		return err
+	}
+	return emitter.Finish()
+}
+
 func newBridgeStreamEmitter(writer io.Writer, response http.ResponseWriter, target Protocol, model string) *bridgeStreamEmitter {
 	return &bridgeStreamEmitter{
 		w:              writer,
