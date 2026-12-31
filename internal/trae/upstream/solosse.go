@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -76,6 +77,20 @@ func (e *SOLOStreamError) Kind() ErrKind {
 	return ErrClient
 }
 
+func eventCode(v any) int64 {
+	switch n := v.(type) {
+	case float64:
+		if n == float64(int64(n)) {
+			return int64(n)
+		}
+	case string:
+		if code, err := strconv.ParseInt(n, 10, 64); err == nil {
+			return code
+		}
+	}
+	return 0
+}
+
 func ParseSOLOLine(eventName, dataLine string) (*SOLOEvent, error) {
 	ev := &SOLOEvent{Event: strings.TrimSpace(eventName)}
 	if strings.TrimSpace(dataLine) == "" {
@@ -94,12 +109,20 @@ func ParseSOLOLine(eventName, dataLine string) (*SOLOEvent, error) {
 	if err := json.Unmarshal([]byte(dataLine), &raw); err != nil {
 		return nil, err
 	}
-	code, _ := raw["code"].(float64)
-	if code == 0 {
-		code, _ = raw["biz_code"].(float64)
-	}
-	if ev.Event == "" && code != 0 && code != 200 {
-		ev.Event = "error"
+	var inner map[string]any
+	if ev.Event == "" || ev.Event == "error" {
+		inner, _ = raw["error"].(map[string]any)
+		code := eventCode(raw["code"])
+		if code == 0 {
+			code = eventCode(raw["biz_code"])
+		}
+		if code == 0 {
+			code = eventCode(inner["code"])
+		}
+		if ev.Event == "error" || code != 0 && code != 200 {
+			ev.Event = "error"
+			ev.ErrorCode = code
+		}
 	}
 	switch ev.Event {
 	case "output":
@@ -136,13 +159,18 @@ func ParseSOLOLine(eventName, dataLine string) (*SOLOEvent, error) {
 		}
 	case "error":
 		ev.PlanPresent = HasPlan([]byte(dataLine))
-		ev.ErrorCode = int64(code)
 		ev.ExtraHint = extraHint(raw)
 		if v, ok := raw["message"].(string); ok {
 			ev.ErrorMessage = v
 		}
 		if ev.ErrorMessage == "" {
 			ev.ErrorMessage, _ = raw["msg"].(string)
+		}
+		if ev.ErrorMessage == "" {
+			ev.ErrorMessage, _ = inner["message"].(string)
+		}
+		if ev.ErrorMessage == "" {
+			ev.ErrorMessage, _ = inner["msg"].(string)
 		}
 	}
 	return ev, nil

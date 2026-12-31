@@ -24,8 +24,7 @@ type taskRoute struct {
 type taskAttempt struct {
 	before          taskRoute
 	attempted       bool
-	rateRefused     bool
-	longRefused     bool
+	contextRejected bool
 	preferred       bool
 	refusal         error
 	channelRejected bool
@@ -38,6 +37,10 @@ type taskAttempt struct {
 var taskAccountRefusal = regexp.MustCompile(`(?i)not ?log(ged)? ?in|unauthori[sz]ed|token (is )?(expired|invalid)|jwt|未登录|登录(已)?(过期|失效)|quota|credit|insufficient|exceed|limit|额度|积分|次数|上限|用完`)
 
 func (t *taskAttempt) rejectHTTP(status int, raw []byte) {
+	if status == http.StatusRequestEntityTooLarge {
+		t.reject(status, 0, upstream.ErrInputTooLarge)
+		return
+	}
 	var doc map[string]any
 	if json.Unmarshal(raw, &doc) != nil {
 		return
@@ -49,19 +52,26 @@ func (t *taskAttempt) rejectHTTP(status int, raw []byte) {
 	if detail == nil {
 		detail = doc
 	}
-	if status == 403 && taskAccountRefusal.MatchString(taskField(detail, "message", "msg", "Message")) {
-		return
+	message := taskField(detail, "message", "msg", "Message")
+	if message == "" {
+		message = taskField(doc, "message", "msg", "Message", "error")
 	}
 	code := billingField(detail, "code", "Code", "biz_code")
 	if code == nil {
-		code = billingField(doc, "code")
+		code = billingField(doc, "code", "biz_code")
 	}
 	if code == nil {
+		if status != 401 && status != 429 && upstream.MsgIndicatesInputTooLarge(message) {
+			t.reject(status, 0, upstream.ErrInputTooLarge)
+		}
 		return
 	}
 	kind := upstream.Classify(status, string(raw))
-	if kind == upstream.ErrNone || kind == upstream.ErrClient {
-		kind = (&upstream.SOLOStreamError{Code: int64(*code)}).Kind()
+	if kind == upstream.ErrNone || kind == upstream.ErrClient || status != 401 && (*code == 4026 || *code == 4011) {
+		kind = (&upstream.SOLOStreamError{Code: int64(*code), Msg: message}).Kind()
+	}
+	if status == 403 && taskAccountRefusal.MatchString(message) && kind != upstream.ErrContextWindow && kind != upstream.ErrInputTooLarge && kind != upstream.ErrChannelRejected {
+		return
 	}
 	t.reject(status, int64(*code), kind)
 }
@@ -71,11 +81,13 @@ func (t *taskAttempt) reject(status int, code int64, kind upstream.ErrKind) {
 		t.refusal = rejectionError(kind, status, code)
 		return
 	}
-	switch code {
-	case 4011:
-		t.rateRefused = kind == upstream.ErrSoftRate && status < 500
+	if kind == upstream.ErrContextWindow || kind == upstream.ErrInputTooLarge {
+		t.contextRejected = true
+		t.refusal = rejectionError(kind, status, code)
 		return
-	case 0, 200, 401, 1001, 429, 1005, 4008:
+	}
+	switch code {
+	case 0, 200, 401, 1001, 4011, 429, 1005, 4008:
 		return
 	}
 	if status >= 500 || status == 401 || status == 429 || status == 402 || kind == upstream.ErrSessionDead || kind == upstream.ErrSoftRate || kind == upstream.ErrServer {
@@ -114,7 +126,11 @@ func (t *taskAttempt) open(ctx context.Context, r *Runtime, request *http.Reques
 		}
 		watch.SetIdle(120 * time.Second)
 		if e.Event == "error" {
-			t.reject(status, e.ErrorCode, (&upstream.SOLOStreamError{Code: e.ErrorCode, Msg: e.ErrorMessage}).Kind())
+			kind := (&upstream.SOLOStreamError{Code: e.ErrorCode, Msg: e.ErrorMessage}).Kind()
+			t.reject(status, e.ErrorCode, kind)
+			if t.refusal == nil && (events.task.usage != nil || len(events.task.order) > 0) {
+				t.refusal = rejectionError(kind, status, e.ErrorCode)
+			}
 			break
 		}
 		if e.Event == "done" {
@@ -125,32 +141,16 @@ func (t *taskAttempt) open(ctx context.Context, r *Runtime, request *http.Reques
 			return
 		}
 	}
-	watch.Close()
-	resp.Body.Close()
-}
-
-// Only infer overflow after both routes refused the same unusually long input.
-func taskBeyondObservedLength(prompt, system string) bool {
-	const observed = 600_000
-	if len(prompt)+len(system)+2 <= observed {
-		return false
-	}
-	n := 0
-	if system != "" {
-		n = 2
-	}
-	for _, text := range []string{prompt, system} {
-		for _, r := range text {
-			n++
-			if r > 0xffff {
-				n++
-			}
-			if n > observed {
-				return true
-			}
+	// Tool frames can be filtered before delivery, even on a billed turn.
+	// Preserve the usage and prevent the caller from replaying it as empty.
+	if events.task.usage != nil || len(events.task.order) > 0 {
+		t.events = events
+		if t.refusal == nil {
+			t.refusal = provider.NewAPIError(502, "Trae 任务接口未返回有效回复", "upstream_error")
 		}
 	}
-	return false
+	watch.Close()
+	resp.Body.Close()
 }
 
 func (t *taskAttempt) try(ctx context.Context, r *Runtime, ref provider.AccountRef, a *accountState, identity *auth.Auth, info upstream.ModelInfo, model, conv string, body map[string]any, attempt *int) error {
@@ -203,21 +203,20 @@ func (t *taskAttempt) try(ctx context.Context, r *Runtime, ref provider.AccountR
 		r.coolRejection(ref.LocalID, model, identity, upstream.ErrChannelRejected, 0)
 		return nil
 	}
-	t.longRefused = t.rateRefused && taskBeyondObservedLength(prompt, system)
+	if t.contextRejected || t.events != nil || !t.preferred {
+		return nil
+	}
 	r.mu.Lock()
-	if t.preferred && t.stream == nil && t.refusal == nil && !t.longRefused && r.accounts[ref.LocalID] == a && a.Identities[identity.Variant] == identity && a.task == t.before {
+	if t.refusal == nil && r.accounts[ref.LocalID] == a && a.Identities[identity.Variant] == identity && a.task == t.before {
 		a.task = taskRoute{}
 	}
 	r.mu.Unlock()
-	if t.preferred && t.stream == nil {
-		if *attempt >= 2 {
-			if t.refusal != nil {
-				return t.refusal
-			}
-			return provider.NewAPIError(502, "Trae 任务接口未返回有效回复，已达尝试上限", "upstream_error")
+	if *attempt >= 2 {
+		if t.refusal != nil {
+			return t.refusal
 		}
-		*attempt++
-		return provider.CheckDispatch(ctx, ref, "trae/"+model)
+		return provider.NewAPIError(502, "Trae 任务接口未返回有效回复，已达尝试上限", "upstream_error")
 	}
-	return nil
+	*attempt++
+	return provider.CheckDispatch(ctx, ref, "trae/"+model)
 }

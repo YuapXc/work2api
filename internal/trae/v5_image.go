@@ -32,10 +32,15 @@ func (r *Runtime) uploadAgentImage(ctx context.Context, a *auth.Auth, src string
 	if err != nil || len(image) == 0 {
 		return "", provider.NewAPIError(400, "Trae 图片编码无效", "invalid_image")
 	}
-	client := r.client(ctx).HTTP
+	up := r.client(ctx)
+	client := up.HTTP
+	base := agentHost
+	if a.UsesEnterpriseConsole() {
+		base = up.EnterpriseHost
+	}
 	failure := provider.NewAPIError(502, "Trae 图片上传失败，未提交模型请求", "image_upload_failed")
 	ask := func(path string, body map[string]any) (map[string]any, error) {
-		req, err := http.NewRequestWithContext(ctx, "POST", agentHost+"/api/ide/v1/"+path, strings.NewReader(taskJSON(body)))
+		req, err := http.NewRequestWithContext(ctx, "POST", base+"/api/ide/v1/"+path, strings.NewReader(taskJSON(body)))
 		if err != nil {
 			return nil, err
 		}

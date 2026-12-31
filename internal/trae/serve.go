@@ -24,6 +24,8 @@ import (
 )
 
 type eventReader struct {
+	request       map[string]any
+	nativeTools   taskTools
 	task          *taskStream
 	v5            *v5Turn
 	settle        func(map[string]any)
@@ -92,6 +94,23 @@ func (r *eventReader) parse(name, data string) (*upstream.SOLOEvent, error) {
 	return event, err
 }
 
+func (r *eventReader) repairNativeCall(fn map[string]any) {
+	name := text(fn["name"])
+	if !strings.Contains(name, `"`) {
+		return
+	}
+	args := taskObject(fn["arguments"])
+	if args == nil && fn["arguments"] != nil && fn["arguments"] != "" {
+		return
+	}
+	if r.nativeTools == nil {
+		r.nativeTools = agentTools(r.request)
+	}
+	if fixed, merged := r.nativeTools.repairToolName(name, args); fixed != name {
+		fn["name"], fn["arguments"] = fixed, merged
+	}
+}
+
 func eventError(e *upstream.SOLOEvent) error {
 	return &upstream.SOLOStreamError{ExtraHint: e.ExtraHint, Code: e.ErrorCode, Msg: e.ErrorMessage, PlanPresent: e.PlanPresent}
 }
@@ -128,6 +147,17 @@ func firstEventFailure(err error) string {
 		return "timeout"
 	}
 	return "stream_read_error"
+}
+
+// A terminal error can arrive after usage but before a deliverable delta.
+// Preserve the upstream counts even when no final usage chunk was emitted.
+func keepTraeUsage(report *provider.UsageReport, raw map[string]any) {
+	if raw == nil {
+		return
+	}
+	usage, known := protocol.ResponseUsageFromMap(protocol.Chat, map[string]any{"usage": raw})
+	usage.ApplyTo(report, known)
+	report.NoRouteReplay = true
 }
 
 func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report provider.UsageReport, result error) {
@@ -436,7 +466,17 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			pipeReader.Close()
 			stream.Close()
 			<-readerDone
-			return r.finishUsage(report, usage, known, err, a, session, ref.LocalID, admittedAffinity)
+			out, err := r.finishUsage(report, usage, known, err, a, session, ref.LocalID, admittedAffinity)
+			if err != nil && !known {
+				if events.task != nil {
+					keepTraeUsage(&out, events.task.usage)
+				} else if events.v5 != nil {
+					keepTraeUsage(&out, events.v5.usage)
+				} else {
+					keepTraeUsage(&out, initialUsage)
+				}
+			}
+			return out, err
 		}
 		tryTask := func() (provider.UsageReport, error, bool) {
 			if !task.attempted {
@@ -447,10 +487,15 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				if err := task.try(ctx, r, ref, a, identity, identityInfo, model, conv, body, &attempt); err != nil {
 					return report, err, true
 				}
-				if task.stream != nil {
-					defer task.watch.Close()
+				if task.events != nil {
 					report.UpstreamRoute = "agent_task"
 					report.EffectiveLimits = map[string]int{}
+					report.NoRouteReplay = true
+					if task.stream == nil {
+						keepTraeUsage(&report, task.events.task.usage)
+						return report, task.refusal, true
+					}
+					defer task.watch.Close()
 					out, err := deliver(task.stream, task.events, task.first, nil)
 					if err == nil && ctx.Err() == nil && !task.preferred {
 						r.mu.Lock()
@@ -462,10 +507,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 					return out, err, true
 				}
 			}
-			if task.longRefused && !task.preferred {
-				return report, rejectionError(upstream.ErrContextWindow, 400, 0), true
-			}
-			if (!task.preferred || task.channelRejected) && task.refusal != nil {
+			if (!task.preferred || task.channelRejected || task.contextRejected) && task.refusal != nil {
 				report.UpstreamRoute = "agent_task"
 				report.EffectiveLimits = map[string]int{}
 				return report, task.refusal, true
@@ -486,6 +528,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			turn, first, fail, openErr := r.startV5(ctx, identity, identityInfo, body, ref, model, scope, &attempt)
 			if fail != nil {
 				report.NoRouteReplay = !fail.canReplay
+				keepTraeUsage(&report, fail.usage)
 			}
 			if openErr != nil {
 				return report, openErr
@@ -638,6 +681,9 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 		watch := streamwatch.NewWatch(stream, ctx, 300*time.Second, 0)
 		defer watch.Close()
 		events := newEvents(watch.Reader(stream))
+		if len(toolNames) > 0 && body["tool_choice"] != "none" {
+			events.request = body
+		}
 
 		var first *upstream.SOLOEvent
 		var initialUsage map[string]any
@@ -668,12 +714,12 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 		}
 		if err != nil {
 			stream.Close()
+			keepTraeUsage(&report, initialUsage)
 			if ctx.Err() != nil {
 				return report, ctx.Err()
 			}
 			var rejection *upstream.SOLOStreamError
 			if errors.As(err, &rejection) {
-				report.NoRouteReplay = initialUsage != nil
 				if !report.NoRouteReplay && rejection.Code == 4245 && identity.UsesEnterpriseConsole() && attempt < 2 && ctx.Err() == nil && r.fallbackEnterprise(ctx, ref.LocalID, identity) {
 					watch.Close()
 					delete(tried, ref.LocalID)
@@ -795,7 +841,7 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 	}
 	var textTools protocol.TextToolParser
 	var taskText writtenTools
-	var taskFiltered, taskSpoke bool
+	var filtered, spoke bool
 	toolsSeen := false
 	emitText := func(text string, final bool) error {
 		if events.v5 != nil && len(events.v5.tools) > 0 {
@@ -811,15 +857,15 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 				return err
 			}
 			if plain != "" {
-				taskSpoke = taskSpoke || strings.TrimSpace(plain) != ""
+				spoke = spoke || strings.TrimSpace(plain) != ""
 				if err := emit(map[string]any{"content": plain}, nil, nil); err != nil {
 					return err
 				}
 			}
 			for _, c := range calls {
 				name, args := tools.unwrapCall(c.name, c.args)
-				if taskInternal(name) && !tools.declared(name) {
-					taskFiltered = true
+				if tools.placeholder(name) || taskInternal(name) && !tools.declared(name) {
+					filtered = true
 					continue
 				}
 				if args == nil || name == "" {
@@ -842,9 +888,36 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 			if part.Text != "" {
 				delta["content"] = part.Text
 			}
+			if (events.v5 != nil || events.task != nil) && len(part.Calls) > 0 {
+				kept := part.Calls[:0]
+				for _, call := range part.Calls {
+					fn := asBillingMap(asBillingMap(call)["function"])
+					name := jsonutil.StringAt(fn, "name")
+					switch name {
+					case "DeferExecuteTool":
+						name = taskField(taskObject(fn["arguments"]), "toolName", "tool_name", "name")
+					case "run_mcp":
+						name = taskField(taskObject(fn["arguments"]), "tool_name", "name")
+					}
+					if taskTools(nil).placeholder(name) {
+						filtered = true
+						if events.v5 != nil && events.v5.exchange != nil {
+							events.v5.exchange.next.count = 0
+						}
+						continue
+					}
+					kept = append(kept, call)
+				}
+				part.Calls = kept
+			}
 			if len(part.Calls) > 0 {
 				delta["tool_calls"] = part.Calls
+				toolsSeen = true
 			}
+			if len(delta) == 0 {
+				continue
+			}
+			spoke = spoke || strings.TrimSpace(part.Text) != ""
 			if err := emit(delta, nil, nil); err != nil {
 				return err
 			}
@@ -894,6 +967,9 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 								delete(tool, "function_call")
 							}
 							if fn, ok := tool["function"].(map[string]any); ok {
+								if events.request != nil {
+									events.repairNativeCall(fn)
+								}
 								if arguments, ok := fn["arguments"].(map[string]any); ok {
 									raw, _ := json.Marshal(arguments)
 									fn["arguments"] = string(raw)
@@ -943,14 +1019,14 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 			if err := emitText("", true); err != nil {
 				return err
 			}
-			if taskFiltered && !taskSpoke && !toolsSeen {
+			if (filtered || taskText.over) && !spoke && !toolsSeen {
 				return errTraeEmptyReply
 			}
 			finish := e.FinishReason
-			if finish == "" {
+			if finish == "" || finish == "tool_calls" && filtered && !toolsSeen {
 				finish = "stop"
 			}
-			if (toolsSeen || textTools.Seen) && finish == "stop" {
+			if toolsSeen && finish == "stop" {
 				finish = "tool_calls"
 			} else if finish == "stop" && len(sentLimit) != 0 && sentLimit[0] > 0 && (completionTokens == float64(sentLimit[0]) || completionTokens-float64(reasoningTokens) >= float64(sentLimit[0])) {
 				finish = "length"

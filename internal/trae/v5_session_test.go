@@ -186,7 +186,8 @@ func TestV5ToolContinuation(t *testing.T) {
 		result := map[string]any{"role": "tool", "tool_call_id": "c1", "content": "value"}
 		tail := []any{reply, result}
 		input := s.delta(tail)
-		if input == nil || !strings.Contains(taskJSON(input), `"tool_name":"DeferExecuteTool"`) {
+		raw := taskJSON(input)
+		if input == nil || !strings.Contains(raw, `"tool_name":"DeferExecuteTool"`) || strings.Count(raw, `"value"`) != 1 || strings.Contains(raw, `"output":`) {
 			t.Fatal(input)
 		}
 		p, err := v5DeltaBody(s, input, upstream.ModelInfo{UseMaxMode: true, ReasoningOptions: []string{"light"}}, map[string]any{"reasoning_effort": "low"})
@@ -357,6 +358,73 @@ func BenchmarkV5Continuation(b *testing.B) {
 				size = req.ContentLength
 			}
 			b.ReportMetric(float64(size), "wire-B/op")
+		})
+	}
+}
+
+func TestV5DroppedSlotDoesNotKeepContext(t *testing.T) {
+	const slot = "__trae_client_tool_slot_2"
+	for _, kind := range []string{"direct", "wrapped", "text", "declared", "empty", "no-tools", "mixed-text"} {
+		t.Run(kind, func(t *testing.T) {
+			var n atomic.Int32
+			r, _ := v5Fixture(t, func(w http.ResponseWriter, q *http.Request) {
+				if n.Add(1) > 1 {
+					t.Error("unexpected continuation")
+					return
+				}
+				io.WriteString(w, v5History)
+				switch kind {
+				case "text", "no-tools", "mixed-text":
+					msg := `{"tool_calls":[{"name":"__trae_client_tool_slot_2","arguments":{}}]}`
+					if kind == "mixed-text" {
+						msg = "Hi\n" + msg
+					}
+					fmt.Fprintf(w, "event: output_text_delta\ndata: {\"delta\":%q}\n\n", msg)
+				case "wrapped":
+					io.WriteString(w, "event: tool_call_delta\ndata: {\"tool_name\":\"DeferExecuteTool\",\"tool_call_id\":\"s\",\"arguments_delta\":\"{\\\"toolName\\\":\\\"__trae_client_tool_slot_2\\\",\\\"params\\\":{}}\"}\n\n")
+				default:
+					io.WriteString(w, "event: tool_call_delta\ndata: {\"tool_name\":\"__trae_client_tool_slot_2\",\"tool_call_id\":\"s\",\"arguments_delta\":\"{}\"}\n\n")
+				}
+				if kind != "declared" && kind != "empty" && kind != "no-tools" && kind != "mixed-text" {
+					io.WriteString(w, "event: tool_call_delta\ndata: {\"tool_name\":\"lookup\",\"tool_call_id\":\"a\",\"arguments_delta\":\"{}\"}\n\n")
+				}
+				io.WriteString(w, "event: token_usage\ndata: {\"prompt_tokens\":17,\"completion_tokens\":2}\n\n")
+				finish := "tool_calls"
+				if kind == "no-tools" || kind == "mixed-text" {
+					finish = "stop"
+				}
+				fmt.Fprintf(w, "event: request_completion\ndata: {\"finish_reason\":%q}\n\n", finish)
+			})
+			req := v5Round(1)
+			req.Payload["stream"] = true
+			name := "lookup"
+			if kind == "declared" {
+				name = slot
+			}
+			if kind != "no-tools" {
+				req.Payload["tools"] = []any{map[string]any{"type": "function", "function": map[string]any{"name": name}}}
+			}
+			report, err := r.Serve(t.Context(), req)
+			out := req.Writer.(*httptest.ResponseRecorder).Body.String()
+			if report.InputTokens != 17 || report.OutputTokens != 2 || !report.NoRouteReplay {
+				t.Fatalf("lost usage after filtering %s: %+v", kind, report)
+			}
+			if kind == "empty" || kind == "no-tools" {
+				if err == nil || report.Status == "ok" || strings.Contains(out, slot) || len(r.v5Sessions) > 0 {
+					t.Fatal(report, out)
+				}
+				return
+			}
+			if err != nil || report.Status != "ok" || (kind == "declared") != (len(r.v5Sessions) == 1) || (kind == "declared") != strings.Contains(out, slot) {
+				t.Fatal(kind, err, len(r.v5Sessions), out)
+			}
+			if kind == "mixed-text" {
+				if !strings.Contains(out, "Hi") || report.FinishReason != "stop" {
+					t.Fatal(out)
+				}
+			} else if !strings.Contains(out, `"name":"`+name+`"`) || strings.Contains(out, `"index":1`) {
+				t.Fatal(out)
+			}
 		})
 	}
 }

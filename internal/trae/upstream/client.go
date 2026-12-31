@@ -103,7 +103,7 @@ func bizError(code int32, prefix, upstreamMsg string) *Error {
 
 // Require explicit input/context size language, not token-rate or queue limits.
 var inputTooLargeMarkers = []string{
-	"context length", "maximum context", "context window", "request entity too large",
+	"context length", "context_length_exceeded", "prompt is too long", "maximum context", "context window", "request entity too large",
 	"input too large", "input too long", "prompt too long", "message too long",
 	"messages too long", "history too long", "request payload too large", "request body too large",
 	"输入过长", "内容过长", "上下文过长", "上下文长度", "超出模型上限",
@@ -139,11 +139,11 @@ func Classify(status int, body string) ErrKind {
 			return ErrChannelRejected
 		}
 	}
-	if status == http.StatusTooManyRequests || code == 4011 {
-		return ErrSoftRate
-	}
 	if code == 4026 {
 		return ErrContextWindow
+	}
+	if status == http.StatusTooManyRequests || code == 4011 {
+		return ErrSoftRate
 	}
 	if code == 1005 {
 		if HasPlan([]byte(body)) {
@@ -192,16 +192,31 @@ func HasPlan(body []byte) bool {
 
 func BusinessCode(body []byte) int64 {
 	var doc struct {
-		Code    int64 `json:"code"`
-		BizCode int64 `json:"biz_code"`
+		Code    json.Number     `json:"code"`
+		BizCode json.Number     `json:"biz_code"`
+		Error   json.RawMessage `json:"error"`
 	}
 	if json.Unmarshal(body, &doc) != nil {
 		return 0
 	}
-	if doc.Code != 0 {
-		return doc.Code
+	if doc.Code != "" && doc.Code != "0" {
+		n, _ := doc.Code.Int64()
+		return n
 	}
-	return doc.BizCode
+	if doc.BizCode != "" && doc.BizCode != "0" {
+		n, _ := doc.BizCode.Int64()
+		return n
+	}
+	if len(doc.Error) > 0 && doc.Error[0] == '{' {
+		var inner struct {
+			Code json.Number `json:"code"`
+		}
+		if json.Unmarshal(doc.Error, &inner) == nil && inner.Code != "" {
+			n, _ := inner.Code.Int64()
+			return n
+		}
+	}
+	return 0
 }
 
 type Client struct {

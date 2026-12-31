@@ -44,6 +44,7 @@ func (r *Runtime) endV5(ctx context.Context, v *v5Turn) {
 }
 
 type v5Failure struct {
+	usage     map[string]any
 	canReplay bool
 	status    int
 	header    http.Header
@@ -161,8 +162,10 @@ func (r *Runtime) startV5(ctx context.Context, identity *auth.Auth, info upstrea
 			}
 		} else {
 			first, err := v.next()
+			refusal.usage = v.usage
 			if err != nil {
-				return nil, nil, &v5Failure{canReplay: v.canReplay()}, err
+				refusal.canReplay = v.canReplay()
+				return nil, nil, refusal, err
 			}
 			if first.Event != "error" {
 				handedOff = true

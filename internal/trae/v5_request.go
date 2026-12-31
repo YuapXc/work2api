@@ -74,9 +74,14 @@ func v5Body(a *auth.Auth, info upstream.ModelInfo, body map[string]any, images *
 	vars["input"], vars["raw_input"], vars["unique_user_id"] = prompt, prompt, device
 	vars["external_memory_context"] = taskJSON(map[string]any{"schemaVersion": 1, "requestId": messageID, "settingsRevision": 0, "enabled": false, "status": "disabled", "text": ""})
 	rc["variables"] = taskJSON(vars)
+	cap := asBillingMap(run["capabilities"])
+	available := make([]string, agentToolSlots)
+	available[0], available[1] = "ToolSearch", "DeferExecuteTool"
+	for i := 2; i < len(available); i++ {
+		available[i] = agentSlots[i-2].Name
+	}
+	cap["available_tool_list"] = available
 	if len(tools) > 0 {
-		cap := asBillingMap(run["capabilities"])
-		cap["available_tool_list"] = []string{"ToolSearch", "DeferExecuteTool"}
 		cap["mcp_tools"], cap["mcp_tool_names"] = tools.wire(true)
 	}
 	return payload, tools, nil

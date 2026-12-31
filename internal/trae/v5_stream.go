@@ -363,15 +363,25 @@ func (v *v5Turn) complete(finish string) error {
 	}
 	var calls, searches []any
 	var writtenSearch []any
+	dropped := false
 	for _, call := range v.order {
 		if call.id == "" {
 			call.id = "call_" + randomID()[:24]
+		}
+		if v.tools.placeholder(call.name) {
+			dropped = true
+			continue
 		}
 		args, err := call.arguments()
 		if err != nil {
 			return err
 		}
 		name, args := v.tools.unwrapCall(call.name, args)
+		name, args = v.tools.repairToolName(name, args)
+		if name == "" || v.tools.placeholder(name) {
+			dropped = true
+			continue
+		}
 		if args == nil {
 			return errors.New("Trae 工具参数无效")
 		}
@@ -403,6 +413,17 @@ func (v *v5Turn) complete(finish string) error {
 			v.rememberTool(call, text(fn["name"]), encoded)
 		}
 		calls = append(calls, map[string]any{"id": call.id, "type": "function", "function": map[string]string{"name": text(fn["name"]), "arguments": encoded}})
+	}
+	if dropped {
+		if v.exchange != nil {
+			v.exchange.next.count = 0
+		}
+		if len(calls) == 0 && len(searches) == 0 && len(writtenSearch) == 0 && finish == "tool_calls" {
+			if !v.output {
+				return errTraeEmptyReply
+			}
+			finish = "stop"
+		}
 	}
 	if len(calls) == 0 && finish == "tool_calls" && len(searches) > 0 {
 		if v.contextID == "" {

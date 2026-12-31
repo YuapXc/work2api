@@ -234,7 +234,7 @@ func TestV5RecoveryBoundaries(t *testing.T) {
 				if calls.Load() != tc.sends || (err == nil) != tc.success {
 					t.Fatal(calls.Load(), err)
 				}
-				if tc.name == "consumed" && !report.NoRouteReplay {
+				if tc.name == "consumed" && (!report.NoRouteReplay || report.InputTokens != 100 || report.OutputTokens != 2) {
 					t.Fatal("usage lost before refusal")
 				}
 				if tc.name == "refused-after-preface" && strings.Count(req.Writer.(*httptest.ResponseRecorder).Body.String(), "checking") != 1 {
@@ -517,6 +517,10 @@ func TestV5IndependentRequests(t *testing.T) {
 			run := asBillingMap(p["run_context"])
 			agent := asBillingMap(run["agent"])
 			hasTools := len(taskList(asBillingMap(run["capabilities"])["mcp_tools"])) > 0
+			slots, _ := asBillingMap(run["capabilities"])["available_tool_list"].([]string)
+			if len(slots) != 16 || slots[0] != "ToolSearch" || slots[1] != "DeferExecuteTool" || slots[15] != "__trae_client_tool_slot_13" {
+				t.Error("unexpected discovery tools", slots)
+			}
 			content := taskList(asBillingMap(asBillingMap(p["input"])["user_message"])["messages"])[0].(map[string]string)["text_content"]
 			if agent["config_name"] != model || (agent["mode_type"] == 2) != (i%2 == 0) || (p["after_compaction"] == true) != (i%2 == 0) || hasTools != (i%2 == 0) ||
 				!strings.HasPrefix(content, "User: "+model) || strings.Contains(content, "ToolSearch") != hasTools || strings.Contains(content, "DeferExecuteTool") != hasTools {
@@ -682,5 +686,38 @@ func TestV5CacheUnknownAcrossRounds(t *testing.T) {
 	zero, asked, credits := 0.0, 100.0, 0.25
 	if applySettlement(settledRecord{cache: &zero, credits: &credits}, &asked, v.usage) == nil || v.usage["cache_read_input_tokens"] != nil || v.usage["prompt_tokens_details"] != nil || number(v.usage["total_tokens"]) != 114 {
 		t.Fatal(v.usage)
+	}
+}
+
+func TestV5EnterpriseImageDestination(t *testing.T) {
+	for _, enterprise := range []bool{false, true} {
+		r, a := v5Fixture(t, func(w http.ResponseWriter, q *http.Request) {
+			expected := "api5-normal.mchost.guru"
+			if enterprise {
+				expected = "console.enterprise.trae.cn"
+			}
+			if q.Method == "PUT" {
+				if q.Host != "img.bytedancevod.com" || q.Header.Get("Authorization") != "store-only" || q.Header.Get("X-Ide-Token") != "" {
+					t.Error("image storage received account auth")
+				}
+				return
+			}
+			if q.Host != expected || q.Header.Get("Authorization") == "" {
+				t.Error("unexpected upload identity", q.Host)
+			}
+			switch q.URL.Path {
+			case "/api/ide/v1/get_resource_upload_url":
+				io.WriteString(w, `{"store_infos":[{"store_uri":"abc","auth":"store-only"}],"upload_hosts":["img.bytedancevod.com"]}`)
+			case "/api/ide/v1/commit_resource_upload_result":
+				io.WriteString(w, `{"override_resource_id":"ready"}`)
+			default:
+				t.Error("unexpected image API")
+			}
+		})
+		a.Auth.EnterpriseConsole = enterprise
+		id, err := r.uploadAgentImage(t.Context(), a.Auth, "data:image/png;base64,ZmFrZQ==")
+		if err != nil || id != "ready" {
+			t.Fatal(id, err)
+		}
 	}
 }

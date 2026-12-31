@@ -186,27 +186,82 @@ func agentTools(body map[string]any) taskTools {
 	return tools
 }
 
+const agentToolSlots = 16
+const slotPrefix = "__trae_client_tool_slot_"
+
+type taskToolEntry struct {
+	Name        string `json:"name"`
+	FullLabel   string `json:"full_label"`
+	Description string `json:"description"`
+	Schema      string `json:"input_schema"`
+}
+
+// V5 explicitly sends a null label. Task does not include this field.
+type v5ToolEntry struct {
+	taskToolEntry
+	Label *string `json:"label"`
+}
+
+var agentSlots = func() (slots [agentToolSlots]taskToolEntry) {
+	for i := range slots {
+		name := fmt.Sprintf("%s%d", slotPrefix, i)
+		slots[i] = taskToolEntry{name, "client_" + name, "预留槽位，仅供协议对齐，不提供任何功能，禁止调用。", `{"type":"object","properties":{}}`}
+	}
+	return slots
+}()
+
+func (tools taskTools) placeholder(name string) bool {
+	suffix, ok := strings.CutPrefix(strings.TrimPrefix(name, "client_"), slotPrefix)
+	if !ok || suffix == "" {
+		return false
+	}
+	for _, c := range suffix {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return !tools.declared(name)
+}
+
 func (tools taskTools) wire(v5 bool) ([]any, map[string][]string) {
 	list := []any{}
 	names := map[string][]string{}
-	if len(tools) == 0 {
+	if len(tools) == 0 && v5 {
 		return list, names
 	}
-	var entries []any
+	size := len(tools)
+	if !v5 {
+		size = max(size, agentToolSlots)
+	}
+	entries := make([]any, 0, size)
+	names["client"] = make([]string, 0, cap(entries))
 	for _, fn := range tools {
 		name := text(fn["name"])
 		schema := taskJSON(fn["parameters"])
 		if schema == "" {
 			schema = `{"type":"object","properties":{}}`
 		}
-		entry := map[string]any{"name": name, "description": text(fn["description"]), "input_schema": schema}
+		entry := taskToolEntry{name, name, text(fn["description"]), schema}
 		if v5 {
-			entry["label"], entry["full_label"] = nil, name
+			entries = append(entries, v5ToolEntry{taskToolEntry: entry})
 		} else {
-			entry["full_label"] = tools.label(name)
+			entry.FullLabel = tools.label(name)
+			entries = append(entries, entry)
 		}
-		entries = append(entries, entry)
 		names["client"] = append(names["client"], name)
+	}
+	if !v5 {
+		for i := range agentSlots {
+			if len(entries) >= agentToolSlots {
+				break
+			}
+			slot := &agentSlots[i]
+			if tools.declared(slot.Name) || tools.declared(slot.FullLabel) {
+				continue
+			}
+			entries = append(entries, slot)
+			names["client"] = append(names["client"], slot.Name)
+		}
 	}
 	server := map[string]any{"server_name": "client", "defer_loading_server_name": "client", "tools": entries}
 	if v5 {
@@ -318,6 +373,10 @@ func (tools taskTools) resolve(name string, args map[string]any) (string, map[st
 				args["arguments"] = s
 			}
 		}
+	}
+	name, args = tools.repairToolName(name, args)
+	if tools.placeholder(name) && !declared(strings.TrimPrefix(name, "client_")) {
+		return "", nil
 	}
 	if !declared(name) && strings.HasPrefix(name, "client_") {
 		for _, fn := range tools {

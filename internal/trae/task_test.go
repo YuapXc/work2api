@@ -168,7 +168,14 @@ func TestTaskHTTPRefusal(t *testing.T) {
 		refused bool
 	}{
 		{400, `{"error":{"code":"4001"}}`, true},
+		{413, "Request Entity Too Large", true},
 		{200, `{"ResponseMetadata":{"Error":{"Code":4026}}}`, true},
+		{429, `{"ResponseMetadata":{"Error":{"Code":"4026"}}}`, true},
+		{429, `{"error":{"code":"4011","message":"access_rejected [U002]"}}`, true},
+		{429, `{"error":{"code":"4011","message":"access_rejected [U001]"}}`, false},
+		{429, `{"message":"context window rate limit"}`, false},
+		{401, `{"message":"maximum context token invalid"}`, false},
+		{400, `{"error":"prompt is too long"}`, true},
 		{403, `{"code":4001,"message":"insufficient credits"}`, false},
 		{429, `{"code":4001}`, false},
 		{400, `{"code":"4011"}`, false},
@@ -224,10 +231,7 @@ func TestTaskInputLimit(t *testing.T) {
 	if err != nil || taskObject(variables)["input"] != prompt || taskObject(variables)["raw_input"] != tail {
 		t.Fatal("lost full prompt")
 	}
-	if taskBeyondObservedLength(strings.Repeat("😀", 300000), "") || !taskBeyondObservedLength(strings.Repeat("中", 600001), "") {
-		t.Fatal("UTF-16 threshold")
-	}
-	for _, mode := range []string{"preferred", "fallback", "sse", "success", "short", "channel", "chat-ok"} {
+	for _, mode := range []string{"preferred", "fallback", "sse", "success", "short", "channel", "chat-ok", "u001", "context", "context-http", "context-words"} {
 		t.Run(mode, func(t *testing.T) {
 			var n atomic.Int32
 			r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
@@ -244,6 +248,24 @@ func TestTaskInputLimit(t *testing.T) {
 				if mode == "sse" {
 					io.WriteString(w, "event: error\ndata: {\"code\":4011}\n\n")
 					return
+				}
+				if !chat {
+					switch mode {
+					case "context":
+						io.WriteString(w, "event: error\ndata: {\"code\":4026,\"message\":\"your context length has exceeded the maximum limit\"}\n\n")
+						return
+					case "context-http":
+						w.WriteHeader(403)
+						io.WriteString(w, `{"code":4026,"message":"your context length has exceeded the maximum limit"}`)
+						return
+					case "context-words":
+						io.WriteString(w, "event: error\ndata: {\"message\":\"prompt is too long\"}\n\n")
+						return
+					case "u001":
+						w.WriteHeader(403)
+						io.WriteString(w, `{"code":4011,"message":"access_rejected [U001]"}`)
+						return
+					}
 				}
 				if mode == "channel" && !chat {
 					w.WriteHeader(403)
@@ -268,7 +290,7 @@ func TestTaskInputLimit(t *testing.T) {
 			report, err := r.Serve(t.Context(), req)
 			var api *provider.APIError
 			want := int32(2)
-			if mode == "channel" {
+			if mode == "channel" || strings.HasPrefix(mode, "context") {
 				want = 1
 			}
 			if n.Load() != want {
@@ -279,7 +301,7 @@ func TestTaskInputLimit(t *testing.T) {
 				if err != nil || mode == "success" && report.UpstreamRoute != "agent_task" {
 					t.Fatal(err, report.UpstreamRoute)
 				}
-			case "short", "channel":
+			case "short", "channel", "preferred", "fallback", "sse", "u001":
 				if !errors.As(err, &api) || api.Status != 429 || (mode == "channel") != (asBillingMap(api.Body["error"])["type"] == "channel_rejected") {
 					t.Fatal(err)
 				}
@@ -759,5 +781,183 @@ func TestModelDenialAcrossIdentities(t *testing.T) {
 	check(false, "", 0)
 	if r.AdminData(t.Context()).Models[0]["accounts"] != nil {
 		t.Fatal("alternate identity is available")
+	}
+}
+
+func TestTaskWireTools(t *testing.T) {
+	for _, n := range []int{0, 1, 16, 23} {
+		var tools taskTools
+		for i := 0; i < n; i++ {
+			tools = append(tools, map[string]any{"name": fmt.Sprintf("lookup%d", i)})
+		}
+		if n > 0 {
+			tools[0]["name"] = slotPrefix + "0"
+		}
+		list, names := tools.wire(false)
+		if len(list) != 1 || len(names["client"]) != max(n, 16) {
+			t.Fatal(n, names)
+		}
+		var received []map[string]any
+		if json.Unmarshal([]byte(taskJSON(list)), &received) != nil {
+			t.Fatal("wire encoding")
+		}
+		entries := taskList(received[0]["tools"])
+		if len(entries) != len(names["client"]) {
+			t.Fatal("missing slot")
+		}
+		for i, name := range names["client"] {
+			entry := asBillingMap(entries[i])
+			if _, exists := entry["label"]; exists {
+				t.Fatal("V5-only field in task")
+			}
+			if i < n {
+				if name != tools[i]["name"] || entry["full_label"] != name {
+					t.Fatal("client tool changed")
+				}
+			} else if !tools.placeholder(name) || entry["full_label"] != "client_"+name {
+				t.Fatal("unmarked slot")
+			}
+		}
+	}
+}
+
+func TestV5ToolWireFields(t *testing.T) {
+	tools := taskTools{{"name": "lookup", "description": "lookup description", "parameters": map[string]any{"type": "object"}}}
+	list, names := tools.wire(true)
+	var received []map[string]any
+	if json.Unmarshal([]byte(taskJSON(list)), &received) != nil || len(received) != 1 || len(names["client"]) != 1 || names["client"][0] != "lookup" {
+		t.Fatal("unexpected V5 declarations", list, names)
+	}
+	entries := taskList(received[0]["tools"])
+	if len(entries) != 1 {
+		t.Fatal("placeholder was declared as a client tool", entries)
+	}
+	entry := asBillingMap(entries[0])
+	label, ok := entry["label"]
+	if !ok || label != nil || entry["name"] != "lookup" || entry["full_label"] != "lookup" || entry["description"] != "lookup description" || entry["input_schema"] != `{"type":"object"}` {
+		t.Fatal(entry)
+	}
+}
+
+func TestTaskDroppedSlots(t *testing.T) {
+	const slot = "__trae_client_tool_slot_2"
+	const textSlot = `{"tool_calls":[{"name":"__trae_client_tool_slot_2","arguments":{}}]}`
+	const usage = "event: token_usage\ndata: {\"prompt_tokens\":17,\"completion_tokens\":2}\n\n"
+	const done = "event: turn_completion\ndata: {\"finish_reason\":\"tool_calls\"}\n\n"
+	say := func(s string) string { return fmt.Sprintf("event: output\ndata: {\"response\":%q}\n\n", s) }
+	call := func(id, name, args string) string {
+		return fmt.Sprintf("event: tool_call\ndata: {\"tool_call_id\":%q,\"tool_name\":%q,\"arguments\":%s}\n\n", id, name, args)
+	}
+	direct := call("s", slot, "{}")
+	wrapped := call("s", "run_mcp", `{"server_name":"client","tool_name":"client___trae_client_tool_slot_2","args":{}}`)
+	for _, tc := range []struct{ name, events, tool, want string }{
+		{"direct", say("Hi") + direct, "lookup", "stop"},
+		{"wrapped", say("Hi") + wrapped, "lookup", "stop"},
+		{"written", say("Hi\n" + textSlot), "lookup", "stop"},
+		{"no-tools", say("Hi\n" + textSlot), "", "stop"},
+		{"mixed", direct + call("t", "lookup", "{}"), "lookup", "tool_calls"},
+		{"declared", direct, slot, "tool_calls"},
+		{"declared-prefix", call("t", "client_"+slot, "{}"), "client_" + slot, "tool_calls"},
+		{"slot-only", direct, "lookup", ""},
+		{"slot-no-usage", direct, "", ""},
+		{"consumed", "", "lookup", ""},
+		{"made-up-result", say("Tool result (call_id=a, name=lookup):\nfiction"), "lookup", ""},
+		{"text-only", say(textSlot), "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sends atomic.Int32
+			r := fixtureRuntime(t, func(w http.ResponseWriter, q *http.Request) {
+				sends.Add(1)
+				if q.URL.Path == upstream.EpChat {
+					w.WriteHeader(503)
+					return
+				}
+				io.WriteString(w, tc.events)
+				if tc.name != "slot-no-usage" {
+					io.WriteString(w, usage)
+				}
+				io.WriteString(w, done)
+			})
+			a := &auth.Auth{UID: "one", Variant: "cn", AccessToken: "fixture"}
+			acc := taskAccount(a, "m")
+			acc.task = taskRoute{a, time.Now().Add(time.Hour)}
+			r.accounts[accountID(a.UID)] = acc
+			req := taskInput("m", true)
+			if tc.tool != "" {
+				req.Payload["tools"] = []any{map[string]any{"type": "function", "function": map[string]any{"name": tc.tool}}}
+			}
+			report, err := r.Serve(t.Context(), req)
+			out := req.Writer.(*httptest.ResponseRecorder).Body.String()
+			if sends.Load() != 1 || report.UpstreamRoute != "agent_task" || !report.NoRouteReplay || tc.name != "slot-no-usage" && (report.InputTokens != 17 || report.OutputTokens != 2) {
+				t.Fatalf("requests=%d route=%s noReplay=%v usage=%d/%d err=%v", sends.Load(), report.UpstreamRoute, report.NoRouteReplay, report.InputTokens, report.OutputTokens, err)
+			}
+			if !strings.Contains(tc.tool, slot) && strings.Contains(out, slot) || strings.Contains(out, "fiction") {
+				t.Fatal(out)
+			}
+			if tc.want == "" {
+				if err == nil || report.Status == "ok" || out != "" && !strings.Contains(out, `"error"`) {
+					t.Fatal("empty success", out)
+				}
+				return
+			}
+			if err != nil || report.FinishReason != tc.want || strings.Count(out, "[DONE]") != 1 || tc.want == "stop" && !strings.Contains(out, "Hi") || tc.want == "tool_calls" && strings.Count(out, `"name":"`+tc.tool+`"`) != 1 {
+				t.Fatal(err, report.FinishReason, out)
+			}
+		})
+	}
+}
+
+func TestTraeConsumedBeforeFirstOutput(t *testing.T) {
+	const usage = "event: token_usage\ndata: {\"prompt_tokens\":21,\"completion_tokens\":3}\n\n"
+	const refusal = "event: error\ndata: {\"code\":\"4011\"}\n\n"
+	for _, route := range []string{"chat", "task", "v5"} {
+		for _, last := range []string{"refused", "eof", "filtered"} {
+			if route == "chat" && last == "filtered" {
+				continue
+			}
+			t.Run(route+"/"+last, func(t *testing.T) {
+				var sends atomic.Int32
+				handler := func(w http.ResponseWriter, r *http.Request) {
+					if sends.Add(1) > 1 {
+						w.WriteHeader(400)
+						return
+					}
+					if last == "filtered" {
+						if route == "task" {
+							io.WriteString(w, "event: thought\ndata: {\"reasoning_content\":\"thinking\"}\n\nevent: tool_call\ndata: {\"tool_name\":\"__trae_client_tool_slot_0\",\"arguments\":{}}\n\n")
+						} else {
+							io.WriteString(w, "event: reasoning_delta\ndata: {\"delta\":\"thinking\"}\n\nevent: tool_call_delta\ndata: {\"tool_name\":\"__trae_client_tool_slot_0\",\"arguments_delta\":\"{}\"}\n\n")
+						}
+					}
+					io.WriteString(w, usage)
+					switch last {
+					case "refused":
+						io.WriteString(w, refusal)
+					case "filtered":
+						end := "turn_completion"
+						if route == "v5" {
+							end = "request_completion"
+						}
+						fmt.Fprintf(w, "event: %s\ndata: {\"finish_reason\":\"tool_calls\"}\n\n", end)
+					}
+				}
+				var r *Runtime
+				if route == "v5" {
+					r, _ = v5Fixture(t, handler)
+				} else {
+					r = fixtureRuntime(t, handler)
+					a := &auth.Auth{UID: "one", Variant: "cn", AccessToken: "fixture"}
+					acc := taskAccount(a, "m")
+					if route == "task" {
+						acc.task = taskRoute{a, time.Now().Add(time.Hour)}
+					}
+					r.accounts[accountID(a.UID)] = acc
+				}
+				rep, err := r.Serve(t.Context(), taskInput("m", false))
+				if err == nil || !rep.NoRouteReplay || sends.Load() != 1 || rep.InputTokens != 21 || rep.OutputTokens != 3 {
+					t.Fatalf("err=%v noReplay=%v sends=%d in/out=%d/%d", err, rep.NoRouteReplay, sends.Load(), rep.InputTokens, rep.OutputTokens)
+				}
+			})
+		}
 	}
 }

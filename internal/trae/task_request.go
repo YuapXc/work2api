@@ -133,6 +133,10 @@ func taskRequest(a *auth.Auth, model, conv, effort, prompt, system string, tools
 		rules = append(rules, map[string]string{"file_path": "SYSTEM_INSTRUCTIONS.md", "content": system, "rule_type": "always_apply"})
 	}
 	list, names := tools.wire(false)
+	available := make([]string, len(names["client"]))
+	for i, name := range names["client"] {
+		available[i] = "client_" + name
+	}
 	body := map[string]any{
 		"agent_id": nil, "tunnel_id": nil, "is_custom_model": false, "provider": "",
 		"conversation_id": conv, "session_id": randomID()[:24], "user_id": a.UID, "device_id": device,
@@ -140,7 +144,7 @@ func taskRequest(a *auth.Auth, model, conv, effort, prompt, system string, tools
 		"config_name": model, "model_name": model, "config_source": 1, "agent_version": "v3", "mode_type": 2, "is_solo_mode": true,
 		"session_type": "side_chat", "permission_profile_id": "auto_approval", "extra": map[string]string{"auth_token": token, "user_scope": "marscode"},
 		"query": query, "user_input": input,
-		"history_id_list": []any{}, "missing_history": nil, "available_tool_list": []any{}, "mcp_tool_list": list, "mcp_tool_name": names,
+		"history_id_list": []any{}, "missing_history": nil, "available_tool_list": available, "mcp_tool_list": list, "mcp_tool_name": names,
 		"render_context": map[string]any{"variables": variables, "references": map[string]any{}},
 		"request_seq":    1, "queue_id": nil, "custom_agent_list": []any{}, "custom_subagent_info": map[string]any{},
 		"extra_config": map[string]any{"disable_parallel_agent": true, "enable_todo_list": true, "enable_core_memory": false,

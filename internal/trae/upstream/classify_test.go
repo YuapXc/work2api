@@ -627,3 +627,27 @@ func TestPaygoQuotaIsIndependent(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyTraeRefusalCodes(t *testing.T) {
+	for _, tc := range []struct {
+		wire string
+		want ErrKind
+	}{
+		{`{"code":"4011","message":"access_rejected [U002]"}`, ErrChannelRejected},
+		{`{"biz_code":"4011","message":"access_rejected [U001]"}`, ErrSoftRate},
+		{`{"code":"4026"}`, ErrContextWindow},
+		{`{"error":{"code":"4026"}}`, ErrContextWindow},
+		{`{"error":{"code":4011,"msg":"access_rejected [U002]"}}`, ErrChannelRejected},
+		{`{"biz_code":4026}`, ErrContextWindow},
+		{`{"message":"context_length_exceeded"}`, ErrInputTooLarge},
+		{`{"message":"prompt is too long"}`, ErrInputTooLarge},
+	} {
+		if got := Classify(403, tc.wire); got != tc.want {
+			t.Errorf("HTTP %s got %v", tc.wire, got)
+		}
+		e, err := ParseSOLOLine("error", tc.wire)
+		if err != nil || (&SOLOStreamError{Code: e.ErrorCode, Msg: e.ErrorMessage}).Kind() != tc.want {
+			t.Errorf("SSE %s got %+v %v", tc.wire, e, err)
+		}
+	}
+}

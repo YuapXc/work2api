@@ -399,6 +399,9 @@ func (s *taskStream) end() error {
 		if s.finish != "length" {
 			s.finish = "tool_calls"
 		}
+	} else if s.said && s.finish == "tool_calls" {
+		// Text calls are restored later. Clients cannot answer discarded calls.
+		s.finish = "stop"
 	} else if !s.said {
 		if s.finish != "" && s.finish != "stop" {
 			return errTraeEmptyReply

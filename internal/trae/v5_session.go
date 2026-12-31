@@ -218,7 +218,7 @@ func (s *v5Session) delta(tail []any) map[string]any {
 		if m["is_error"] == true {
 			status = "error"
 		}
-		results = append(results, map[string]any{"tool_call_id": id, "tool_name": s.tools[id].wire, "status": status, "content": txt, "output": txt, "is_truncated": false})
+		results = append(results, map[string]any{"tool_call_id": id, "tool_name": s.tools[id].wire, "status": status, "content": txt, "is_truncated": false})
 	}
 	return map[string]any{"tool_results": map[string]any{"results": results}}
 }
