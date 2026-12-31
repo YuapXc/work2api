@@ -412,18 +412,26 @@ func (p *writtenTools) feed(delta string, final bool, tools taskTools) (string, 
 	return sent.String(), calls, nil
 }
 
-func (tools taskTools) ownsCall(name, key string, args map[string]any) bool {
+func (tools taskTools) ownsCall(name string, args map[string]any, keys ...string) bool {
 	fn := tools.find(name, false)
 	if fn == nil {
 		return false
 	}
 	props := asBillingMap(taskObject(fn["parameters"])["properties"])
-	_, present := args[key]
-	return !present || props[key] != nil
+	// A namesake belongs to the client unless the call uses a Trae field
+	// absent from the client's schema. In particular, query is client-owned.
+	for _, key := range keys {
+		if _, present := args[key]; present {
+			if _, declared := props[key]; !declared {
+				return false
+			}
+		}
+	}
+	return true
 }
 
-func (tools taskTools) unwrapCall(name string, args map[string]any) (string, map[string]any) {
-	if name == "DeferExecuteTool" && !tools.ownsCall(name, "toolName", args) {
+func (tools taskTools) unwrapCall(name string, args map[string]any, internalKeys ...string) (string, map[string]any) {
+	if name == "DeferExecuteTool" && !tools.ownsCall(name, args, internalKeys...) {
 		name = taskField(args, "toolName", "tool_name", "name")
 		for _, key := range []string{"params", "arguments", "input", "args"} {
 			if args[key] != nil {

@@ -863,7 +863,7 @@ func normalizeStream(w io.Writer, events *eventReader, first *upstream.SOLOEvent
 				}
 			}
 			for _, c := range calls {
-				name, args := tools.unwrapCall(c.name, c.args)
+				name, args := tools.unwrapCall(c.name, c.args, "toolName")
 				if tools.placeholder(name) || taskInternal(name) && !tools.declared(name) {
 					filtered = true
 					continue

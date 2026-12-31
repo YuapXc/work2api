@@ -199,6 +199,10 @@ func TestCutDSMLToolName(t *testing.T) {
 func TestV5NativeClientTools(t *testing.T) {
 	for _, tc := range []struct{ name, arg, args string }{
 		{"ToolSearch", "tool_names", `{"tool_names":["deferred_lookup"]}`},
+		{"ToolSearch", "names", `{"names":["deferred_lookup"]}`},
+		{"ToolSearch", "tool_name", `{"tool_name":"deferred_lookup"}`},
+		{"DeferExecuteTool", "tool_name", `{"tool_name":"deferred_lookup","params":{"limit":1}}`},
+		{"DeferExecuteTool", "name", `{"name":"deferred_lookup","params":{"limit":1}}`},
 		{"DeferExecuteTool", "toolName", `{"toolName":"deferred_lookup","params":{"limit":1}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -216,5 +220,53 @@ func TestV5NativeClientTools(t *testing.T) {
 				t.Fatal(err, report, sends.Load(), out)
 			}
 		})
+	}
+}
+
+func TestV5NamesakeToolArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name, args, want string
+		sends            int32
+	}{
+		{"ToolSearch", `{"names":["lookup"]}`, "lookup", 2},
+		{"ToolSearch", `{"tool_name":"lookup"}`, "lookup", 2},
+		{"ToolSearch", `{"query":"hello","tool_names":["lookup"]}`, "lookup", 2},
+		{"ToolSearch", `{"query":"hello"}`, "tool_search", 1},
+		{"DeferExecuteTool", `{"tool_name":"lookup","params":{"query":"hello"}}`, "lookup", 1},
+		{"DeferExecuteTool", `{"name":"lookup","params":{"query":"hello"}}`, "lookup", 1},
+		{"DeferExecuteTool", `{"name":"missing","params":{}}`, "", 1},
+	} {
+		for _, written := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/written=%t", tc.name, written), func(t *testing.T) {
+				var sends atomic.Int32
+				r, _ := v5Fixture(t, func(w http.ResponseWriter, q *http.Request) {
+					n := sends.Add(1)
+					io.WriteString(w, "event: context_config\ndata: {\"context_id\":\"ctx\"}\n\n")
+					name, args := tc.name, tc.args
+					if n > 1 {
+						name, args = "DeferExecuteTool", `{"tool_name":"lookup","params":{"query":"hello"}}`
+					}
+					if written {
+						for _, ch := range name + "(" + args + ")" {
+							raw, _ := json.Marshal(map[string]string{"delta": string(ch)})
+							fmt.Fprintf(w, "event: output_text_delta\ndata: %s\n\n", raw)
+						}
+					} else {
+						fmt.Fprintf(w, "event: tool_call_delta\ndata: {\"tool_name\":%q,\"tool_call_id\":\"a\",\"arguments_delta\":%q}\n\n", name, args)
+					}
+					io.WriteString(w, "event: request_completion\ndata: {\"finish_reason\":\"tool_calls\"}\n\n")
+				})
+				req := taskInput("m", written)
+				client := func(name, key string) any {
+					return map[string]any{"type": "function", "function": map[string]any{"name": name, "parameters": map[string]any{"properties": map[string]any{key: map[string]any{"type": "string"}}}}}
+				}
+				req.Payload["tools"] = []any{client("tool_search", "query"), client("DeferExecuteTool", "toolName"), client("lookup", "query")}
+				report, err := r.Serve(t.Context(), req)
+				out := req.Writer.(*httptest.ResponseRecorder).Body.String()
+				if sends.Load() != tc.sends || (err != nil) != (tc.want == "") || strings.Contains(out, "missing") || tc.want != "" && (report.FinishReason != "tool_calls" || strings.Count(out, `"name":"`+tc.want+`"`) != 1 || !strings.Contains(out, "hello")) {
+					t.Fatal(err, report, sends.Load(), out)
+				}
+			})
+		}
 	}
 }

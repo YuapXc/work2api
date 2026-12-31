@@ -376,7 +376,7 @@ func (v *v5Turn) complete(finish string) error {
 		if err != nil {
 			return err
 		}
-		name, args := v.tools.unwrapCall(call.name, args)
+		name, args := v.tools.unwrapCall(call.name, args, "toolName", "tool_name", "name")
 		name, args = v.tools.repairToolName(name, args)
 		if name == "" || v.tools.placeholder(name) {
 			dropped = true
@@ -385,7 +385,7 @@ func (v *v5Turn) complete(finish string) error {
 		if args == nil {
 			return errors.New("Trae 工具参数无效")
 		}
-		if name == "ToolSearch" && !v.tools.ownsCall(name, "tool_names", args) {
+		if name == "ToolSearch" && !v.tools.ownsCall(name, args, "tool_names", "names", "tool_name") {
 			if call.written {
 				writtenSearch = append(writtenSearch, searchNames(args)...)
 			} else {
