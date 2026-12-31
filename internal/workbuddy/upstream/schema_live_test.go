@@ -776,3 +776,24 @@ func TestWorkBuddyChatAttachmentParts(t *testing.T) {
 		t.Fatal("mutated original")
 	}
 }
+
+func TestChat401InterruptedBody(t *testing.T) {
+	for _, native := range []bool{true, false} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "500")
+			w.WriteHeader(401)
+			io.WriteString(w, `{"code":12153`)
+		}))
+		client := upstream.NewClient(srv.Client())
+		send := client.StreamUpstream
+		if native {
+			send = client.StreamMessages
+		}
+		err := send(t.Context(), nil, map[string]any{"model": "fixture", "messages": []any{}}, srv.URL, func(string) error { return nil })
+		srv.Close()
+		var remote *upstream.UpstreamError
+		if !errors.As(err, &remote) || remote.StatusCode != 401 || len(remote.Raw) > 0 {
+			t.Fatalf("native=%t err=%T", native, err)
+		}
+	}
+}

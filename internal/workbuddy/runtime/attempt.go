@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"bytes"
 	"container/list"
 	"context"
 	"encoding/json"
@@ -365,7 +364,7 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 				continue
 			}
 		}
-		bareMeter := false
+		meterDenied, bareMeter := false, false
 		if !started && !authorizationRetried && !authorizationProbed && ctx.Err() == nil && recoveryAvailable(ctx) &&
 			(rejected != nil && rejected.StatusCode == 550 && strings.TrimSpace(string(rejected.Raw)) == "" ||
 				err != nil && prepared.Size() >= 2<<20 && errors.Is(err, syscall.ECONNRESET)) {
@@ -375,7 +374,7 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 				denied, bare := billing.MeterRejectsAuthorization(probeCtx, acc.Endpoint(), headers)
 				cancel()
 				if denied && r.Manager(acc.UID) == mgr {
-					bareMeter = bare
+					meterDenied, bareMeter = true, bare
 					rejected = chatAuthorizationError("WorkBuddy 额度接口未通过鉴权")
 					err = rejected
 				}
@@ -398,7 +397,7 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 			return started, err
 		}
 		recoverAuth := mgr.RecoverChatAuthorization
-		if bareMeter || bareChatDenial(rejected) {
+		if bareMeter || !meterDenied && bareChatDenial(rejected) {
 			recoverAuth = mgr.RecoverBareAuthorization
 		}
 		if refreshErr := recoverAuth(ctx, headers["Authorization"]); refreshErr != nil {
@@ -428,8 +427,10 @@ func bareChatDenial(e *upstream.UpstreamError) bool {
 	if strings.Contains(strings.ToLower(e.Header.Get("WWW-Authenticate")), "invalid_token") {
 		return false
 	}
-	raw := bytes.TrimSpace(e.Raw)
-	return len(raw) > 0 && raw[0] == '<' || strings.Contains(strings.ToLower(e.Header.Get("Content-Type")), "text/html") && !json.Valid(e.Raw)
+	if strings.Contains(strings.ToLower(e.Header.Get("Content-Type")), "text/html") {
+		return true
+	}
+	return upstream.ParseBusinessFault(e.Raw).Code == ""
 }
 
 func replyAfterToolResults(body map[string]any) (map[string]any, bool) {

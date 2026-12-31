@@ -52,6 +52,26 @@ type UpstreamError struct {
 
 func (e *UpstreamError) Error() string { return fmt.Sprintf("upstream HTTP %d", e.StatusCode) }
 
+func readChatRejection(ctx context.Context, resp *http.Response) error {
+	readCtx := ctx
+	if resp.StatusCode == http.StatusUnauthorized {
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	raw, err := streamwatch.ReadAndCloseErrorBody(readCtx, resp.Body)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if resp.StatusCode != http.StatusUnauthorized {
+			return err
+		}
+		raw = nil
+	}
+	return (&UpstreamError{StatusCode: resp.StatusCode, HTTPStatus: resp.StatusCode, Raw: raw, Header: resp.Header}).Normalized()
+}
+
 func invalidStream(message string) *UpstreamError {
 	payload, _ := json.Marshal(map[string]any{
 		"error": map[string]any{"message": message, "type": "upstream_error"},
@@ -195,11 +215,7 @@ func (c *Client) StreamPrepared(ctx context.Context, headers map[string]string, 
 		return err
 	}
 	if resp.StatusCode != 200 {
-		raw, err := streamwatch.ReadAndCloseErrorBody(ctx, resp.Body)
-		if err != nil {
-			return err
-		}
-		return (&UpstreamError{StatusCode: resp.StatusCode, HTTPStatus: resp.StatusCode, Raw: raw, Header: resp.Header}).Normalized()
+		return readChatRejection(ctx, resp)
 	}
 	defer resp.Body.Close()
 

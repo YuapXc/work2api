@@ -69,11 +69,7 @@ func (c *Client) StreamMessages(ctx context.Context, headers map[string]string, 
 		return err
 	}
 	if resp.StatusCode != 200 {
-		raw, err := streamwatch.ReadAndCloseErrorBody(ctx, resp.Body)
-		if err != nil {
-			return err
-		}
-		return (&UpstreamError{StatusCode: resp.StatusCode, HTTPStatus: resp.StatusCode, Raw: raw, Header: resp.Header}).Normalized()
+		return readChatRejection(ctx, resp)
 	}
 	defer resp.Body.Close()
 	w := &messagesWriter{header: make(http.Header), yield: yield}

@@ -158,8 +158,11 @@ func (e *UpstreamError) Normalized() *UpstreamError {
 		status = 401
 	case "11140":
 		status = 403
-		if strings.EqualFold(strings.TrimRight(strings.TrimSpace(fault.Message), "."), "The model provider is rate-limiting requests") {
+		message := strings.TrimRight(strings.TrimSpace(fault.Message), ".")
+		if strings.EqualFold(message, "The model provider is rate-limiting requests") {
 			status = 429
+		} else if (e.HTTPStatus == 401 || e.StatusCode == 401) && (strings.EqualFold(message, "token expired") || strings.Contains(strings.ToLower(e.Header.Get("WWW-Authenticate")), "invalid_token")) {
+			status = 401
 		}
 	case "14017":
 		status = 403

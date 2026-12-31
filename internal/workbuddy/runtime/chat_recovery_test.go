@@ -320,9 +320,10 @@ func TestWrappedBusinessErrorClassification(t *testing.T) {
 }
 
 func TestConcurrentChat401Recovery(t *testing.T) {
-	for _, mode := range []string{"success", "dead", "still401", "token401", "bare", "rotated"} {
+	for _, mode := range []string{"success", "dead", "still401", "token401", "bare", "bare-json", "bare-empty", "bare-text", "bare-zero", "business-code", "expired-11140", "rotated"} {
 		t.Run(mode, func(t *testing.T) {
 			dead := mode == "dead"
+			bare := strings.HasPrefix(mode, "bare")
 			var refresh, old, fresh atomic.Int32
 			allOld := make(chan struct{})
 			path := filepath.Join(t.TempDir(), "auth.info")
@@ -349,11 +350,26 @@ func TestConcurrentChat401Recovery(t *testing.T) {
 						close(allOld)
 					}
 					<-allOld
-					if mode != "bare" && mode != "rotated" {
+					response := "<html>Authorization Required</html>"
+					switch mode {
+					case "bare-json":
+						response = `{"error":{"message":"gateway refused"}}`
+					case "bare-empty":
+						response = ""
+					case "bare-text":
+						response = "not authorized"
+					case "bare-zero":
+						response = `{"code":0}`
+					case "expired-11140":
+						response = `{"code":11140,"msg":"token expired"}`
+					case "business-code":
+						response = `{"code":"12153"}`
+					case "bare", "rotated":
+					default:
 						w.Header().Set("WWW-Authenticate", "Bearer error=invalid_token")
 					}
 					w.WriteHeader(401)
-					io.WriteString(w, "<html>Authorization Required</html>")
+					io.WriteString(w, response)
 					return
 				}
 				fresh.Add(1)
@@ -396,7 +412,7 @@ func TestConcurrentChat401Recovery(t *testing.T) {
 			wg.Wait()
 			close(errs)
 			for err := range errs {
-				if mode == "bare" {
+				if bare {
 					e, ok := err.(*upstream.UpstreamError)
 					if !ok || e.StatusCode != 401 || !strings.Contains(string(e.Raw), "保留") {
 						t.Fatal(err)
@@ -415,8 +431,8 @@ func TestConcurrentChat401Recovery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if mode == "bare" || mode == "rotated" {
-				if refresh.Load() != 0 || old.Load() != 8 || mode == "bare" && fresh.Load() != 0 || mode == "rotated" && fresh.Load() != 8 || mgr.AuthorizationInvalid() {
+			if bare || mode == "rotated" {
+				if refresh.Load() != 0 || old.Load() != 8 || bare && fresh.Load() != 0 || mode == "rotated" && fresh.Load() != 8 || mgr.AuthorizationInvalid() {
 					t.Fatal(refresh.Load(), old.Load(), fresh.Load())
 				}
 				return
