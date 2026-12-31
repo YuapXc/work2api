@@ -13,7 +13,7 @@ import (
 // advertise a reset for non-429 responses. Payloads remain credential-free.
 func upstreamReset(err error, now time.Time) (time.Time, bool) {
 	var e *upstream.UpstreamError
-	if !errors.As(err, &e) || e.StatusCode != 429 {
+	if !errors.As(err, &e) || e.StatusCode != 429 || modelRejection(upstream.ParseBusinessFault(e.Raw).Code) != nil {
 		return time.Time{}, false
 	}
 	if reset, ok := ParseRateReset(string(e.Raw)); ok && reset > float64(now.Unix()) && reset < float64(now.Add(7*24*time.Hour).Unix()) {

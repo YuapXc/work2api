@@ -927,6 +927,10 @@ func (w *routeWriter) canTryNext(model string) bool {
 	}
 	channel, _, _ := strings.Cut(physicalModel(model), "/")
 	code := strings.Trim(string(body.Error.Code), `"`)
+	if channel == "workbuddy" && (w.status == 403 || w.status == 404) {
+		return w.status == 403 && code == "11158" && body.Error.Type == "model_not_allowed" ||
+			w.status == 404 && code == "11102" && body.Error.Type == "model_unavailable"
+	}
 	if channel == "trae" && (w.status == 400 || w.status == 403) {
 		switch body.Error.Type {
 		case "channel_rejected", "rate_limit_exceeded":

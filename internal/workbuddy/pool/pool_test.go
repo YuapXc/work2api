@@ -237,3 +237,25 @@ func TestPaidDomesticPreferencePreservesCostAndFreeExpiry(t *testing.T) {
 		t.Fatal("unknown profile classified as domestic")
 	}
 }
+
+func TestRateLimitCauseSurvivesCreditRefresh(t *testing.T) {
+	a := &Account{UID: "a", Enabled: true}
+	p := &Pool{accounts: []*Account{a}}
+	p.OnRateLimit(a.UID, 60)
+	rev := p.OnCreditExhaustion(a.UID, 3600)
+	if a.RateLimited(nowSec(), false) || !a.RateLimited(nowSec(), true) {
+		t.Fatal("free model used credit cooldown")
+	}
+	p.ClearCreditCooldown(a.UID, rev)
+	if !a.RateLimited(nowSec(), false) {
+		t.Fatal("credit refresh erased independent throttling")
+	}
+	p.OnFailure(a.UID, 180)
+	if a.RateLimited(nowSec(), true) {
+		t.Fatal("longer server fault claimed a rate limit")
+	}
+	p.ClearCooldown(a.UID)
+	if a.rateLimitedUntil != 0 || !a.Healthy(nowSec()) {
+		t.Fatal("stale throttle")
+	}
+}

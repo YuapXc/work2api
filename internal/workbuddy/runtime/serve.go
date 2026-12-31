@@ -98,7 +98,8 @@ func (o *Runtime) serveChat(w http.ResponseWriter, r *http.Request, payload map[
 			}
 			if ue, ok := err.(*upstream.UpstreamError); ok {
 				o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: served, T0: t0, Status: "error", ErrStr: UpstreamErrorText(ue.StatusCode, ue.Raw), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: usage, UpdatePool: false})
-				encoded, _ := json.Marshal(SafeErr(ue.Raw, ue.StatusCode))
+				_, detail := ErrToHTTP(ue)
+				encoded, _ := json.Marshal(detail)
 				writeChunk("data: " + string(encoded) + "\n\n")
 			} else {
 				o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: served, T0: t0, Status: "error", ErrStr: err.Error(), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: usage, UpdatePool: false})
@@ -416,6 +417,9 @@ func ErrToHTTP(err error) (int, map[string]any) {
 		if ue.ToolArgumentsLoop {
 			return 502, map[string]any{"error": protocol.ToolLoopDetail()}
 		}
+		if rejection := modelRejection(upstream.ParseBusinessFault(ue.Raw).Code); rejection != nil {
+			return rejection.Status, rejection.Body
+		}
 		return ue.StatusCode, SafeErr(ue.Raw, ue.StatusCode)
 	}
 	return 502, errBody(502, "upstream error: "+err.Error(), "upstream_error").Body
@@ -504,6 +508,7 @@ func (o *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (provide
 	if model, _ := o.Catalog.CachedModel(strings.TrimPrefix(ToStr(req.Payload["model"]), "workbuddy/")); model != nil && model["model_type"] != nil {
 		return provider.UsageReport{}, errBody(400, "该模型用于媒体生成，请使用图片或视频接口", "invalid_request_error")
 	}
+	ctx, budget := withRecoveryBudget(ctx)
 	ctx = upstream.WithParsedFrames(ctx)
 	if BoolVal(req.Payload["stream"]) && o.db != nil {
 		if settings, err := o.db.GetSettings(); err == nil && settings["workbuddy_merge_reasoning"] != "0" {
@@ -520,5 +525,5 @@ func (o *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (provide
 	default:
 		return provider.UsageReport{}, provider.ErrUnsupported
 	}
-	return provider.UsageReport{Recorded: true}, nil
+	return provider.UsageReport{Recorded: true, NoRouteReplay: budget.noReplay}, nil
 }

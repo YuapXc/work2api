@@ -22,7 +22,7 @@ import (
 )
 
 func TestNativeMessagesTransportAndSignatureRecovery(t *testing.T) {
-	for _, mode := range []string{"stream", "json", "signature", "signature_memory", "signature_wording", "after_output", "truncated", "budget", "auth", "image", "tool"} {
+	for _, mode := range []string{"stream", "json", "signature", "signature_memory", "signature_wording", "after_output", "after_usage", "truncated", "budget", "auth", "image", "tool"} {
 		t.Run(mode, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "native.info")
 			raw, _ := json.Marshal(map[string]any{"auth": map[string]any{"accessToken": "fixture", "refreshToken": "r", "domain": "www.codebuddy.cn", "expiresAt": time.Now().Add(time.Hour).UnixMilli()}, "account": map[string]any{"uid": "fixture"}})
@@ -61,6 +61,9 @@ func TestNativeMessagesTransportAndSignatureRecovery(t *testing.T) {
 				events := []string{`{"type":"message_start","message":{"id":"msg_native","type":"message","role":"assistant","model":"claude-test","content":[],"usage":{"input_tokens":7,"output_tokens":0}}}`, `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`, `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"reason"}}`, `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signed-response"}}`, `{"type":"content_block_stop","index":0}`, `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`, `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"OK"}}`, `{"type":"content_block_stop","index":1}`, `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}`, `{"type":"message_stop"}`}
 				if mode == "truncated" {
 					events = events[:len(events)-1]
+				}
+				if mode == "after_usage" {
+					events = append(events[:1], `{"type":"error","error":{"code":11159}}`)
 				}
 				if mode == "after_output" {
 					events = append(events[:4], `{"type":"error","error":{"code":11159}}`)
@@ -110,7 +113,10 @@ func TestNativeMessagesTransportAndSignatureRecovery(t *testing.T) {
 				}
 				return nil
 			}, AttemptOptions{})
-			failed := mode == "after_output" || mode == "truncated" || mode == "budget" || mode == "auth"
+			if mode == "after_usage" && (!budget.noReplay || budget.pendingUsage["input_tokens"] != float64(7) || started || len(rt.refusedThinking) != 0) {
+				t.Fatal("native usage before rejection must prevent replay without opening a stream", started, budget)
+			}
+			failed := mode == "after_usage" || mode == "after_output" || mode == "truncated" || mode == "budget" || mode == "auth"
 			if (err != nil) != failed {
 				t.Fatal(started, err)
 			}

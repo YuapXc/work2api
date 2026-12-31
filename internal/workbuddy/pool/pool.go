@@ -48,6 +48,7 @@ type Account struct {
 
 	CooldownUntil               float64
 	otherCooldown               float64
+	rateLimitedUntil            float64
 	creditRevision              uint64
 	freeWindows                 map[string]freeWindow
 	FailureCount                int
@@ -125,11 +126,27 @@ func (a *Account) HealthyFor(now float64, free bool) bool {
 	return a.CallableFor(free) && a.CooldownFor(free) <= now
 }
 
-func (a *Account) markFailure(cooldownSeconds float64, credit bool) {
+// RateLimited reports whether a real rate limit determines this cooldown.
+func (a *Account) RateLimited(now float64, free bool) bool {
+	return a.rateLimitedUntil > now && a.CooldownFor(free) == a.rateLimitedUntil
+}
+
+type cooldownCause uint8
+
+const (
+	cooldownFailure cooldownCause = iota
+	cooldownCredit
+	cooldownRate
+)
+
+func (a *Account) markFailure(cooldownSeconds float64, cause cooldownCause) {
 	now := nowSec()
 	until := now + cooldownSeconds
 	a.FailureCount++
-	if !credit {
+	if cause == cooldownRate {
+		a.rateLimitedUntil = max(a.rateLimitedUntil, until)
+	}
+	if cause != cooldownCredit {
 		a.otherCooldown = max(a.otherCooldown, until)
 	}
 	a.CooldownUntil = max(a.CooldownUntil, until)
@@ -518,6 +535,7 @@ func (p *Pool) ClearCooldown(uid string) {
 		if a.UID == uid {
 			a.CooldownUntil = 0
 			a.otherCooldown = 0
+			a.rateLimitedUntil = 0
 			a.creditRevision = 0
 			a.FailureCount = 0
 			return
@@ -620,23 +638,27 @@ func (p *Pool) OnSuccess(uid string) {
 
 // OnFailure marks an account's request as failed and cools it down.
 func (p *Pool) OnFailure(uid string, cooldownSeconds float64) {
-	p.onFailure(uid, cooldownSeconds, false)
+	p.onFailure(uid, cooldownSeconds, cooldownFailure)
+}
+
+func (p *Pool) OnRateLimit(uid string, cooldownSeconds float64) {
+	p.onFailure(uid, cooldownSeconds, cooldownRate)
 }
 
 func (p *Pool) OnCreditExhaustion(uid string, cooldownSeconds float64) uint64 {
-	return p.onFailure(uid, cooldownSeconds, true)
+	return p.onFailure(uid, cooldownSeconds, cooldownCredit)
 }
 
-func (p *Pool) onFailure(uid string, cooldownSeconds float64, credit bool) uint64 {
+func (p *Pool) onFailure(uid string, cooldownSeconds float64, cause cooldownCause) uint64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, a := range p.accounts {
 		if a.UID == uid {
-			if credit {
+			if cause == cooldownCredit {
 				p.creditRevision++
 				a.creditRevision = p.creditRevision
 			}
-			a.markFailure(cooldownSeconds, credit)
+			a.markFailure(cooldownSeconds, cause)
 			return a.creditRevision
 		}
 	}

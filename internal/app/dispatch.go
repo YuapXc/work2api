@@ -23,10 +23,7 @@ func (r *routeAttemptResult) Observe(usage map[string]any) {
 	if r.noReplay {
 		return
 	}
-	in, out := tokenusage.Totals(usage)
-	credit, _ := usage["credit"].(float64)
-	r.noReplay = credit > 0 || in > 0 || out > 0 || tokenusage.HasPositiveTotal(usage) || positiveCount(tokenusage.Cached(usage)) ||
-		positiveCount(tokenusage.Created(usage)) || positiveCount(tokenusage.Reasoning(usage))
+	r.noReplay = tokenusage.HasConsumption(usage)
 }
 
 func positiveCount(n *int) bool { return n != nil && *n > 0 }

@@ -159,11 +159,57 @@ func (c *Client) StreamUpstream(ctx context.Context, headers map[string]string, 
 
 // PreparedStreamBody is owned by one dispatch and may be reused serially on authorization renewal.
 type PreparedStreamBody struct {
-	offersTools  bool
-	payload      []byte
-	toolNames    map[string]string
-	gzipWire     []byte
-	deepSeekEcho *deepSeekEchoCleaner
+	offersTools    bool
+	payload        []byte
+	toolNames      map[string]string
+	gzipWire       []byte
+	deepSeekEcho   *deepSeekEchoCleaner
+	bufferedUsage  map[string]any
+	bufferedOutput bool
+}
+
+// A final frame is held until the stream validates. If validation fails, the
+// caller must still know whether sending another request could repeat work.
+func (b *PreparedStreamBody) observeBuffered(chunk map[string]any) {
+	b.bufferedOutput = b.bufferedOutput || HasOutput(chunk)
+	if u, _ := chunk["usage"].(map[string]any); len(u) > 0 {
+		if b.bufferedUsage == nil {
+			b.bufferedUsage = u
+		} else if tokenusage.HasConsumption(u) {
+			b.bufferedUsage = tokenusage.Merge(b.bufferedUsage, u)
+		}
+	}
+}
+
+func (b *PreparedStreamBody) BufferedProgress() (bool, map[string]any) {
+	if tokenusage.HasConsumption(b.bufferedUsage) {
+		return b.bufferedOutput, b.bufferedUsage
+	}
+	return b.bufferedOutput, nil
+}
+
+// RejectionUsage covers HTTP and in-stream error envelopes that never reach
+// the ordinary chunk callback.
+func (e *UpstreamError) RejectionUsage() map[string]any {
+	if len(e.Raw) > 1<<20 || !bytes.Contains(e.Raw, []byte("usage")) {
+		return nil
+	}
+	var body struct {
+		Usage map[string]any `json:"usage"`
+		Error struct {
+			Usage map[string]any `json:"usage"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(e.Raw, &body); err != nil && body.Usage == nil {
+		return nil
+	}
+	if tokenusage.HasConsumption(body.Usage) {
+		return body.Usage
+	}
+	if tokenusage.HasConsumption(body.Error.Usage) {
+		return body.Error.Usage
+	}
+	return nil
 }
 
 func (b *PreparedStreamBody) Size() int {
@@ -193,6 +239,7 @@ func PrepareStreamBody(body map[string]any) (*PreparedStreamBody, error) {
 }
 
 func (c *Client) StreamPrepared(ctx context.Context, headers map[string]string, body *PreparedStreamBody, url string, yield LineFunc) error {
+	body.bufferedOutput, body.bufferedUsage = false, nil
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body.payload))
 	if err != nil {
 		return err
@@ -277,6 +324,7 @@ func (c *Client) handleJSONResponse(resp *http.Response, yield LineFunc, body *P
 			}
 		}
 	}
+	body.observeBuffered(chunk)
 	if body.offersTools && bytes.Contains(raw, []byte("DSML")) {
 		if _, _, err := new(toolResidue).filter(chunk, true); err != nil {
 			return err
@@ -408,6 +456,7 @@ func streamSSE(resp *http.Response, yield LineFunc, body *PreparedStreamBody) er
 			}
 		}
 		if err := state.observe(chunk); err != nil {
+			body.observeBuffered(chunk)
 			return err
 		}
 		if generated, visible := streamwatch.ChatGeneration(chunk); generated {
@@ -421,6 +470,7 @@ func streamSSE(resp *http.Response, yield LineFunc, body *PreparedStreamBody) er
 		}
 		RememberFrame(resp.Request.Context(), line, chunk)
 		if state.finish != "" {
+			body.observeBuffered(chunk)
 			terminalBytes += len(line)
 			if terminalBytes > 8*1024*1024 {
 				return invalidStream("上游结束事件过大")

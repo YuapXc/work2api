@@ -36,6 +36,9 @@ type LogArgs struct {
 
 func (o *Runtime) LogUsage(a LogArgs) {
 	if a.Ctx != nil {
+		if budget, _ := a.Ctx.Value(recoveryBudgetKey{}).(*recoveryBudget); budget != nil && budget.pendingUsage != nil {
+			a.Usage = tokenusage.Merge(budget.pendingUsage, a.Usage)
+		}
 		streamwatch.Outcome(a.Ctx, a.Status)
 	}
 	completedTransport := a.Status == "ok" || a.Status == "incomplete"

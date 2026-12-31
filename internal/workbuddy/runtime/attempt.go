@@ -14,6 +14,7 @@ import (
 	"work2api/internal/core/provider"
 	"work2api/internal/requestdiag"
 	"work2api/internal/streamwatch"
+	"work2api/internal/tokenusage"
 	"work2api/internal/toolschema"
 	"work2api/internal/workbuddy/billing"
 	"work2api/internal/workbuddy/credentials"
@@ -26,7 +27,18 @@ import (
 )
 
 type recoveryBudgetKey struct{}
-type recoveryBudget struct{ remaining int }
+type recoveryBudget struct {
+	remaining    int
+	noReplay     bool
+	pendingUsage map[string]any
+}
+
+const maxFailoverAttempts = 5
+
+func withRecoveryBudget(ctx context.Context) (context.Context, *recoveryBudget) {
+	b := &recoveryBudget{remaining: maxFailoverAttempts}
+	return context.WithValue(ctx, recoveryBudgetKey{}, b), b
+}
 
 func recoveryAvailable(ctx context.Context, slots ...int) bool {
 	minimum := 1
@@ -34,7 +46,7 @@ func recoveryAvailable(ctx context.Context, slots ...int) bool {
 		minimum = slots[0]
 	}
 	b, _ := ctx.Value(recoveryBudgetKey{}).(*recoveryBudget)
-	return b == nil || b.remaining >= minimum
+	return b == nil || !b.noReplay && b.remaining >= minimum
 }
 
 // AttemptOptions supplies observations, never response rewriting or authority.
@@ -69,6 +81,17 @@ func (r *Runtime) headers(ctx context.Context, acc *pool.Account, localNetwork f
 		return nil, &upstream.UpstreamError{StatusCode: 503, Raw: []byte(`{"error":{"message":"账号凭据刷新暂时失败，请稍后重试","type":"upstream_error"}}`)}
 	}
 	return h, nil
+}
+
+func preambleUsage(chunk map[string]any) map[string]any {
+	if event, ok := chunk[upstream.NativeEvent].(map[string]any); ok {
+		chunk = event
+		if msg, ok := event["message"].(map[string]any); ok && event["usage"] == nil {
+			chunk = msg
+		}
+	}
+	u, _ := chunk["usage"].(map[string]any)
+	return u
 }
 
 func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string]any, sink func(string) error, opts AttemptOptions) (bool, error) {
@@ -143,11 +166,20 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 	var responseBytes int64
 	var preamble []string
 	preambleBytes := 0
+	var pendingUsage map[string]any
+	chatOnly := nativeBody != nil && ctx.Value(messagesRequestKey{}) == nil && ctx.Value(responsesRequestKey{}) == nil
 	wrapped := func(line string) error {
-		if nativeBody != nil && ctx.Value(messagesRequestKey{}) == nil && ctx.Value(responsesRequestKey{}) == nil {
-			chunk := upstream.DecodeFrame(ctx, line)
-			if _, exists := chunk[upstream.NativeEvent]; exists {
-				return nil // Native-only metadata never crosses the Chat/Responses contract.
+		var chunk map[string]any
+		if !started || chatOnly {
+			chunk = upstream.DecodeFrame(ctx, line)
+			if !started {
+				// Keep metered preambles for failure accounting without opening the response.
+				if usage := preambleUsage(chunk); tokenusage.HasConsumption(usage) {
+					pendingUsage = tokenusage.Merge(pendingUsage, usage)
+				}
+			}
+			if _, hasNative := chunk[upstream.NativeEvent]; chatOnly && hasNative {
+				return nil // Native-only metadata never crosses the Chat contract.
 			}
 		}
 		responseBytes += int64(len(line))
@@ -158,7 +190,6 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 			return streamwatch.ErrResponseTooLarge
 		}
 		if !started {
-			chunk := upstream.DecodeFrame(ctx, line)
 			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			parsed := chunk != nil
 			terminal := data == "[DONE]"
@@ -288,6 +319,28 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 		}
 		if err == nil && signatureTap != nil {
 			r.chatSignatures.keep(signatureScope, signatureTap)
+		}
+		bufferedOutput := false
+		if err != nil && prepared != nil {
+			var usage map[string]any
+			bufferedOutput, usage = prepared.BufferedProgress()
+			if usage != nil {
+				pendingUsage = tokenusage.Merge(pendingUsage, usage)
+			}
+		}
+		if rejected != nil && pendingUsage == nil {
+			pendingUsage = rejected.RejectionUsage()
+		}
+		if pendingUsage != nil || bufferedOutput {
+			if budget, _ := ctx.Value(recoveryBudgetKey{}).(*recoveryBudget); budget != nil {
+				budget.noReplay = true
+				if err != nil {
+					budget.pendingUsage = pendingUsage
+				}
+			}
+			if err != nil {
+				return started, err
+			}
 		}
 		if nativeBody == nil && !started && ctx.Err() == nil && len(restoredSignatures) > 0 && rejected != nil && rejected.StatusCode == 400 && rejectsChatSignature(rejected.Raw) && recoveryAvailable(ctx) {
 			body = r.chatSignatures.unsigned(body, restoredSignatures)

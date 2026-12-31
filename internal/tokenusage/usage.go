@@ -90,6 +90,18 @@ func ReportedTotal(u map[string]any) int {
 
 func HasPositiveTotal(u map[string]any) bool { return ReportedTotal(u) > 0 }
 
+// HasConsumption checks whether replay could duplicate reported usage.
+// Partial reports (including cache-only and reasoning-only counts) count too.
+func HasConsumption(u map[string]any) bool {
+	if len(u) == 0 {
+		return false
+	}
+	in, out := Totals(u)
+	credit, _ := u["credit"].(float64)
+	positive := func(n *int) bool { return n != nil && *n > 0 }
+	return credit > 0 || in > 0 || out > 0 || HasPositiveTotal(u) || positive(Cached(u)) || positive(Created(u)) || positive(Reasoning(u))
+}
+
 func Cached(u map[string]any) *int {
 	return cacheCount(u["prompt_cache_hit_tokens"], u["cache_read_input_tokens"], u["cached_tokens"], u["num_cached_tokens"],
 		detail(u, "prompt_tokens_details", "cached_tokens"), detail(u, "input_tokens_details", "cached_tokens"))

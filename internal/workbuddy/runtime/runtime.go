@@ -225,13 +225,13 @@ func (r *Runtime) SetManager(uid string, mgr *credentials.Manager) {
 	}
 	r.CooldownMu.Lock()
 	for key, entry := range r.Cooldowns {
-		if (entry.Reason == modelBlockedReason || entry.Reason == modelDeniedReason) && strings.HasPrefix(key, uid+"|") {
+		if (entry.Reason == modelBlockedReason || entry.Reason == modelMissingReason || entry.Reason == modelDeniedReason) && strings.HasPrefix(key, uid+"|") {
 			delete(r.Cooldowns, key)
 		}
 	}
 	r.CooldownMu.Unlock()
 	if r.db != nil {
-		for _, reason := range []string{modelBlockedReason, modelDeniedReason} {
+		for _, reason := range []string{modelBlockedReason, modelMissingReason, modelDeniedReason} {
 			if err := r.db.ClearModelCooldownsByReason(uid, reason); err != nil {
 				log.Printf("WorkBuddy 重新授权后清除模型不可用记录失败: %v", err)
 			}

@@ -894,3 +894,45 @@ func TestCloudAccountDisplay(t *testing.T) {
 		p.AddAccount("test", m)
 	}
 }
+
+func TestModelCooldownStatusSurvivesReload(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.New(filepath.Join(dir, "model-status.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mgr := credentials.NewManager(filepath.Join(dir, "a.info"))
+	p := pool.New(map[string]pool.Credential{"a": mgr, "b": mgr}, "")
+	rt := &Runtime{Managers: map[string]*credentials.Manager{"a": mgr, "b": mgr}, Pool: p}
+	rt.Configure(&config.Config{}, db, NewSessionRouter())
+	scope := map[string]bool{"a": true}
+	for _, tc := range []struct {
+		model, raw   string
+		status, want int
+	}{
+		{"denied", `{"code":11158}`, 400, 403},
+		{"blocked", `{"code":11102}`, 400, 404},
+		{"service", `{"code":11134}`, 500, 503},
+		{"rate", `{"code":6004}`, 429, 429},
+		{"hint", `{"msg":"service info not found","requestId":"11102"}`, 400, 503},
+	} {
+		rt.PenalizeAccount(p.Get("a"), tc.model, &upstream.UpstreamError{StatusCode: tc.status, Raw: []byte(tc.raw)})
+		rt.Configure(&config.Config{}, db, NewSessionRouter())
+		e := rt.accountUnavailable(tc.model, scope, nil)
+		if e.Status != tc.want || (e.RetryAfter > 0) != (tc.want == 429) {
+			t.Fatal(tc.model, e.Status, e.RetryAfter)
+		}
+	}
+	rt.PenalizeAccount(p.Get("b"), "denied", &upstream.UpstreamError{StatusCode: 429, Raw: []byte(`{"code":6004}`)})
+	if e := rt.accountUnavailable("denied", map[string]bool{"a": true, "b": true}, nil); e.Status != 503 || e.RetryAfter != 0 {
+		t.Fatal("mixed reasons", e)
+	}
+	for _, status := range []int{500, 404, 403} {
+		p.ClearCooldown("a")
+		rt.PenalizeAccount(p.Get("a"), "other", &upstream.UpstreamError{StatusCode: status, Raw: []byte("upstream failure")})
+		if e := rt.accountUnavailable("other", scope, nil); e.Status != 503 || e.RetryAfter != 0 {
+			t.Fatal("fault advertised as rate limit", status, e)
+		}
+	}
+}

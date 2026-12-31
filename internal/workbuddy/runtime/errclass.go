@@ -69,8 +69,11 @@ const (
 	ModelBlockBaseTTL = 6 * 3600.0
 	RetryAfterSanity  = 7200.0
 
-	modelBlockedReason = "模型在该账号不可用（11102）"
-	modelDeniedReason  = "该账号套餐不支持此模型（11158）"
+	modelBlockedReason  = "模型在该账号不可用（11102）"
+	modelDeniedReason   = "该账号套餐不支持此模型（11158）"
+	modelProviderReason = "上游模型服务暂时不可用（11134）"
+	modelRateReason     = "当前模型暂时限流（6004，未返回有效重置时间）"
+	modelMissingReason  = "模型服务信息不可用"
 )
 
 var (
@@ -319,6 +322,25 @@ func workBuddyQueue(raw []byte) bool {
 	return false
 }
 
+// A model rejection is safe to return to shared callers. Keep the wire code
+// and public type identical for an upstream refusal and its cached result.
+func modelRejection(code string) *apiError {
+	var e *apiError
+	switch code {
+	case "11158":
+		e = errBody(403, modelDeniedReason, "model_not_allowed")
+	case "11102":
+		e = errBody(404, modelBlockedReason, "model_unavailable")
+	case "11134":
+		e = errBody(503, modelProviderReason, "model_provider_error")
+	default:
+		return nil
+	}
+	n, _ := strconv.Atoi(code)
+	e.Body["error"].(map[string]any)["code"] = n
+	return e
+}
+
 // ClassifyUpstream 把上游响应分类为 ErrKind。判定顺序即语义优先级，改前先读上游注释。
 func ClassifyUpstream(status int, raw []byte, _ http.Header) ErrKind {
 	status = (&upstream.UpstreamError{StatusCode: status, Raw: raw}).Normalized().StatusCode
@@ -335,14 +357,14 @@ func ClassifyUpstream(status int, raw []byte, _ http.Header) ErrKind {
 		// The structured 11128 code takes precedence over ambiguous prose such
 		// as "request illegal", which must not disable a healthy credential.
 		return ErrChannelDenied
-	case status == 400 && fault.Code == "11158":
+	case status >= 400 && fault.Code == "11158":
 		return ErrModelDenied
+	case status >= 400 && fault.Code == "11134":
+		return ErrModelProvider
 	case IsModelBlocked(status, text, lower):
 		return ErrModelBlocked
 	case status == 400 && fault.Code == "11133":
 		return ErrModelState
-	case status >= 500 && fault.Code == "11134":
-		return ErrModelProvider
 	case status == 429 && fault.Code == "6004":
 		return ErrModelRate
 	case status == 402:
@@ -412,9 +434,9 @@ func ActionFor(kind ErrKind, raw []byte, headers http.Header, now float64) ErrAc
 	case ErrServer:
 		return ErrAction{Rotate: true, Cooldown: ServerCooldown, Reason: "上游 5xx"}
 	case ErrModelProvider:
-		return ErrAction{Rotate: true, Cooldown: SoftCooldownSec, ModelScoped: true, Reason: "上游模型服务暂时不可用（11134）"}
+		return ErrAction{Rotate: true, Cooldown: SoftCooldownSec, ModelScoped: true, Reason: modelProviderReason}
 	case ErrModelRate:
-		return ErrAction{Rotate: true, Cooldown: SoftRateCooldown(string(raw), headers, now), ModelScoped: true, Reason: "当前模型暂时限流（6004，未返回有效重置时间）"}
+		return ErrAction{Rotate: true, Cooldown: SoftRateCooldown(string(raw), headers, now), ModelScoped: true, Reason: modelRateReason}
 	case ErrChannelDenied:
 		// The same envelope also covers input-dependent policy decisions. Exclude
 		// within this request; do not cool the shared model for unrelated users.
@@ -424,7 +446,12 @@ func ActionFor(kind ErrKind, raw []byte, headers http.Header, now float64) ErrAc
 	case ErrModelDenied:
 		return ErrAction{Rotate: true, Cooldown: 300, ModelScoped: true, Reason: modelDeniedReason}
 	case ErrModelBlocked:
-		return ErrAction{Rotate: true, Cooldown: ModelBlockBaseTTL, ModelScoped: true, Reason: modelBlockedReason}
+		reason := modelBlockedReason
+		if upstream.ParseBusinessFault(raw).Code != "11102" {
+			// A message-only hint may cool this account, but cannot authorize route fallback.
+			reason = modelMissingReason
+		}
+		return ErrAction{Rotate: true, Cooldown: ModelBlockBaseTTL, ModelScoped: true, Reason: reason}
 	case ErrModelState:
 		return ErrAction{Rotate: true, Reason: "上游模型暂时拒绝（11133）"}
 	case ErrModelOffline:

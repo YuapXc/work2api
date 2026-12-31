@@ -1462,7 +1462,7 @@ func TestWorkBuddyModelPermissionRotatesBeforeOutput(t *testing.T) {
 		t.Fatal("permission denial leaked across models")
 	}
 	_, e := o.wb.PickInScope("test-model", "", nil, map[string]bool{first.UID: true})
-	if e == nil || e.Status != 429 {
+	if e == nil || e.Status != 403 || e.RetryAfter != 0 {
 		t.Fatal("missing permission denial", e)
 	}
 	detail, _ := json.Marshal(e.Body)
@@ -1698,11 +1698,11 @@ func TestUnavailableAccountReasonsAreScopedAndNotAuthenticationFailures(t *testi
 				zero := 0.0
 				o.wb.Pool.SetCredits(a.UID, &zero, &zero, nil, nil)
 			case "model_cooldown":
-				o.wb.Cooldowns[a.UID+"|test-model"] = wbruntime.CooldownEntry{Until: float64(time.Now().Unix() + 60)}
-				o.wb.Pool.OnFailure(a.UID, 120)
+				o.wb.PenalizeAccount(a, "test-model", &upstream.UpstreamError{StatusCode: 429, Raw: []byte(`{"code":6004}`)})
+				o.wb.Pool.OnRateLimit(a.UID, 120)
 				want = 429
 			case "account_cooldown":
-				o.wb.Pool.OnFailure(a.UID, 60)
+				o.wb.Pool.OnRateLimit(a.UID, 60)
 				want = 429
 			case "attempted":
 				tried[a.UID] = true
@@ -1765,5 +1765,161 @@ func TestMixedUnavailableAccountsDoNotClaimAllCooling(t *testing.T) {
 	raw, _ := json.Marshal(err.Body)
 	if strings.Contains(string(raw), "account_cooldown") || strings.Contains(string(raw), "other-private") {
 		t.Fatal("private account state exposed", string(raw))
+	}
+}
+
+func TestWorkBuddyModelFaultStatusThroughGateway(t *testing.T) {
+	for _, tc := range []struct {
+		code, upstreamStatus, status int
+		kind                         string
+	}{
+		{11158, 400, 403, "model_not_allowed"}, {11102, 400, 404, "model_unavailable"}, {11134, 500, 503, "model_provider_error"},
+		{11158, 429, 403, "model_not_allowed"}, {11102, 404, 404, "model_unavailable"},
+	} {
+		t.Run(fmt.Sprintf("%d/%d", tc.code, tc.upstreamStatus), func(t *testing.T) {
+			s, up := defaultsFixture(t)
+			up.err = &upstream.UpstreamError{StatusCode: tc.upstreamStatus, Raw: []byte(fmt.Sprintf(`{"error":{"code":%d,"message":"sensitive account information"}}`, tc.code)), Header: http.Header{"Retry-After": {"120"}}}
+			// A direct call must expose the same status and code during cooldown.
+			for i := 0; i < 2; i++ {
+				req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"space-bunny","messages":[{"role":"user","content":"hi"}]}`))
+				req.Header.Set("Authorization", "Bearer fixture-key")
+				w := httptest.NewRecorder()
+				s.handleChat(w, req)
+				var result struct {
+					Error struct {
+						Type string
+						Code int
+					}
+				}
+				if json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Error.Type != tc.kind || result.Error.Code != tc.code || w.Code != tc.status || up.calls != 1 || w.Header().Get("Retry-After") != "" || strings.Contains(w.Body.String(), "sensitive") {
+					t.Fatal(i, w.Code, up.calls, w.Header(), w.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestWorkBuddyModelFaultRouteGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name, frame  string
+		code, status int
+		stream       bool
+		second       int
+	}{
+		{"denied", "", 11158, 200, true, 1},
+		{"missing", "", 11102, 200, false, 1},
+		{"provider", "", 11134, 200, false, 1},
+		{"zero", `{"usage":{"total_tokens":0}}`, 11158, 200, true, 1},
+		{"credit", `{"usage":{"credit":0.25}}`, 11158, 403, true, 0},
+		{"input", `{"usage":{"prompt_tokens":3}}`, 11102, 404, false, 0},
+		{"total", `{"usage":{"total_tokens":2}}`, 11134, 503, true, 0},
+		{"cache", `{"usage":{"cache_read_input_tokens":7}}`, 11158, 403, false, 0},
+		{"reasoning", `{"choices":[{"delta":{"reasoning_content":"thinking"}}]}`, 11158, 403, false, 0},
+		{"partial", `{"choices":[{"delta":{"content":"partial"}}]}`, 11134, 503, false, 0},
+		{"stream", `{"choices":[{"delta":{"content":"partial"}}]}`, 11102, 200, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, up := defaultsFixture(t)
+			if tc.frame != "" {
+				up.lines = []string{"data: " + tc.frame}
+			}
+			up.err = &upstream.UpstreamError{StatusCode: 400, Raw: []byte(fmt.Sprintf(`{"code":%d}`, tc.code))}
+			second := &routeProtocolProbe{registryProbe: registryProbe{name: "second", prefix: "second/"}}
+			if err := s.o.runtimes.Register(second); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.o.db.SaveModelRoute(store.ModelRoute{Model: "my-route", Name: "Mine", Enabled: true, Members: []string{"workbuddy/space-bunny", "second/model"}}); err != nil {
+				t.Fatal(err)
+			}
+			call := func() *httptest.ResponseRecorder {
+				w := httptest.NewRecorder()
+				req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(fmt.Sprintf(`{"model":"my-route","stream":%t,"messages":[{"role":"user","content":"hi"}]}`, tc.stream)))
+				req.Header.Set("Authorization", "Bearer fixture-key")
+				req.Header.Set("X-Claude-Code-Session-Id", fmt.Sprintf("fresh-%d", second.calls))
+				s.handleChat(w, req)
+				return w
+			}
+			w := call()
+			if w.Code != tc.status || up.calls != 1 || second.calls != tc.second || tc.second == 0 && !strings.Contains(w.Body.String(), fmt.Sprint(tc.code)) {
+				t.Fatal(w.Code, up.calls, second.calls, w.Body.String())
+			}
+			if tc.frame == "" {
+				w = call()
+				if w.Code != 200 || up.calls != 1 || second.calls != 2 {
+					t.Fatal("cooldown", w.Code, up.calls, second.calls, w.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestWorkBuddyUsageBeforeRejectionStopsAccountRotation(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentType, body string
+		status                  int
+	}{
+		{"http", "application/json", `{"error":{"code":11158,"usage":{"prompt_tokens":9,"completion_tokens":1}}}`, 400},
+		{"sse", "text/event-stream", "data: " + `{"usage":{"prompt_tokens":9,"completion_tokens":1},"error":{"code":11158}}` + "\n\n", 200},
+		{"preamble", "text/event-stream", "data: " + `{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":1}}` + "\n\ndata: {\"code\":11158}\n\n", 200},
+		{"terminal", "text/event-stream", "data: " + `{"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":9,"completion_tokens":1}}` + "\n\ndata: {\"code\":11158}\n\n", 200},
+		{"terminal-output", "text/event-stream", "data: " + `{"choices":[{"delta":{"content":"partial"},"finish_reason":"stop"}]}` + "\n\ndata: {\"code\":11158}\n\n", 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, a := newDNSFailoverOrch(t, &failingUpstream{})
+			mgr := o.wb.Managers[a.UID]
+			o.wb.Managers["alternate"] = mgr
+			o.wb.Pool.AddAccount("alternate", mgr)
+			o.wb.Catalog = models.NewWithCatalogClient(o.wb.Pool, o.db, &http.Client{Transport: catalogTransport{}})
+			o.wb.Catalog.Refresh()
+			calls := 0
+			o.wb.UpstreamClient = upstream.NewClient(&http.Client{Transport: mediaAppTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{Request: req, StatusCode: tc.status, Header: http.Header{"Content-Type": {tc.contentType}}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})})
+			w := httptest.NewRecorder()
+			report, err := o.wb.Serve(t.Context(), provider.ServeRequest{Protocol: provider.ProtocolChat, Writer: w, Headers: http.Header{}, Payload: map[string]any{"model": "test-model", "stream": true, "messages": []any{map[string]any{"role": "user", "content": "hi"}}}})
+			if err != nil || w.Code != 403 || calls != 1 || !report.NoRouteReplay || strings.Contains(w.Body.String(), "partial") {
+				t.Fatal("replay or invalid response", err, report, w.Code, calls, w.Body.String())
+			}
+			rows, err := o.db.UsageRecent(2, "", "", nil, "", false, 0, "")
+			if err != nil || len(rows) != 1 || tc.name != "terminal-output" && (rows[0]["input_tokens"] != int64(9) || rows[0]["output_tokens"] != int64(1)) {
+				t.Fatal("known consumption lost", rows, err)
+			}
+		})
+	}
+}
+
+func TestWorkBuddyModelFaultCannotWidenRouteGrant(t *testing.T) {
+	s, up := defaultsFixture(t)
+	second := &routeProtocolProbe{registryProbe: registryProbe{name: "second", prefix: "second/"}}
+	if err := s.o.runtimes.Register(second); err != nil {
+		t.Fatal(err)
+	}
+	route := store.ModelRoute{Model: "frozen", Name: "Frozen", Enabled: true, Members: []string{"workbuddy/space-bunny"}}
+	id, err := s.o.db.SaveModelRoute(route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.o.db.CreateApp("restricted", s.o.hashKey("restricted-key"), "", "", "", `["frozen"]`, 0); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := s.o.db.ModelRoutes()
+	if err != nil || len(saved) != 1 || saved[0].ID != id {
+		t.Fatal("missing saved route", err)
+	}
+	route = saved[0]
+	route.Members = append(route.Members, "second/model")
+	if _, err = s.o.db.SaveModelRoute(route); err != nil {
+		t.Fatal(err)
+	}
+	up.err = &upstream.UpstreamError{StatusCode: 400, Raw: []byte(`{"code":11158}`)}
+	for range 2 {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"frozen","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer restricted-key")
+		s.handleChat(w, req)
+		if w.Code != 403 || !strings.Contains(w.Body.String(), "11158") || up.calls != 1 || second.calls != 0 {
+			t.Fatal("unexpected grant or wrong refusal", w.Code, up.calls, second.calls, w.Body.String())
+		}
 	}
 }

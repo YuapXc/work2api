@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"maps"
@@ -107,6 +108,8 @@ func (o *Runtime) penalizeAccount(acc *pool.Account, model string, ue *upstream.
 		if ue.StatusCode == 402 || BusinessCode(string(ue.Raw), "14018") {
 			o.queueCreditRecheck(acc, mgr, revision)
 		}
+	case kind == ErrSoftRate && act.Cooldown > 0:
+		o.Pool.OnRateLimit(acc.UID, act.Cooldown)
 	case act.Cooldown > 0:
 		o.Pool.OnFailure(acc.UID, act.Cooldown)
 	}
@@ -322,8 +325,8 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 				copyErr.Raw = []byte(`{"error":{"message":"共享上游暂不可用，请稍后重试","type":"upstream_error"}}`)
 				if IsChannelDenied(ue.StatusCode, string(ue.Raw)) {
 					copyErr.Raw = []byte(`{"code":11128,"error":{"message":"上游未接受本次请求，兼容恢复未成功，请调整请求或稍后重试","type":"channel_rejected","code":11128}}`)
-				} else if ue.StatusCode == 400 && BusinessCode(string(ue.Raw), "11158") {
-					copyErr.Raw = []byte(`{"code":11158,"error":{"message":"当前授权范围内没有可用账号，账号套餐不支持此模型，请切换模型","type":"model_not_allowed","code":11158}}`)
+				} else if rejection := modelRejection(upstream.ParseBusinessFault(ue.Raw).Code); rejection != nil {
+					copyErr.Raw, _ = json.Marshal(rejection.Body)
 				}
 
 				callErr = &copyErr
@@ -333,8 +336,10 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 	if requestdiag.Diagnostic(ctx) == nil {
 		ctx = context.WithValue(ctx, requestdiag.RequestDiagnosticsKey{}, &requestdiag.RequestDiagnostics{})
 	}
-	const maxFailoverAttempts = 5
-	ctx = context.WithValue(ctx, recoveryBudgetKey{}, &recoveryBudget{remaining: maxFailoverAttempts})
+	budget, _ := ctx.Value(recoveryBudgetKey{}).(*recoveryBudget)
+	if budget == nil {
+		ctx, budget = withRecoveryBudget(ctx)
+	}
 	tried := map[string]bool{}
 	compatTries := 0
 	compatUID := ""
@@ -512,6 +517,10 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 		}
 		attemptManager := o.Manager(acc.UID)
 		started, err := o.RunOnce(ctx, acc, attemptBody, sink)
+		if started && err != nil {
+			// Non-streaming callers may still be collecting an incomplete reply.
+			budget.noReplay = true
+		}
 		if d := requestdiag.Diagnostic(ctx); d != nil {
 			d.ErrorKind = DiagnosticErrorKind(ctx, err)
 			free = d.BillingCoefficient != nil && *d.BillingCoefficient == 0
@@ -569,12 +578,12 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 			delete(tried, acc.UID)
 			continue
 		}
-		if started {
+		if budget.noReplay {
 			if upstreamErr {
 				switch ClassifyUpstream(ue.StatusCode, ue.Raw, ue.Header) {
 				case ErrEmptyText, ErrModelState, ErrImageInvalid:
 					return acc, err
-				case ErrModelBlocked, ErrModelDenied, ErrModelProvider, ErrModelRate, ErrModelOffline, ErrHardCredit:
+				case ErrModelBlocked, ErrModelDenied, ErrModelProvider, ErrModelRate, ErrModelOffline, ErrHardCredit, ErrSoftRate:
 					o.penalizeAccount(acc, model, ue, attemptManager, free)
 					return acc, err
 				}
@@ -903,7 +912,7 @@ func (o *Runtime) accountUnavailable(model string, allowed, tried map[string]boo
 	counts := map[string]int{}
 	now := nowSec()
 	earliest := math.Inf(1)
-	eligible := 0
+	eligible, limited := 0, 0
 	for uid, permitted := range allowed {
 		if !permitted {
 			continue
@@ -931,12 +940,25 @@ func (o *Runtime) accountUnavailable(model string, allowed, tried map[string]boo
 			coolUntil := state.CooldownFor(free)
 			entry := o.modelCooldown(uid, model)
 			modelUntil := entry.Until
-			if modelUntil > now && entry.Reason == modelDeniedReason {
-				reason = "model_not_allowed"
-			} else if modelUntil > now {
-				reason = "model_cooldown"
+			if modelUntil > now {
+				switch entry.Reason {
+				case modelDeniedReason:
+					reason = "model_not_allowed"
+				case modelBlockedReason:
+					reason = "model_unavailable"
+				case modelProviderReason:
+					reason = "model_provider_error"
+				default:
+					reason = "model_cooldown"
+					if (entry.Reason == modelRateReason || LimitResetRe.MatchString(entry.Reason)) && (coolUntil <= now || state.RateLimited(now, free)) {
+						limited++
+					}
+				}
 			} else if coolUntil > now {
 				reason = "account_cooldown"
+				if state.RateLimited(now, free) {
+					limited++
+				}
 			}
 			if until := max(modelUntil, coolUntil); until > now {
 				earliest = min(earliest, until)
@@ -945,15 +967,37 @@ func (o *Runtime) accountUnavailable(model string, allowed, tried map[string]boo
 		counts[reason]++
 	}
 	status, kind := 503, "account_unavailable"
-	cooldown := counts["model_cooldown"] + counts["account_cooldown"] + counts["model_not_allowed"]
-	if len(tried) == 0 && cooldown > 0 && cooldown == eligible {
-		status, kind = 429, "rate_limit_error"
-		if counts["model_not_allowed"] == eligible {
-			kind = "model_not_allowed"
+	if len(tried) == 0 && eligible > 0 {
+		var rejection *apiError
+		switch {
+		case counts["model_not_allowed"] == eligible:
+			rejection = modelRejection("11158")
+		case counts["model_unavailable"] == eligible:
+			rejection = modelRejection("11102")
+		case counts["model_provider_error"] == eligible:
+			rejection = modelRejection("11134")
+		case limited == eligible:
+			status, kind = 429, "rate_limit_error"
+		}
+		if rejection != nil {
+			rejection.Body["error"].(map[string]any)["availability"] = counts
+			return rejection
 		}
 	}
 	parts := []string{}
-	for _, item := range [][2]string{{"disabled", "已停用"}, {"authorization_invalid", "授权失效"}, {"quota_exhausted", "额度不可用"}, {"model_not_allowed", "套餐不支持该模型（11158）"}, {"model_cooldown", "模型冷却"}, {"account_cooldown", "账号冷却"}, {"attempted", "本次已尝试"}, {"removed", "账号已移除"}, {"unavailable", "暂不可用"}} {
+	for _, item := range [][2]string{
+		{"disabled", "已停用"},
+		{"authorization_invalid", "授权失效"},
+		{"quota_exhausted", "额度不可用"},
+		{"model_not_allowed", "套餐不支持该模型（11158）"},
+		{"model_unavailable", "模型不可用（11102）"},
+		{"model_provider_error", "模型服务故障（11134）"},
+		{"model_cooldown", "模型冷却"},
+		{"account_cooldown", "账号冷却"},
+		{"attempted", "本次已尝试"},
+		{"removed", "账号已移除"},
+		{"unavailable", "暂不可用"},
+	} {
 		if n := counts[item[0]]; n > 0 {
 			parts = append(parts, item[1]+" "+strconv.Itoa(n))
 		}
