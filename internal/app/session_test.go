@@ -1720,10 +1720,10 @@ func TestFullHistoryRepostSharesOnlySameScopeCompleteSegments(t *testing.T) {
 		t.Fatal("put")
 	}
 	cloned := append(json.RawMessage(nil), original...)
-	if p, _ := c.shareInput("another", []json.RawMessage{cloned}); p != nil {
+	if p, _ := c.testShare("another", []json.RawMessage{cloned}); p != nil {
 		t.Fatal("cross-key sharing")
 	}
-	prior, n := c.shareInput("key", []json.RawMessage{cloned})
+	prior, n := c.testShare("key", []json.RawMessage{cloned})
 	if prior == nil || n != 1 || prior.segments[0].origin != origin {
 		t.Fatal("not shared or source lost")
 	}
@@ -1764,7 +1764,7 @@ func BenchmarkFullHistoryRepostRetention(b *testing.B) {
 					var prior *responseHistoryEntry
 					if share {
 						var n int
-						prior, n = c.shareInput("key", items)
+						prior, n = c.testShare("key", items)
 						items = items[n:]
 					}
 					c.put(responseHistoryKey{"key", fmt.Sprint(turn)}, prior, items)

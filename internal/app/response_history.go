@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
+	"math/bits"
 	"net/http"
 	"os"
 	"sort"
@@ -134,16 +136,20 @@ type responseHistorySegment struct {
 	refs   int
 }
 type responseHistoryEntry struct {
-	key      responseHistoryKey
-	segments []*responseHistorySegment
-	created  time.Time
-	bytes    int64
-	refs     int
-	expiry   *list.Element
+	key         responseHistoryKey
+	asked, mark uint64 // Prefix through the request, then through the reply.
+	itemCount   int
+	segments    []*responseHistorySegment
+	created     time.Time
+	bytes       int64
+	refs        int
+	expiry      *list.Element
 }
 type responseHistoryCache struct {
 	mu          sync.Mutex
 	items       map[responseHistoryKey]*list.Element
+	seed        maphash.Seed
+	prefixes    map[uint64]*responseHistoryEntry
 	order       list.List
 	expirations list.List
 	used        int64
@@ -154,7 +160,10 @@ type responseHistoryCache struct {
 }
 
 func newResponseHistoryCache(limit int64, ttl time.Duration) *responseHistoryCache {
-	return &responseHistoryCache{items: map[responseHistoryKey]*list.Element{}, limit: limit, ttl: ttl, now: time.Now}
+	return &responseHistoryCache{
+		items: map[responseHistoryKey]*list.Element{}, seed: maphash.MakeSeed(),
+		prefixes: map[uint64]*responseHistoryEntry{}, limit: limit, ttl: ttl, now: time.Now,
+	}
 }
 func (c *responseHistoryCache) enabled() bool { return c != nil && c.limit > 0 && c.ttl > 0 }
 
@@ -177,6 +186,9 @@ func (c *responseHistoryCache) drop(element *list.Element) {
 	c.order.Remove(element)
 	c.expirations.Remove(e.expiry)
 	delete(c.items, e.key)
+	if c.prefixes[e.asked] == e {
+		delete(c.prefixes, e.asked)
+	}
 	c.releaseLocked(e)
 }
 func (c *responseHistoryCache) acquire(key responseHistoryKey) *responseHistoryEntry {
@@ -204,27 +216,73 @@ func (c *responseHistoryCache) release(e *responseHistoryEntry) {
 	c.releaseLocked(e)
 }
 
-// Share only complete immutable segments from a few recent turns of this key.
-func (c *responseHistoryCache) shareInput(scope string, items []json.RawMessage) (*responseHistoryEntry, int) {
+// Like Magpie, index the input boundary. A client may reserialize the reply
+// differently. Marks only locate candidates; bytes are verified outside the lock.
+func (c *responseHistoryCache) nextMark(at uint64, raw json.RawMessage) uint64 {
+	hi, lo := bits.Mul64(at^0x9e3779b97f4a7c15, maphash.Bytes(c.seed, raw)^0xd6e8feb86659fd93)
+	return hi ^ lo
+}
+
+func (c *responseHistoryCache) inputMarks(scope string, parent *responseHistoryEntry, items []json.RawMessage) (uint64, []uint64) {
+	if parent != nil {
+		mark := parent.mark
+		for _, item := range items {
+			mark = c.nextMark(mark, item)
+		}
+		return mark, nil
+	}
+	mark := maphash.String(c.seed, scope)
+	marks := make([]uint64, len(items))
+	for i, item := range items {
+		mark = c.nextMark(mark, item)
+		marks[i] = mark
+	}
+	return mark, marks
+}
+
+func (c *responseHistoryCache) shareInput(scope string, items []json.RawMessage, marks []uint64) (*responseHistoryEntry, int) {
+	if len(items) == 0 {
+		return nil, 0
+	}
+	near := make([]*responseHistoryEntry, 0, 5)
 	c.mu.Lock()
-	var near []*responseHistoryEntry
-	for e, seen := c.order.Front(), 0; e != nil && len(near) < 4 && seen < 64; e, seen = e.Next(), seen+1 {
+	now := c.now()
+	for i := len(marks) - 1; i >= 0 && len(c.prefixes) > 0; i-- {
+		// Avoid holding the shared lock across very long unmatched histories.
+		if (len(marks)-i)%512 == 0 {
+			c.mu.Unlock()
+			c.mu.Lock()
+			now = c.now()
+		}
+		if prior := c.prefixes[marks[i]]; prior != nil && prior.key.scope == scope && now.Sub(prior.created) < c.ttl {
+			near = append(near, prior)
+			break
+		}
+	}
+	// Also try recent turns for branches that diverge before the input boundary.
+	for e, seen, recent := c.order.Front(), 0, 0; e != nil && recent < 4 && seen < 64; e, seen = e.Next(), seen+1 {
 		prior := e.Value.(*responseHistoryEntry)
-		if prior.key.scope != scope || c.now().Sub(prior.created) >= c.ttl {
+		if prior.key.scope != scope || now.Sub(prior.created) >= c.ttl {
 			continue
 		}
+		recent++
+		if len(near) == 0 || near[0] != prior {
+			near = append(near, prior)
+		}
+	}
+	for _, prior := range near {
 		prior.refs++
-		near = append(near, prior)
 	}
 	c.mu.Unlock()
-	defer func() {
-		for _, entry := range near {
-			c.release(entry)
-		}
-	}()
+	if len(near) == 0 {
+		return nil, 0
+	}
 	var best []*responseHistorySegment
 	bestCount := 0
 	for _, prior := range near {
+		if prior.itemCount <= bestCount {
+			continue
+		}
 		count, segments := 0, 0
 		for _, segment := range prior.segments {
 			if count+len(segment.items) > len(items) {
@@ -250,36 +308,52 @@ func (c *responseHistoryCache) shareInput(scope string, items []json.RawMessage)
 			break
 		}
 	}
-	if bestCount == 0 {
-		return nil, 0
+	var lease *responseHistoryEntry
+	if bestCount > 0 {
+		lease = &responseHistoryEntry{refs: 1, itemCount: bestCount, mark: marks[bestCount-1], segments: append([]*responseHistorySegment(nil), best...)}
 	}
-	lease := &responseHistoryEntry{refs: 1, segments: append([]*responseHistorySegment(nil), best...)}
 	c.mu.Lock()
-	for _, segment := range lease.segments {
+	for _, segment := range best {
 		segment.refs++
+	}
+	for _, prior := range near {
+		c.releaseLocked(prior)
 	}
 	c.mu.Unlock()
 	return lease, bestCount
 }
 
-func (c *responseHistoryCache) put(key responseHistoryKey, parent *responseHistoryEntry, items []json.RawMessage, origins ...responseHistoryOrigin) bool {
+func (c *responseHistoryCache) putTurn(key responseHistoryKey, parent *responseHistoryEntry, asked uint64, inputs, outputs []json.RawMessage, origin responseHistoryOrigin) bool {
 	if len(key.id) == 0 || len(key.id) > 512 {
 		return false
 	}
-	segment := &responseHistorySegment{items: items, bytes: 128 + int64(cap(items))*24}
-	if len(origins) > 0 {
-		segment.origin = origins[0]
-		segment.bytes += int64(len(segment.origin.Provider)+len(segment.origin.Account)+len(segment.origin.Model)) + 48
+	mark := asked
+	for _, raw := range outputs {
+		mark = c.nextMark(mark, raw)
 	}
-	for _, raw := range items {
-		segment.bytes += int64(cap(raw))
-	}
-	count := 1
+	// Keep input and output independently shareable without changing either JSON encoding.
+	var segments []*responseHistorySegment
+	itemsCount := len(inputs) + len(outputs)
 	if parent != nil {
-		count += len(parent.segments)
+		segments = parent.segments
+		itemsCount += parent.itemCount
 	}
-	meta := int64(512 + len(key.scope) + len(key.id) + count*8)
-	if segment.bytes+meta > c.limit {
+	added := make([]*responseHistorySegment, 0, 2)
+	var size int64
+	for _, items := range [][]json.RawMessage{inputs, outputs} {
+		if len(items) == 0 {
+			continue
+		}
+		segment := &responseHistorySegment{origin: origin, items: items, bytes: 176 + int64(cap(items))*24 + int64(len(origin.Provider)+len(origin.Account)+len(origin.Model))}
+		for _, raw := range items {
+			segment.bytes += int64(cap(raw))
+		}
+		added = append(added, segment)
+		size += segment.bytes
+	}
+	count := len(segments) + len(added)
+	meta := int64(576 + len(key.scope) + len(key.id) + count*8)
+	if size+meta > c.limit {
 		// An oversized continuation must not leave an older entry under the
 		// same response ID. A later request may reuse that ID, and serving the
 		// stale entry would restore unrelated history.
@@ -299,17 +373,15 @@ func (c *responseHistoryCache) put(key responseHistoryKey, parent *responseHisto
 			return false
 		}
 	}
-	for c.used+segment.bytes+meta > c.limit && c.order.Len() > 0 {
+	for c.used+size+meta > c.limit && c.order.Len() > 0 {
 		c.drop(c.order.Back())
 	}
-	if c.used+segment.bytes+meta > c.limit {
+	if c.used+size+meta > c.limit {
 		return false
 	}
-	e := &responseHistoryEntry{key: key, created: c.now(), bytes: meta, refs: 1, segments: make([]*responseHistorySegment, count)}
-	if parent != nil {
-		copy(e.segments, parent.segments)
-	}
-	e.segments[count-1] = segment
+	e := &responseHistoryEntry{key: key, asked: asked, mark: mark, itemCount: itemsCount, created: c.now(), bytes: meta, refs: 1, segments: make([]*responseHistorySegment, count)}
+	copy(e.segments, segments)
+	copy(e.segments[len(segments):], added)
 	for _, s := range e.segments {
 		if s.refs == 0 {
 			c.used += s.bytes
@@ -318,6 +390,7 @@ func (c *responseHistoryCache) put(key responseHistoryKey, parent *responseHisto
 	}
 	c.used += meta
 	c.items[key] = c.order.PushFront(e)
+	c.prefixes[asked] = e
 	e.expiry = c.expirations.PushBack(e)
 	if c.timer == nil {
 		c.timer = time.AfterFunc(c.ttl, c.expire)
@@ -358,8 +431,20 @@ func responseHistoryInput(value any) ([]any, bool) {
 	}
 }
 
-// Estimate before encoding so oversized inputs simply skip caching.
-func responseHistoryFits(value any, remaining *int64, depth int) bool {
+// A JSON byte needs at most six bytes when escaped. For histories well
+// within the cache budget this avoids scanning all text before json.Marshal.
+// Near the limit retain the original per-string estimate.
+func historyStringUpperBound(s string) int64 { return 2 + 6*int64(len(s)) }
+
+func responseHistoryFits(value any, limit int64) bool {
+	remaining := limit
+	if historyFitsEstimate(value, &remaining, 0, historyStringUpperBound) {
+		return true
+	}
+	return remaining < 0 && historyFitsEstimate(value, &limit, 0, responseHistoryStringSize)
+}
+
+func historyFitsEstimate(value any, remaining *int64, depth int, stringSize func(string) int64) bool {
 	if depth > 64 || *remaining < 0 {
 		return false
 	}
@@ -367,19 +452,19 @@ func responseHistoryFits(value any, remaining *int64, depth int) bool {
 	switch v := value.(type) {
 	case map[string]any:
 		for key, child := range v {
-			*remaining -= responseHistoryStringSize(key) + 8
-			if !responseHistoryFits(child, remaining, depth+1) {
+			*remaining -= stringSize(key) + 8
+			if !historyFitsEstimate(child, remaining, depth+1, stringSize) {
 				return false
 			}
 		}
 	case []any:
 		for _, child := range v {
-			if !responseHistoryFits(child, remaining, depth+1) {
+			if !historyFitsEstimate(child, remaining, depth+1, stringSize) {
 				return false
 			}
 		}
 	case string:
-		*remaining -= responseHistoryStringSize(v)
+		*remaining -= stringSize(v)
 	case nil, bool, float64, int, int64, json.Number:
 	default:
 		return false
@@ -407,6 +492,8 @@ func (responseHistoryLimitError) Error() string {
 }
 
 func responseHistoryWithinLimits(value any, maxBytes int64, maxItems, maxDepth int) bool {
+	limit := maxBytes
+	stringSize := historyStringUpperBound
 	var items int
 	var walk func(any, int) bool
 	walk = func(value any, depth int) bool {
@@ -421,7 +508,7 @@ func responseHistoryWithinLimits(value any, maxBytes int64, maxItems, maxDepth i
 			items += 1 + len(v)*2
 			maxBytes -= 2
 			for k, child := range v {
-				maxBytes -= responseHistoryStringSize(k) + 2
+				maxBytes -= stringSize(k) + 2
 				if !walk(child, depth+1) {
 					return false
 				}
@@ -438,7 +525,7 @@ func responseHistoryWithinLimits(value any, maxBytes int64, maxItems, maxDepth i
 				}
 			}
 		case string:
-			maxBytes -= responseHistoryStringSize(v)
+			maxBytes -= stringSize(v)
 		case float64:
 			maxBytes -= int64(len(strconv.FormatFloat(v, 'g', -1, 64)))
 		case json.Number:
@@ -448,6 +535,14 @@ func responseHistoryWithinLimits(value any, maxBytes int64, maxItems, maxDepth i
 		}
 		return maxBytes >= 0 && (maxItems <= 0 || items <= maxItems)
 	}
+	if walk(value, 1) {
+		return true
+	}
+	if maxBytes >= 0 {
+		return false
+	}
+	// Only a byte-budget failure could be due to the conservative estimate.
+	maxBytes, items, stringSize = limit, 0, responseHistoryStringSize
 	return walk(value, 1)
 }
 
@@ -521,13 +616,14 @@ func (s *Server) prepareResponseHistory(w http.ResponseWriter, r *http.Request, 
 				}
 			}
 		}
+		history.restored = make([]responseHistoryOrigin, 0, parent.itemCount)
 		for _, segment := range parent.segments {
 			for range segment.items {
 				history.restored = append(history.restored, segment.origin)
 			}
 		}
 		history.total = len(history.restored) + len(fresh)
-		var restoredItems []any
+		restoredItems := make([]any, 0, history.total)
 		for _, segment := range parent.segments {
 			for _, raw := range segment.items {
 				v, err := decodeResponseItem(raw)
@@ -548,8 +644,7 @@ func (s *Server) prepareResponseHistory(w http.ResponseWriter, r *http.Request, 
 	}
 	release := func() { c.release(parent) }
 	store := payload["store"] != false
-	budget := c.limit
-	if !store || !valid || !responseHistoryFits(fresh, &budget, 0) {
+	if !store || !valid || !responseHistoryFits(fresh, c.limit) {
 		return w, release, nil
 	}
 	inputs := make([]json.RawMessage, len(fresh))
@@ -560,8 +655,9 @@ func (s *Server) prepareResponseHistory(w http.ResponseWriter, r *http.Request, 
 		}
 		inputs[i] = raw
 	}
+	asked, marks := c.inputMarks(scope, parent, inputs)
 	if parent == nil {
-		shared, count := c.shareInput(scope, inputs)
+		shared, count := c.shareInput(scope, inputs, marks)
 		if shared != nil {
 			parent = shared
 			inputs = append([]json.RawMessage(nil), inputs[count:]...)
@@ -581,10 +677,7 @@ func (s *Server) prepareResponseHistory(w http.ResponseWriter, r *http.Request, 
 		if !ok {
 			return false
 		}
-		items := make([]json.RawMessage, len(inputs)+len(result))
-		copy(items, inputs)
-		copy(items[len(inputs):], result)
-		capture.saved = c.put(responseHistoryKey{scope, id}, parent, items, history.origin())
+		capture.saved = c.putTurn(responseHistoryKey{scope, id}, parent, asked, inputs, result, history.origin())
 		capture.savedID = id
 		return true
 	}
