@@ -3,6 +3,7 @@ package tokenusage
 
 import (
 	"encoding/json"
+	"maps"
 	"math"
 )
 
@@ -269,25 +270,34 @@ func Merge(current, incoming map[string]any) map[string]any {
 	return result
 }
 
-// ChatUsage projects a valid alternate cache observation into OpenAI's detail field.
+// ChatUsage returns a copy only when a reported cache count needs normalization.
 func ChatUsage(u map[string]any) map[string]any {
 	read, _ := ValidCache(u)
 	if read == nil {
 		return nil
 	}
-	if current := number(detail(u, "prompt_tokens_details", "cached_tokens")); current != nil && *current == *read {
-		return nil
-	}
-	out := make(map[string]any, len(u)+1)
-	for k, v := range u {
-		out[k] = v
-	}
-	details := map[string]any{}
-	if old, ok := u["prompt_tokens_details"].(map[string]any); ok {
-		for k, v := range old {
-			details[k] = v
+	var out map[string]any
+	for _, key := range []string{"cached_tokens", "cache_read_input_tokens"} {
+		v, ok := u[key]
+		if !ok || v == *read || v == float64(*read) {
+			continue
+		}
+		if n := number(v); n != nil && *n != *read {
+			if out == nil {
+				out = maps.Clone(u)
+			}
+			out[key] = *read
 		}
 	}
+	if current := number(detail(u, "prompt_tokens_details", "cached_tokens")); current != nil && *current == *read {
+		return out
+	}
+	if out == nil {
+		out = maps.Clone(u)
+	}
+	old, _ := u["prompt_tokens_details"].(map[string]any)
+	details := make(map[string]any, len(old)+1)
+	maps.Copy(details, old)
 	details["cached_tokens"] = *read
 	out["prompt_tokens_details"] = details
 	return out

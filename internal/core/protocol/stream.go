@@ -294,17 +294,17 @@ func TranscodeStreamWithRewrite(ctx context.Context, w http.ResponseWriter, read
 	emitter := newBridgeStreamEmitter(w, w, to, model)
 	var translatedBytes int64
 	termination := streamOpen
-	readErr := readSSEWithHeartbeat(reader, func() error {
+	batch := &sseBatch{src: streamwatch.SSEReader(reader), flush: emitter.flush}
+	emitter.flush = batch.mark
+	readErr := readSSEWithHeartbeat(batch, func() error {
 		if !emitter.started || emitter.done {
 			return nil
 		}
 		if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 			return downstreamStreamError{err}
 		}
-		if err := emitter.flush(); err != nil {
-			return downstreamStreamError{err}
-		}
-		return nil
+		batch.pending = true
+		return batch.settle()
 	}, func(eventName, data string) error {
 		translatedBytes += int64(len(data))
 		if translatedBytes > streamwatch.MaxTranslatedStream {
@@ -355,6 +355,10 @@ func TranscodeStreamWithRewrite(ctx context.Context, w http.ResponseWriter, read
 		}
 		return nil
 	})
+	emitter.flush = batch.flush
+	if err := batch.settle(); err != nil {
+		return emitter.usage, emitter.usageReported, err
+	}
 	if readErr != nil {
 		if errors.Is(readErr, errStreamNormalTermination) {
 			return emitter.usage, emitter.usageReported, nil
@@ -427,27 +431,34 @@ func ClientCanceled(ctx context.Context, streamErr error) bool {
 	return ctx != nil && ctx.Err() != nil
 }
 
-// sseFlushWriter preserves an upstream SSE byte stream while making each
-// successful write visible to the client immediately. io.Copy is free to
-// choose large writes, so flushing in Write is the only reliable place to
-// keep same-protocol streams live.
-type sseFlushWriter struct {
-	writer io.Writer
-	flush  func() error
+// Flush completed events before waiting for more bytes, without a timer.
+type sseBatch struct {
+	src     io.Reader
+	flush   func() error
+	pending bool
 }
 
-func (writer *sseFlushWriter) Write(data []byte) (int, error) {
-	n, err := writer.writer.Write(data)
-	if err == nil && n != len(data) {
-		err = io.ErrShortWrite
+func (b *sseBatch) mark() error {
+	b.pending = true
+	return nil
+}
+
+func (b *sseBatch) settle() error {
+	if !b.pending {
+		return nil
 	}
-	if err == nil && n > 0 {
-		err = writer.flush()
+	b.pending = false
+	if err := b.flush(); err != nil {
+		return downstreamStreamError{err}
 	}
-	if err != nil {
-		return n, downstreamStreamError{err}
+	return nil
+}
+
+func (b *sseBatch) Read(p []byte) (int, error) {
+	if err := b.settle(); err != nil {
+		return 0, err
 	}
-	return n, nil
+	return b.src.Read(p)
 }
 
 func forwardSSEWithUsage(w http.ResponseWriter, reader io.Reader, protocol Protocol, model string) (Usage, bool, error) {
@@ -474,7 +485,7 @@ func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 	observer.parser.generationCtx = ctx
 	buffer, release := streamwatch.BorrowLineBuffer()
 	defer release()
-	writer := &sseFlushWriter{writer: w, flush: http.NewResponseController(w).Flush}
+	batch := &sseBatch{src: streamwatch.SSEReader(reader), flush: http.NewResponseController(w).Flush}
 	var copyErr error
 	var encoded []byte
 	var rewriteErr error
@@ -489,10 +500,14 @@ func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 		}
 	}
 	observer.onFrame = func(frame []byte) error {
+		if protocol == Chat && observer.parseErr != nil {
+			return observer.parseErr
+		}
 		if rewriteErr != nil {
 			return downstreamStreamError{rewriteErr}
 		}
 		if observer.empty && protocol == Chat {
+			batch.pending = false
 			emitter := newBridgeStreamEmitter(w, w, protocol, model)
 			return emitter.Emit(bridgeStreamEvent{Kind: "error", Error: "upstream returned an empty Chat stream without finish_reason", ErrorType: "empty_response"})
 		}
@@ -503,8 +518,14 @@ func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 		if observer.loop {
 			return nil
 		}
-		_, err := writer.Write(frame)
-		return err
+		n, err := w.Write(frame)
+		if err == nil && n != len(frame) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			return downstreamStreamError{err}
+		}
+		return batch.mark()
 	}
 	if safeErrors {
 		forward := observer.onFrame
@@ -513,18 +534,15 @@ func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 				return observer.parseErr
 			}
 			if observer.error || bytes.HasPrefix(bytes.TrimSpace(frame), []byte("{")) {
+				batch.pending = false
 				emitter := newBridgeStreamEmitter(w, w, protocol, model)
 				return emitter.Emit(bridgeStreamEvent{Kind: "error", Error: "upstream stream failed", ErrorType: "upstream_error"})
 			}
-			if forward != nil {
-				return forward(frame)
-			}
-			_, err := writer.Write(frame)
-			return err
+			return forward(frame)
 		}
 	}
 	for {
-		n, readErr := reader.Read(buffer)
+		n, readErr := batch.Read(buffer)
 		if n > 0 {
 			if ctx.Err() != nil {
 				copyErr = ctx.Err()
@@ -551,6 +569,9 @@ func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 			copyErr = ctx.Err()
 			break
 		}
+	}
+	if err := batch.settle(); err != nil {
+		return observer.Finish(), observer.Reported(), err
 	}
 	usage := observer.Finish()
 	if observer.loop && copyErr == nil {

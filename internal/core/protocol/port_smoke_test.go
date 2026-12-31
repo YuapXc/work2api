@@ -1911,6 +1911,22 @@ func TestToolIndexesStartAtZeroPerChoice(t *testing.T) {
 	}
 }
 
+func TestChatUsageRepairsOnlyReportedAliases(t *testing.T) {
+	u := map[string]any{"prompt_tokens": 8192, "completion_tokens": 10, "cached_tokens": 0, "prompt_tokens_details": map[string]any{"cached_tokens": 4096}}
+	out := tokenusage.ChatUsage(u)
+	if out["cached_tokens"] != 4096 || u["cached_tokens"] != 0 || tokenusage.ChatUsage(out) != nil {
+		t.Fatal(out, u)
+	}
+	if _, ok := out["cache_read_input_tokens"]; ok {
+		t.Fatal("invented alias")
+	}
+	u["cache_read_input_tokens"] = 0
+	out = tokenusage.ChatUsage(u)
+	if out["cached_tokens"] != 4096 || out["cache_read_input_tokens"] != 4096 {
+		t.Fatal(out)
+	}
+}
+
 func TestAlternateCacheFieldsRoundTripWithoutInventedUsage(t *testing.T) {
 	for _, field := range []string{"cached_tokens", "num_cached_tokens"} {
 		u := map[string]any{"prompt_tokens": float64(20), "completion_tokens": float64(2), field: float64(12), "prompt_tokens_details": map[string]any{"cached_tokens": float64(0), "vendor_detail": "keep"}}
@@ -2768,6 +2784,80 @@ func TestAnthropicFinalUsageReplacesStartEstimate(t *testing.T) {
 		u, known, err := TranscodeStreamWithRewrite(t.Context(), w, strings.NewReader(start+text+finish), Anthropic, dest, "m", nil)
 		if err != nil || !known || u.Input != 198996 || u.Cached != 198996 || u.Output != 2 {
 			t.Fatal(dest, err, u)
+		}
+	}
+}
+
+func TestSSEBoundaryRecoveryAndTruncation(t *testing.T) {
+	const part = `data: {"choices":[{"delta":{"content":"hel`
+	const rest = `lo: keepalive"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"
+	for _, translated := range []bool{false, true} {
+		for _, tc := range []struct {
+			beat, tail string
+			cut        bool
+		}{
+			{": keepalive\n", rest, false},
+			{": keepalive\n\n", rest, false},
+			{": keepalive\r\n\r\n: keepalive\n\n", rest, false},
+			{": keepalive\n\n", "", true},
+			{"", "", true},
+			{": unrecognized\n\n", rest, true},
+		} {
+			src := io.MultiReader(strings.NewReader(part), strings.NewReader(tc.beat), strings.NewReader(tc.tail))
+			w := httptest.NewRecorder()
+			var err error
+			if translated {
+				_, _, err = TranscodeStream(t.Context(), w, src, Chat, Responses, "m")
+			} else {
+				_, _, err = ForwardStream(t.Context(), w, src, Chat, "m")
+			}
+			out := w.Body.String()
+			if tc.cut {
+				if err == nil || strings.Contains(out, "response.completed") || strings.Contains(out, part) || !strings.Contains(out, "error") {
+					t.Fatal(translated, tc, err, out)
+				}
+			} else if err != nil || !strings.Contains(out, "hello: keepalive") || !translated && out != part+rest {
+				t.Fatal(translated, tc, err, out)
+			}
+		}
+	}
+}
+
+func TestSSEInterruptedAtEventEnd(t *testing.T) {
+	const msg = `data: {"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}`
+	src := io.MultiReader(strings.NewReader(msg), strings.NewReader(": keepalive\n\n\n"), strings.NewReader("data: [DONE]\n\n"))
+	raw, err := CollapseStream(src, Chat, "m")
+	if err != nil || !bytes.Contains(raw, []byte(`"content":"hello"`)) {
+		t.Fatal(err, string(raw))
+	}
+}
+
+type checkedSSERead struct {
+	r     io.Reader
+	check func()
+}
+
+func (c checkedSSERead) Read(p []byte) (int, error) { c.check(); return c.r.Read(p) }
+
+func TestSSEFlushBeforeReadAndAtTerminal(t *testing.T) {
+	const text = `data: {"choices":[{"delta":{"content":"hi"}}]}` + "\n\n"
+	const end = `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"
+	for _, translated := range []bool{false, true} {
+		w := &streamFlushFailure{ResponseRecorder: httptest.NewRecorder()}
+		last := &terminalOnlyReader{wire: end}
+		src := io.MultiReader(strings.NewReader(strings.Repeat(text, 8)), checkedSSERead{last, func() {
+			if w.flushes != 1 || strings.Count(w.Body.String(), `"hi"`) != 8 {
+				t.Fatal("before next read", translated, w.flushes, w.Body.String())
+			}
+		}})
+		var err error
+		if translated {
+			_, _, err = TranscodeStream(t.Context(), w, src, Chat, Responses, "m")
+		} else {
+			_, _, err = ForwardStream(t.Context(), w, src, Chat, "m")
+		}
+		if err != nil || w.flushes != 2 || last.reads != 1 {
+			t.Fatal(translated, err, w.flushes, last.reads)
 		}
 	}
 }

@@ -10,12 +10,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"work2api/internal/jsonutil"
 	"work2api/internal/trae/auth"
@@ -39,7 +39,7 @@ func taskDevice(a *auth.Auth) (string, string) {
 	return d, m
 }
 
-func taskVariables(device, model, prompt, system string, now time.Time) (string, error) {
+func taskVariables(device, model, prompt, rawInput, system string, now time.Time) (string, error) {
 	var instruction any
 	if system != "" {
 		instruction = system
@@ -62,7 +62,7 @@ func taskVariables(device, model, prompt, system string, now time.Time) (string,
 		"is_command": false, "identifier": "", "is_inline_chat": false, "badge_clickable": true, "workspace_path": "", "file_path": nil,
 		"is_workspace_folder_changed": false, "is_worktree": false, "home_dir": "", "unique_user_id": device,
 		"workspace_id": "", "user_data_dir": "", "skills_dir": nil, "vm_session_base_dir": nil, "work_dir": nil, "upload_dir": nil,
-		"design_libraries_dir": nil, "enable_terminal_tool": nil, "enable_plan_mode": nil, "language": "", "raw_input": prompt,
+		"design_libraries_dir": nil, "enable_terminal_tool": nil, "enable_plan_mode": nil, "language": "", "raw_input": rawInput,
 		"input": prompt, "doc_type": "", "sandbox_mode_enabled": "true", "sandbox_filesystem_config": "", "sandbox_network_config": nil,
 		"ralph_loop_context": nil, "is_scheduled_task": nil,
 	})
@@ -71,36 +71,60 @@ func taskVariables(device, model, prompt, system string, now time.Time) (string,
 
 const taskInputLimit = 256 << 10
 
-var errTaskInputLimit = errors.New("Trae task user_input exceeds 256 KiB")
+// Match the plugin's last 1000 UTF-16 units without splitting a character.
+func taskSuffix(prompt string) string {
+	i := len(prompt)
+	for budget := 1000; i > 0 && budget > 0; budget-- {
+		r, size := utf8.DecodeLastRuneInString(prompt[:i])
+		if r > 0xffff {
+			if budget == 1 {
+				break
+			}
+			budget--
+		}
+		i -= size
+	}
+	return prompt[i:]
+}
+
+func taskInputFields(prompt string) (string, string, any, error) {
+	rawInput := prompt
+	if len(prompt) > taskInputLimit/2 {
+		rawInput = taskSuffix(prompt)
+	}
+	for {
+		queryBytes, err := jsonutil.MarshalWire([]any{map[string]any{"type": "text", "data": map[string]string{"content": rawInput}}})
+		if err != nil {
+			return "", "", nil, err
+		}
+		query := string(queryBytes)
+		input := map[string]any{"id": randomID()[:24], "messages": []any{map[string]string{"type": "text", "text_content": rawInput}}, "query": query}
+		if 3*len(queryBytes)+256 <= taskInputLimit {
+			return rawInput, query, input, nil
+		}
+		raw, err := jsonutil.MarshalWire(input)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if len(raw) <= taskInputLimit {
+			return rawInput, query, json.RawMessage(raw), nil
+		}
+		rawInput = taskSuffix(prompt)
+	}
+}
 
 func taskRequest(a *auth.Auth, model, conv, effort, prompt, system string, tools taskTools) (*http.Request, error) {
 	if system != "" {
 		prompt = system + "\n\n" + prompt
 	}
-	if len(prompt) > taskInputLimit/2 {
-		return nil, errTaskInputLimit
-	}
-	queryBytes, err := jsonutil.MarshalWire([]any{map[string]any{"type": "text", "data": map[string]string{"content": prompt}}})
+	rawInput, query, input, err := taskInputFields(prompt)
 	if err != nil {
 		return nil, err
-	}
-	query := string(queryBytes)
-	var input any = map[string]any{"id": randomID()[:24], "messages": []any{map[string]string{"type": "text", "text_content": prompt}}, "query": query}
-	// The serialized query already includes one escaped prompt; nesting adds at most one escape per byte.
-	if 3*len(queryBytes)+256 > taskInputLimit {
-		raw, err := jsonutil.MarshalWire(input)
-		if err != nil {
-			return nil, err
-		}
-		if len(raw) > taskInputLimit {
-			return nil, errTaskInputLimit
-		}
-		input = json.RawMessage(raw)
 	}
 	device, _ := taskDevice(a)
 	now := time.Now()
 	token := a.JWT()
-	variables, err := taskVariables(device, model, prompt, system, now)
+	variables, err := taskVariables(device, model, prompt, rawInput, system, now)
 	if err != nil {
 		return nil, err
 	}

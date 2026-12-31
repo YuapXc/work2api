@@ -151,7 +151,7 @@ func (r *Runtime) openDirect(ctx context.Context, config *upstream.DirectConfig,
 		closeBody()
 		return nil, status, errors.New("Trae 专用端点响应类型不支持")
 	}
-	buffered := bufio.NewReader(reader)
+	buffered := bufio.NewReader(streamwatch.SSEReader(reader))
 	prefix, err := protocol.ReadStreamHead(buffered, protocol.Chat)
 	if err != nil {
 		closeBody()

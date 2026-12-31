@@ -462,7 +462,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 					return out, err, true
 				}
 			}
-			if task.oversize && !task.preferred {
+			if task.longRefused && !task.preferred {
 				return report, rejectionError(upstream.ErrContextWindow, 400, 0), true
 			}
 			if (!task.preferred || task.channelRejected) && task.refusal != nil {

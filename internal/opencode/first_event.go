@@ -353,7 +353,7 @@ func readInferenceAttempt(client *http.Client, req *http.Request, from protocol.
 		return resp, err
 	}
 	watch := streamwatch.NewWatch(resp.Body, req.Context(), 0, 0)
-	reader := bufio.NewReader(watch.Reader(resp.Body))
+	reader := bufio.NewReader(streamwatch.SSEReader(watch.Reader(resp.Body)))
 	if req.Context().Value(clientStreamKey{}) != true && startsJSONObject(reader) {
 		watch.Close()
 		resp.Header.Set("Content-Type", "application/json")
@@ -391,7 +391,7 @@ func readInferenceAttempt(client *http.Client, req *http.Request, from protocol.
 		}
 		return nil, err
 	}
-	resp.Body = &streamPrefixBody{Reader: io.MultiReader(bytes.NewReader(prefix), reader), body: resp.Body}
+	resp.Body = &streamPrefixBody{prefix: prefix, Reader: reader, body: resp.Body}
 	return resp, nil
 }
 
@@ -413,8 +413,21 @@ func startsJSONObject(reader *bufio.Reader) bool {
 }
 
 type streamPrefixBody struct {
+	prefix []byte
 	io.Reader
 	body io.ReadCloser
+}
+
+func (b *streamPrefixBody) Read(p []byte) (int, error) {
+	if len(b.prefix) == 0 {
+		return b.Reader.Read(p)
+	}
+	n := copy(p, b.prefix)
+	b.prefix = b.prefix[n:]
+	if len(b.prefix) == 0 {
+		b.prefix = nil
+	}
+	return n, nil
 }
 
 func (b *streamPrefixBody) Close() error { return b.body.Close() }

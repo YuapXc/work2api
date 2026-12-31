@@ -77,7 +77,7 @@ func collapseStream(ctx context.Context, reader io.Reader, protocol, target Prot
 	}
 	terminated := false
 	streamErr := error(nil)
-	readErr := readSSE(streamwatch.BufferedReader(ctx, reader, 0), func(eventName, data string) error {
+	readErr := readSSE(streamwatch.SSEReader(streamwatch.BufferedReader(ctx, reader, 0)), func(eventName, data string) error {
 		events, err := parser.Parse(eventName, data)
 		if err != nil || max(len(outputSlots.slots), len(outputSlots.indexes), outputSlots.partCount) > streamwatch.MaxReplyItems {
 			for _, event := range events {

@@ -305,7 +305,7 @@ func (c *Client) handleJSONResponse(resp *http.Response, yield LineFunc, body *P
 func streamSSE(resp *http.Response, yield LineFunc, body *PreparedStreamBody) error {
 	watch := streamwatch.NewWatch(resp.Body, resp.Request.Context(), 0, 0)
 	defer watch.Close()
-	scanner := bufio.NewScanner(watch.Reader(resp.Body))
+	scanner := bufio.NewScanner(streamwatch.SSEReader(watch.Reader(resp.Body)))
 	scanner.Split(scanEventLine)
 	scanner.Buffer(make([]byte, 0, 64*1024), streamwatch.DefaultMaxLineBytes)
 	state := completionState{}

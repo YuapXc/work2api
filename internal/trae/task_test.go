@@ -191,41 +191,102 @@ func TestTaskInputLimit(t *testing.T) {
 		{strings.Repeat("\"", 45000), true},
 		{strings.Repeat("中", 40000), false},
 	} {
-		_, err := taskRequest(a, "m", conversationID(""), "", tc.prompt, "", nil)
-		if (err == errTaskInputLimit) != tc.over || err != nil && !tc.over {
-			t.Fatal(len(tc.prompt), err)
+		raw, query, input, err := taskInputFields(tc.prompt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := tc.prompt
+		if tc.over {
+			want = strings.Repeat(tc.prompt[:1], 1000)
+		}
+		wire, err := json.Marshal(input)
+		if err != nil || len(wire) > taskInputLimit || raw != want {
+			t.Fatal(len(wire), len(raw), err)
+		}
+		var doc struct {
+			Query    string
+			Messages []struct {
+				Text string `json:"text_content"`
+			}
+		}
+		var q []struct{ Data struct{ Content string } }
+		if json.Unmarshal(wire, &doc) != nil || doc.Query != query || len(doc.Messages) != 1 || doc.Messages[0].Text != want || json.Unmarshal([]byte(query), &q) != nil || len(q) != 1 || q[0].Data.Content != want {
+			t.Fatal("inconsistent task preview")
 		}
 	}
-	for _, mode := range []string{"preferred", "fallback", "sse", "success"} {
+	tail := strings.Repeat("中", 999)
+	prompt := "HEAD" + strings.Repeat("a", 150000) + "😀" + tail
+	raw, _, _, err := taskInputFields(prompt)
+	if err != nil || raw != tail {
+		t.Fatal("split surrogate pair")
+	}
+	variables, err := taskVariables("123", "m", prompt, raw, "", time.Now())
+	if err != nil || taskObject(variables)["input"] != prompt || taskObject(variables)["raw_input"] != tail {
+		t.Fatal("lost full prompt")
+	}
+	if taskBeyondObservedLength(strings.Repeat("😀", 300000), "") || !taskBeyondObservedLength(strings.Repeat("中", 600001), "") {
+		t.Fatal("UTF-16 threshold")
+	}
+	for _, mode := range []string{"preferred", "fallback", "sse", "success", "short", "channel", "chat-ok"} {
 		t.Run(mode, func(t *testing.T) {
 			var n atomic.Int32
 			r := fixtureRuntime(t, func(w http.ResponseWriter, req *http.Request) {
-				if req.URL.Path != upstream.EpChat {
-					t.Error("oversize task sent")
-				}
 				n.Add(1)
-				switch mode {
-				case "success":
-					io.WriteString(w, "event: output\ndata: {\"response\":\"OK\"}\n\nevent: done\ndata: {}\n\n")
-				case "sse":
-					io.WriteString(w, "event: error\ndata: {\"code\":4011}\n\n")
-				default:
-					w.WriteHeader(429)
-					io.WriteString(w, `{"code":4011}`)
+				chat := req.URL.Path == upstream.EpChat
+				if !chat && mode == "success" {
+					io.WriteString(w, "event: output\ndata: {\"response\":\"OK\"}\n\nevent: turn_completion\ndata: {}\n\n")
+					return
 				}
+				if chat && mode == "chat-ok" {
+					io.WriteString(w, "event: output\ndata: {\"response\":\"OK\"}\n\nevent: done\ndata: {}\n\n")
+					return
+				}
+				if mode == "sse" {
+					io.WriteString(w, "event: error\ndata: {\"code\":4011}\n\n")
+					return
+				}
+				if mode == "channel" && !chat {
+					w.WriteHeader(403)
+					io.WriteString(w, `{"code":4011,"message":"access_rejected [U002]"}`)
+					return
+				}
+				w.WriteHeader(429)
+				io.WriteString(w, `{"code":4011}`)
 			})
 			account := taskAccount(a, "qwen4-max")
 			r.accounts[accountID(a.UID)] = account
-			if mode != "fallback" {
+			if mode != "fallback" && mode != "success" {
 				account.task = taskRoute{a, time.Now().Add(time.Hour)}
 			}
 			before := account.task
 			req := taskInput("qwen4-max", false)
-			req.Payload["messages"] = []any{map[string]any{"role": "user", "content": strings.Repeat("a", 131072)}}
-			_, err := r.Serve(t.Context(), req)
+			size := 600001
+			if mode == "short" || mode == "success" {
+				size = 131072
+			}
+			req.Payload["messages"] = []any{map[string]any{"role": "user", "content": strings.Repeat("a", size)}}
+			report, err := r.Serve(t.Context(), req)
 			var api *provider.APIError
-			if n.Load() != 1 || account.task != before || (mode == "success" && err != nil) || (mode != "success" && (!errors.As(err, &api) || api.Status != 400)) {
+			want := int32(2)
+			if mode == "channel" {
+				want = 1
+			}
+			if n.Load() != want {
 				t.Fatal(n.Load(), err)
+			}
+			switch mode {
+			case "success", "chat-ok":
+				if err != nil || mode == "success" && report.UpstreamRoute != "agent_task" {
+					t.Fatal(err, report.UpstreamRoute)
+				}
+			case "short", "channel":
+				if !errors.As(err, &api) || api.Status != 429 || (mode == "channel") != (asBillingMap(api.Body["error"])["type"] == "channel_rejected") {
+					t.Fatal(err)
+				}
+			default:
+				if account.task != before || !account.Cooldown.IsZero() || !errors.As(err, &api) || api.Status != 400 || asBillingMap(api.Body["error"])["type"] != "context_length_exceeded" {
+					t.Fatal(err, account.Cooldown)
+				}
 			}
 		})
 	}
@@ -247,9 +308,6 @@ func BenchmarkTaskRequestLong(b *testing.B) {
 				for i := 0; i < b.N; i++ {
 					prompt, sys, tools := taskPrompt(body)
 					req, err := taskRequest(a, "m", conversationID(""), "", prompt, sys, tools)
-					if err == errTaskInputLimit && n >= taskInputLimit {
-						continue
-					}
 					if err != nil {
 						b.Fatal(err)
 					}

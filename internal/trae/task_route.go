@@ -24,7 +24,8 @@ type taskRoute struct {
 type taskAttempt struct {
 	before          taskRoute
 	attempted       bool
-	oversize        bool
+	rateRefused     bool
+	longRefused     bool
 	preferred       bool
 	refusal         error
 	channelRejected bool
@@ -71,7 +72,10 @@ func (t *taskAttempt) reject(status int, code int64, kind upstream.ErrKind) {
 		return
 	}
 	switch code {
-	case 0, 200, 401, 1001, 4011, 429, 1005, 4008:
+	case 4011:
+		t.rateRefused = kind == upstream.ErrSoftRate && status < 500
+		return
+	case 0, 200, 401, 1001, 429, 1005, 4008:
 		return
 	}
 	if status >= 500 || status == 401 || status == 429 || status == 402 || kind == upstream.ErrSessionDead || kind == upstream.ErrSoftRate || kind == upstream.ErrServer {
@@ -125,6 +129,30 @@ func (t *taskAttempt) open(ctx context.Context, r *Runtime, request *http.Reques
 	resp.Body.Close()
 }
 
+// Only infer overflow after both routes refused the same unusually long input.
+func taskBeyondObservedLength(prompt, system string) bool {
+	const observed = 600_000
+	if len(prompt)+len(system)+2 <= observed {
+		return false
+	}
+	n := 0
+	if system != "" {
+		n = 2
+	}
+	for _, text := range []string{prompt, system} {
+		for _, r := range text {
+			n++
+			if r > 0xffff {
+				n++
+			}
+			if n > observed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (t *taskAttempt) try(ctx context.Context, r *Runtime, ref provider.AccountRef, a *accountState, identity *auth.Auth, info upstream.ModelInfo, model, conv string, body map[string]any, attempt *int) error {
 	if t.attempted || !t.preferred && *attempt >= 2 {
 		return nil
@@ -139,10 +167,6 @@ func (t *taskAttempt) try(ctx context.Context, r *Runtime, ref provider.AccountR
 	}
 	effort, _ := info.NativeEffort(protocol.ExplicitReasoningEffort(body))
 	req, err := taskRequest(identity, info.ID, conv, effort, prompt, system, tools)
-	if err == errTaskInputLimit {
-		t.oversize = true
-		return nil
-	}
 	if err != nil {
 		return err
 	}
@@ -179,8 +203,9 @@ func (t *taskAttempt) try(ctx context.Context, r *Runtime, ref provider.AccountR
 		r.coolRejection(ref.LocalID, model, identity, upstream.ErrChannelRejected, 0)
 		return nil
 	}
+	t.longRefused = t.rateRefused && taskBeyondObservedLength(prompt, system)
 	r.mu.Lock()
-	if t.preferred && t.stream == nil && t.refusal == nil && r.accounts[ref.LocalID] == a && a.Identities[identity.Variant] == identity && a.task == t.before {
+	if t.preferred && t.stream == nil && t.refusal == nil && !t.longRefused && r.accounts[ref.LocalID] == a && a.Identities[identity.Variant] == identity && a.task == t.before {
 		a.task = taskRoute{}
 	}
 	r.mu.Unlock()
