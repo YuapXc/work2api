@@ -63,6 +63,6 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 
 视频提交成功后返回 `202` 和任务 ID。请用同一 Key 查询进度，直至状态变为 `completed` 或 `failed`。上传参考素材只会获得临时链接，仍需单独提交生成请求。
 
-语音合成仅支持 WAV（16 kHz）和原始 PCM（24 kHz），使用固定声音。需要纯文本转写时设置 `response_format=text`。国内 `workbuddy/wb-asr` 还支持上传视频或传入 `audio_url`；设置 `async=true` 后通过任务 ID 查询结果。
+语音合成仅支持 WAV（16 kHz）和原始 PCM（24 kHz），使用固定声音。需要纯文本转写时设置 `response_format=text`。国际版 `workbuddy-transcribe` 仅接受 WAV（PCM 或 32 位浮点，采样率至少 4 kHz），单段最长 2 小时，仍受网关上传大小限制。国内 `workbuddy/wb-asr` 还支持上传视频或传入 `audio_url`；设置 `async=true` 后通过任务 ID 查询结果。
 
 媒体请求超时后，先检查任务记录或响应头 `X-Media-Task-Id`，避免重复扣费。产物链接可能过期，请及时下载。

@@ -108,6 +108,26 @@ func spokenParts(text string) []string {
 	return parts
 }
 func (o *Runtime) audioRequest(ctx context.Context, req provider.MediaRequest, mgr *credentials.Manager, path, kind string, body []byte) (*http.Response, error) {
+	return o.authorizedAudio(ctx, req, mgr, func(client *http.Client, h http.Header) (*http.Response, error) {
+		r, err := http.NewRequestWithContext(ctx, http.MethodPost, mgr.Endpoint()+path, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		r.Header = h
+		r.Header.Set("Content-Type", kind)
+		r.Header.Set("User-Agent", "node")
+		r.Header.Set("Accept", "*/*")
+		r.Header.Set("Accept-Language", "*")
+		r.Header.Set("Sec-Fetch-Mode", "cors")
+		resp, err := client.Do(r)
+		if resp != nil && resp.Request == nil {
+			resp.Request = r
+		}
+		return resp, err
+	})
+}
+
+func (o *Runtime) authorizedAudio(ctx context.Context, req provider.MediaRequest, mgr *credentials.Manager, send func(*http.Client, http.Header) (*http.Response, error)) (*http.Response, error) {
 	current := func() bool {
 		return mgr != nil && o.Manager(req.AccountID) == mgr && o.Pool.EnabledForCredential(req.AccountID, mgr) && !mgr.AuthorizationInvalid()
 	}
@@ -126,35 +146,24 @@ func (o *Runtime) audioRequest(ctx context.Context, req provider.MediaRequest, m
 			}
 			return nil, errBody(401, "账号授权不可用，请重新授权", "auth_error")
 		}
-		r, err := http.NewRequestWithContext(ctx, http.MethodPost, mgr.Endpoint()+path, bytes.NewReader(body))
-		if err != nil {
-			return nil, err
-		}
+		h := make(http.Header)
 		for _, k := range []string{"Authorization", "X-API-Key", "X-User-Id", "X-Enterprise-Id", "X-Tenant-Id", "X-Domain"} {
 			if v := headers[k]; v != "" {
-				r.Header.Set(k, v)
+				h.Set(k, v)
 			}
 		}
-		r.Header.Set("Content-Type", kind)
-		r.Header.Set("User-Agent", "node")
-		r.Header.Set("Accept", "*/*")
-		r.Header.Set("Accept-Language", "*")
-		r.Header.Set("Sec-Fetch-Mode", "cors")
 		if err := provider.CheckDispatch(ctx, provider.AccountRef{Provider: o.Name(), LocalID: req.AccountID}, req.Model); err != nil {
 			return nil, err
 		}
 		if !current() {
 			return nil, errBody(403, "账号已停用或授权已变更", "account_unavailable")
 		}
-		resp, err := client.Do(r)
+		resp, err := send(client, h)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			return nil, errBody(502, "语音请求未确认完成，请勿自动重复提交", "media_outcome_unknown")
-		}
-		if resp.Request == nil {
-			resp.Request = r
 		}
 		if resp.StatusCode == 401 && strings.Contains(strings.ToLower(resp.Header.Get("WWW-Authenticate")), "invalid_token") && attempt == 0 {
 			resp.Body.Close()
@@ -178,7 +187,7 @@ func (o *Runtime) audioRequest(ctx context.Context, req provider.MediaRequest, m
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			raw, _ := streamwatch.ReadBody(ctx, resp.Body, 1<<20)
 			resp.Body.Close()
-			return nil, speechFailure(resp.StatusCode, raw, "上游语音接口拒绝请求", r.Header)
+			return nil, speechFailure(resp.StatusCode, raw, "上游语音接口拒绝请求", h)
 		}
 		mgr.ObserveAccess(headers["Authorization"], false)
 		return resp, nil
@@ -344,6 +353,13 @@ func (o *Runtime) CallAudio(ctx context.Context, req provider.MediaRequest) (pro
 	if _, _, err := mime.ParseMediaType(kind); err != nil {
 		return provider.AudioResponse{}, errBody(400, "文件MIME类型无效", "invalid_request_error")
 	}
+	if mgr != nil && mgr.Profile() == "intl-work" {
+		text, err := o.liveTranscription(ctx, req, mgr, data, limit)
+		if err != nil {
+			return provider.AudioResponse{}, err
+		}
+		return transcriptionResponse(req, text), nil
+	}
 	var body bytes.Buffer
 	form := multipart.NewWriter(&body)
 	header := textproto.MIMEHeader{}
@@ -376,11 +392,15 @@ func (o *Runtime) CallAudio(ctx context.Context, req provider.MediaRequest) (pro
 		return provider.AudioResponse{}, speechFailure(502, raw, "上游语音识别失败", resp.Request.Header)
 	}
 	text, _ := result["text"].(string)
+	return transcriptionResponse(req, text), nil
+}
+
+func transcriptionResponse(req provider.MediaRequest, text string) provider.AudioResponse {
 	if req.Payload["response_format"] == "text" {
-		return provider.AudioResponse{Data: []byte(text), ContentType: "text/plain; charset=utf-8"}, nil
+		return provider.AudioResponse{Data: []byte(text), ContentType: "text/plain; charset=utf-8"}
 	}
 	output, _ := json.Marshal(map[string]string{"text": text})
-	return provider.AudioResponse{Data: output, ContentType: "application/json"}, nil
+	return provider.AudioResponse{Data: output, ContentType: "application/json"}
 }
 
 func asRawAudio(file map[string]any) []byte { data, _ := file["raw"].([]byte); return data }
@@ -392,13 +412,17 @@ func speechFailure(status int, raw []byte, fallback string, headers http.Header)
 		_ = json.Unmarshal(raw, &result)
 		message = ""
 		inner, _ := result["error"].(map[string]any)
-		for _, v := range []any{result["msg"], result["message"], inner["message"]} {
+		for _, v := range []any{inner["message"], result["msg"], result["message"]} {
 			if text, ok := v.(string); ok && text != "" {
 				message = text
 				break
 			}
 		}
-		switch code := result["code"].(type) {
+		codeValue := result["code"]
+		if inner["code"] != nil {
+			codeValue = inner["code"]
+		}
+		switch code := codeValue.(type) {
 		case float64:
 			if code != 0 {
 				message += fmt.Sprintf("（code %v）", code)

@@ -117,6 +117,14 @@ func ChatHeaders(auth siterouting.Auth, account Account) map[string]string {
 	return headers
 }
 
+func LiveSpeechHeaders() map[string]string {
+	return map[string]string{
+		"X-Request-ID": newConversationID(), "X-Conversation-ID": newConversationID(),
+		"X-Conversation-Request-ID": newConversationID(), "X-Conversation-Message-ID": newConversationID(),
+		"X-IDE-Type": "WorkBuddy", "X-IDE-Name": "WorkBuddy", "User-Agent": "WorkBuddy/" + workbuddyAIVersion,
+	}
+}
+
 func newConversationID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
