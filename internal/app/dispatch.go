@@ -82,6 +82,11 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 			return true
 		}
 	}
+	payload, selectionErr := protocol.PrepareToolSelection(payload, protocol.Protocol(proto))
+	if selectionErr != nil {
+		writeAPIErr(w, errBody(400, selectionErr.Error(), "invalid_request_error"))
+		return true
+	}
 	t0 := time.Now()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()

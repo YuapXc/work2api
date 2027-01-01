@@ -94,3 +94,43 @@ func TestResponsesNestedToolAutoAndMessages(t *testing.T) {
 		}
 	}
 }
+
+func TestChatAllowedToolsBeforeTranslation(t *testing.T) {
+	for _, mode := range []string{"required", "auto"} {
+		var req map[string]any
+		json.Unmarshal([]byte(`{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}},{"type":"function","function":{"name":"other"}}],"tool_choice":{"type":"allowed_tools","allowed_tools":{"mode":"`+mode+`","tools":[{"type":"function","function":{"name":"lookup"}}]}}}`), &req)
+		for _, target := range []Protocol{Responses, Anthropic} {
+			out, err := ConvertRequest(Chat, target, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tools := jsonutil.SliceAt(out, "tools")
+			if len(tools) != 1 || jsonutil.StringAt(tools[0].(map[string]any), "name") != "lookup" {
+				t.Fatal(out)
+			}
+			if target == Responses && out["tool_choice"] != mode || target == Anthropic && mode == "required" && jsonutil.StringAt(out, "tool_choice", "type") != "any" {
+				t.Fatal(out)
+			}
+		}
+		if len(jsonutil.SliceAt(req, "tools")) != 2 {
+			t.Fatal("mutated original tools")
+		}
+	}
+}
+func TestToolSelectionRejectsMissingOrDuplicate(t *testing.T) {
+	for _, from := range []Protocol{Chat, Responses, Anthropic} {
+		fn := map[string]any{"type": "function", "name": "a"}
+		if from == Chat {
+			fn = map[string]any{"type": "function", "function": map[string]any{"name": "a"}}
+		}
+		choice := fn
+		if from == Anthropic {
+			choice = map[string]any{"type": "tool", "name": "a"}
+		}
+		for _, tools := range [][]any{nil, {fn, fn}} {
+			if _, err := PrepareToolSelection(map[string]any{"tools": tools, "tool_choice": choice}, from); err == nil {
+				t.Fatal(from, tools)
+			}
+		}
+	}
+}

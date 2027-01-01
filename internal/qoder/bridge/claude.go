@@ -45,12 +45,18 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 
 	stream, _ := req["stream"].(bool)
 	model := StrValDefault(req, "model", "auto")
+	if jsonutil.StringAt(req, "tool_choice", "type") == "tool" {
+		req = protocol.ExpandInlineTools(req)
+	}
 	incomingMsgs, _ := req["messages"].([]interface{})
 
 	// Claude format: tools use name+input_schema directly
 	// Convert to OpenAI-style for Qoder upstream
-	tools := ConvertClaudeToolsToOpenAI(req["tools"])
-	toolsEnabled := tools != nil
+	tools, opts, choiceErr := callableTools(w, req, protocol.Anthropic)
+	if choiceErr != nil {
+		return result, choiceErr
+	}
+	toolsEnabled := req["tools"] != nil
 
 	// If there's a system field, prepend it as a system message
 	if sys := req["system"]; sys != nil {
@@ -69,8 +75,6 @@ func (b *Bridge) ServeClaude(ctx context.Context, w http.ResponseWriter, req map
 
 	prompt := ExtractLatestUserPrompt(incomingMsgs)
 	messages := BuildQoderMessages(b.templateMessages(), incomingMsgs, prompt, toolsEnabled)
-
-	opts := requestCallOpts(req)
 
 	logger.Info("[Claude][%s] model=%s stream=%v tools=%v thinking=%v max_tokens=%d msgs=%d", reqID, model, stream, toolsEnabled, opts.IsReasoning, opts.MaxTokens, len(incomingMsgs))
 

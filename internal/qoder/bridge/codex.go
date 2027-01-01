@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 
+	"work2api/internal/core/protocol"
 	"work2api/internal/core/protocol/chatstream"
 	"work2api/internal/jsonutil"
 )
@@ -35,9 +36,12 @@ func (b *Bridge) ServeCodex(ctx context.Context, w http.ResponseWriter, req map[
 	stream, _ := req["stream"].(bool)
 	model := StrValDefault(req, "model", "auto")
 	instructions, _ := req["instructions"].(string)
-	tools := ConvertResponsesToolsToOpenAI(req["tools"])
+	tools, opts, choiceErr := callableTools(w, req, protocol.Responses)
+	if choiceErr != nil {
+		return result, choiceErr
+	}
 	incoming := CodexInputToMessages(req["input"], instructions)
-	messages := BuildQoderMessages(b.templateMessages(), incoming, ExtractLatestUserPrompt(incoming), tools != nil)
+	messages := BuildQoderMessages(b.templateMessages(), incoming, ExtractLatestUserPrompt(incoming), req["tools"] != nil)
 	conv := chatstream.NewResponsesStreamConverter(model)
 	if !stream {
 		conv.SetNonstream()
@@ -77,7 +81,7 @@ func (b *Bridge) ServeCodex(ctx context.Context, w http.ResponseWriter, req map[
 	}
 	toolsSeen := false
 	var input, output int
-	err := b.CallQoderWithOpts(callCtx, "codex", messages, model, tools, requestCallOpts(req), func(d Delta) {
+	err := b.CallQoderWithOpts(callCtx, "codex", messages, model, tools, opts, func(d Delta) {
 		result.updateUsage(d, &input, &output)
 		delta := map[string]any{}
 		if d.Content != "" {

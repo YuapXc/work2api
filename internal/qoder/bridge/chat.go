@@ -7,8 +7,9 @@ import (
 	"net/http"
 	"strings"
 	"time"
-	"work2api/internal/core/provider"
 
+	"work2api/internal/core/protocol"
+	"work2api/internal/core/provider"
 	"work2api/internal/jsonutil"
 	"work2api/internal/qoder/cosy"
 	"work2api/internal/qoder/logger"
@@ -117,8 +118,11 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 	stream, _ := req["stream"].(bool)
 	model := StrValDefault(req, "model", "auto")
 	incomingMsgs, _ := req["messages"].([]interface{})
-	tools := req["tools"]
-	toolsEnabled := tools != nil
+	tools, opts, choiceErr := callableTools(w, req, protocol.Chat)
+	if choiceErr != nil {
+		return result, choiceErr
+	}
+	toolsEnabled := req["tools"] != nil
 
 	logger.Info("[Chat][%s] model=%s stream=%v tools=%v msgs=%d", reqID, model, stream, toolsEnabled, len(incomingMsgs))
 
@@ -161,7 +165,7 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 		streamFull := provider.NewLogCapture(ctx)
 		streamReasoning := provider.NewLogCapture(ctx)
 
-		err := b.CallQoderWithOpts(callCtx, InferAgent(model), messages, model, tools, requestCallOpts(req), func(d Delta) {
+		err := b.CallQoderWithOpts(callCtx, InferAgent(model), messages, model, tools, opts, func(d Delta) {
 			if d.Err != nil {
 				logger.Error("[Chat][%s] upstream error in stream callback: %T", reqID, d.Err)
 				return
@@ -230,7 +234,7 @@ func (b *Bridge) ServeChat(ctx context.Context, w http.ResponseWriter, req map[s
 		var reasoning strings.Builder
 		var merged toolFragments
 		var totalInputTokens, totalOutputTokens int
-		err := b.CallQoderWithOpts(ctx, InferAgent(model), messages, model, tools, requestCallOpts(req), func(d Delta) {
+		err := b.CallQoderWithOpts(ctx, InferAgent(model), messages, model, tools, opts, func(d Delta) {
 			result.updateUsage(d, &totalInputTokens, &totalOutputTokens)
 			if d.Reasoning != "" {
 				reasoning.WriteString(d.Reasoning)

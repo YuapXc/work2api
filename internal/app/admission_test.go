@@ -2967,3 +2967,18 @@ func TestResponseObjectArgumentsKeepWireNumbers(t *testing.T) {
 		t.Fatal("continuation lost wire arguments")
 	}
 }
+
+func TestToolSelectionRejectedBeforeDispatch(t *testing.T) {
+	o, _ := newDNSFailoverOrch(t, &failingUpstream{})
+	s := NewServer(o)
+	fn := map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}}
+	for _, choice := range []any{fn, map[string]any{"type": "allowed_tools", "allowed_tools": map[string]any{"mode": "auto", "tools": []any{fn}}}} {
+		for _, tools := range [][]any{nil, {fn, fn}} {
+			req := map[string]any{"model": "test-model", "tools": tools, "tool_choice": choice}
+			w := httptest.NewRecorder()
+			if !s.dispatchRuntimeTo(w, httptest.NewRequest("POST", "/", nil), provider.ProtocolChat, req, &Principal{AppID: 7}) || w.Code != 400 || !strings.Contains(w.Body.String(), "invalid_request_error") {
+				t.Fatal(w.Code, w.Body.String())
+			}
+		}
+	}
+}

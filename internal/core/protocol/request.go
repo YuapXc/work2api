@@ -1213,9 +1213,15 @@ func FunctionToolSubset(input map[string]any, from Protocol) (map[string]any, er
 	}
 	// The gateway already prepares Responses tools. Direct bridge callers
 	// may still supply a nested choice or an allowlist.
-	if choice, ok := input["tool_choice"].(map[string]any); from == Responses && ok && (choice["type"] == "allowed_tools" || choice["function"] != nil) {
+	if choice, ok := input["tool_choice"].(map[string]any); ok {
 		var err error
-		input, _, err = normalizeResponseTools(input)
+		if from == Responses && (choice["type"] == "allowed_tools" || choice["function"] != nil) {
+			input, _, err = normalizeResponseTools(input)
+			if err != nil {
+				return nil, err
+			}
+		}
+		input, err = PrepareToolSelection(input, from)
 		if err != nil {
 			return nil, err
 		}
@@ -1256,27 +1262,7 @@ func FunctionToolSubset(input map[string]any, from Protocol) (map[string]any, er
 		}
 	case map[string]any:
 		kind := jsonutil.StringAt(choice, "type")
-		if kind == "function" {
-			name := jsonutil.StringAt(choice, "name")
-			if from == Chat {
-				name = jsonutil.StringAt(choice, "function", "name")
-			}
-			found := false
-			for _, raw := range tools {
-				tool, _ := raw.(map[string]any)
-				candidate := jsonutil.StringAt(tool, "name")
-				if from == Chat || candidate == "" {
-					candidate = jsonutil.StringAt(tool, "function", "name")
-				}
-				if tool["type"] == "function" && name != "" && name == candidate {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return nil, fmt.Errorf("tool_choice selects an unavailable function")
-			}
-		} else if kind != "auto" && kind != "none" && kind != "" {
+		if kind != "function" && kind != "auto" && kind != "none" && kind != "" {
 			return nil, fmt.Errorf("tool_choice selects an unsupported tool type: %s", kind)
 		}
 	}

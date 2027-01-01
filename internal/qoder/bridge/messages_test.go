@@ -997,3 +997,81 @@ func TestQoderFilesWithImages(t *testing.T) {
 		}
 	}
 }
+
+func TestQoderToolChoiceWire(t *testing.T) {
+	requests := make(chan map[string]any, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		raw, err := cosy.Decode(string(data))
+		var body map[string]any
+		if err != nil || json.Unmarshal([]byte(raw), &body) != nil {
+			t.Error("invalid wire body")
+		}
+		requests <- body
+		data, _ = json.Marshal(map[string]any{"statusCodeValue": 200, "body": `{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`})
+		fmt.Fprintf(w, "data: %s\n\n", data)
+	}))
+	defer server.Close()
+	sess, err := cosy.NewSession(cosy.AuthIdentity{Uid: "fixture", UserType: "personal_standard"}, "fixture", "fixture", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Bridge{sess: sess, client: NewBearerClient(sess), templateBase: map[string]any{"tools": []any{"old"}}, chatStreamURL: server.URL}
+	fn := func(name string) any {
+		return map[string]any{"type": "function", "function": map[string]any{"name": name, "parameters": map[string]any{"type": "object"}}}
+	}
+	for i, serve := range []func(context.Context, http.ResponseWriter, map[string]any) (ServeResult, error){b.ServeChat, b.ServeCodex, b.ServeClaude} {
+		for _, mode := range []string{"none", "named", "required", "allowed"} {
+			tools := []any{fn("lookup"), fn("other")}
+			var choice any = mode
+			switch mode {
+			case "named":
+				choice = fn("lookup")
+				if i == 1 {
+					choice = map[string]any{"type": "function", "name": "lookup"}
+				}
+				if i == 2 {
+					choice = map[string]any{"type": "tool", "name": "lookup"}
+				}
+			case "allowed":
+				if i != 0 {
+					continue
+				}
+				choice = map[string]any{"type": "allowed_tools", "allowed_tools": map[string]any{"mode": "required", "tools": []any{fn("lookup")}}}
+			}
+			if i != 0 {
+				tools = []any{map[string]any{"name": "lookup", "type": "function"}, map[string]any{"name": "other", "type": "function"}}
+				if i == 2 {
+					tools = []any{map[string]any{"name": "lookup", "input_schema": map[string]any{"type": "object"}}, map[string]any{"name": "other", "input_schema": map[string]any{"type": "object"}}}
+					if mode != "named" {
+						if mode == "required" {
+							choice = map[string]any{"type": "any"}
+						} else {
+							choice = map[string]any{"type": "none"}
+						}
+					}
+				}
+			}
+			req := map[string]any{"model": "jmodel", "input": "hi", "messages": []any{map[string]any{"role": "user", "content": "hi"}}, "tools": tools, "tool_choice": choice}
+			if i == 0 && mode == "none" {
+				req["messages"] = []any{
+					map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "history_id", "type": "function", "function": map[string]any{"name": "other", "arguments": "{}"}}}},
+					map[string]any{"role": "tool", "tool_call_id": "history_id", "content": "previous"},
+					map[string]any{"role": "user", "content": "hi"},
+				}
+			}
+			if _, err := serve(t.Context(), httptest.NewRecorder(), req); err != nil {
+				t.Fatal(i, mode, err)
+			}
+			body := <-requests
+			sent, _ := json.Marshal(body["tools"])
+			history, _ := json.Marshal(body["messages"])
+			if i == 0 && mode == "none" && strings.Count(string(history), "history_id") != 2 {
+				t.Fatal("lost historical tool pair", string(history))
+			}
+			if strings.Contains(string(sent), "lookup") != (mode != "none") || strings.Contains(string(sent), "other") != (mode == "required") || strings.Contains(string(sent), "old") || strings.Contains(string(history), requireFunction) != (mode != "none") {
+				t.Fatal(i, mode, string(sent), string(history))
+			}
+		}
+	}
+}

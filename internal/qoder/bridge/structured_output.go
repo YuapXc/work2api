@@ -2,13 +2,89 @@ package bridge
 
 import (
 	"encoding/json"
+	"net/http"
 	"slices"
 	"strings"
 
+	"work2api/internal/core/protocol"
+	"work2api/internal/core/provider"
+	"work2api/internal/httpx"
 	"work2api/internal/jsonutil"
 )
 
 const formatTool = "StructuredOutput"
+const requireFunction = "You must call an available function in this response."
+
+// Qoder has no native tool_choice. Limit this turn's declarations before
+// preparing structured output, keeping past calls and results intact.
+func callableTools(w http.ResponseWriter, req map[string]any, from protocol.Protocol) (any, CallOpts, error) {
+	reject := func(message string) (any, CallOpts, error) {
+		err := provider.NewAPIError(400, message, "invalid_request_error")
+		httpx.WriteJSONStatus(w, err.Status, err.Body)
+		return nil, CallOpts{}, err
+	}
+	body, err := protocol.PrepareToolSelection(req, from)
+	if err != nil {
+		return reject(err.Error())
+	}
+	opts := requestCallOpts(body)
+	choice := jsonutil.MapAt(body, "tool_choice")
+	mode := jsonutil.FirstString(jsonutil.StringAt(body, "tool_choice"), jsonutil.StringAt(choice, "type"))
+	if mode == "none" {
+		return nil, opts, nil
+	}
+	tools := body["tools"]
+	switch from {
+	case protocol.Anthropic:
+		tools = ConvertClaudeToolsToOpenAI(tools)
+	case protocol.Responses:
+		tools = ConvertResponsesToolsToOpenAI(tools)
+	}
+	name := ""
+	switch mode {
+	case "function", "tool":
+		name = jsonutil.StringAt(choice, "name")
+		if from == protocol.Chat || name == "" {
+			name = jsonutil.StringAt(choice, "function", "name")
+		}
+		if name == "" {
+			return reject("tool_choice requires a function name")
+		}
+		opts.requireFunction = true
+	case "any", "required":
+		opts.requireFunction = true
+	case "", "auto":
+	default:
+		return reject("unsupported Qoder tool_choice")
+	}
+	list, _ := tools.([]any)
+	var kept []any
+	for i, raw := range list {
+		tool, _ := raw.(map[string]any)
+		fn := jsonutil.StringAt(tool, "function", "name")
+		if tool["type"] != "function" || fn == "" || name != "" && name != fn {
+			if kept == nil {
+				kept = make([]any, i, len(list))
+				copy(kept, list[:i])
+			}
+		} else if kept != nil {
+			kept = append(kept, raw)
+		}
+	}
+	if kept != nil {
+		list = kept
+	}
+	if name != "" && len(list) != 1 {
+		return reject("tool_choice requires one declared function")
+	}
+	if len(list) == 0 {
+		if opts.requireFunction && !(opts.format.kind == "json_schema" && opts.format.schema["type"] == "object") {
+			return reject("tool_choice requires an available function")
+		}
+		return nil, opts, nil
+	}
+	return list, opts, nil
+}
 
 type responseFormat struct {
 	kind, description string
@@ -53,7 +129,7 @@ func (f responseFormat) prepare(tools any) (any, string, bool) {
 		}
 		return []any{map[string]any{"type": "function", "function": map[string]any{
 			"name": formatTool, "description": description, "parameters": f.schema,
-		}}}, "You must call an available function in this response.", true
+		}}}, requireFunction, true
 	}
 	if f.toolsDisabled {
 		tools = nil

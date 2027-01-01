@@ -481,6 +481,7 @@ func DeepCopyMap(m map[string]interface{}) map[string]interface{} {
 // CallOpts 控制单次 CallQoder 的可选行为。
 type CallOpts struct {
 	format          responseFormat
+	requireFunction bool
 	Stream          bool
 	ReasoningSet    bool
 	ReasoningEffort string
@@ -611,6 +612,9 @@ func (b *Bridge) CallQoderWithOpts(ctx context.Context, agent string, messages [
 		ctx = context.WithValue(ctx, queueBudgetKey{}, &remaining)
 	}
 	tools, instruction, internalTool := opts.format.prepare(tools)
+	if opts.requireFunction && !internalTool {
+		instruction = strings.TrimSpace(requireFunction + "\n\n" + instruction)
+	}
 	if instruction != "" {
 		messages = appendFormatInstruction(messages, instruction)
 	}
@@ -781,6 +785,7 @@ func (b *Bridge) callQoderWithOpts(ctx context.Context, messages []interface{}, 
 	}
 
 	body["messages"] = messages
+	delete(body, "tools")
 	var refMode, learned toolschema.RefRepair
 	if tools != nil {
 		body["tools"] = toolschema.Tools(tools)
