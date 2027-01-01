@@ -83,7 +83,7 @@ func (o *Runtime) serveChat(w http.ResponseWriter, r *http.Request, payload map[
 			return nil
 		}
 		served, err := o.OpenUpstreamScoped(r.Context(), acc, body, model, sessionKey, sink, func(fa *pool.Account, e *upstream.UpstreamError) {
-			o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: fa, T0: t0, Status: "error", ErrStr: UpstreamErrorText(e.StatusCode, e.Raw), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, UpdatePool: false})
+			o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: fa, T0: t0, Status: "error", Failure: e, ErrStr: UpstreamErrorText(e.StatusCode, e.Raw), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, UpdatePool: false})
 		}, principal.AccountScope)
 		if err != nil {
 			if !opened {
@@ -92,17 +92,17 @@ func (o *Runtime) serveChat(w http.ResponseWriter, r *http.Request, payload map[
 				if st == 429 && IsLocalOverload(detail) {
 					w.Header().Set("Retry-After", "2")
 				}
-				o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: served, T0: t0, Status: "error", ErrStr: err.Error(), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: usage, UpdatePool: false})
+				o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: served, T0: t0, Status: "error", Failure: err, ErrStr: err.Error(), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: usage, UpdatePool: false})
 				writeJSON(w, st, detail)
 				return
 			}
 			if ue, ok := err.(*upstream.UpstreamError); ok {
-				o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: served, T0: t0, Status: "error", ErrStr: UpstreamErrorText(ue.StatusCode, ue.Raw), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: usage, UpdatePool: false})
+				o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: served, T0: t0, Status: "error", Failure: ue, ErrStr: UpstreamErrorText(ue.StatusCode, ue.Raw), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: usage, UpdatePool: false})
 				_, detail := ErrToHTTP(ue)
 				encoded, _ := json.Marshal(detail)
 				writeChunk("data: " + string(encoded) + "\n\n")
 			} else {
-				o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: served, T0: t0, Status: "error", ErrStr: err.Error(), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: usage, UpdatePool: false})
+				o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: served, T0: t0, Status: "error", Failure: err, ErrStr: err.Error(), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: usage, UpdatePool: false})
 				status, detail := ErrToHTTP(err)
 				if body, ok := detail["error"].(map[string]any); ok {
 					body["code"] = status
@@ -127,7 +127,7 @@ func (o *Runtime) serveChat(w http.ResponseWriter, r *http.Request, payload map[
 			return yield(line)
 		}, func(fa *pool.Account, e *upstream.UpstreamError) {
 			// 非流式路径的换号重试同样要留痕，否则连续 failover 无法排查。
-			o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: fa, T0: t0, Status: "error", ErrStr: UpstreamErrorText(e.StatusCode, e.Raw), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, UpdatePool: false})
+			o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: fa, T0: t0, Status: "error", Failure: e, ErrStr: UpstreamErrorText(e.StatusCode, e.Raw), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, UpdatePool: false})
 		}, principal.AccountScope)
 		return callErr
 	})
@@ -136,9 +136,9 @@ func (o *Runtime) serveChat(w http.ResponseWriter, r *http.Request, payload map[
 		setRetryHints(w, err)
 		st, detail := ErrToHTTP(err)
 		if ue, ok := err.(*upstream.UpstreamError); ok {
-			o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: served, T0: t0, Status: "error", ErrStr: UpstreamErrorText(ue.StatusCode, ue.Raw), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: usage, UpdatePool: false})
+			o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: served, T0: t0, Status: "error", Failure: ue, ErrStr: UpstreamErrorText(ue.StatusCode, ue.Raw), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: usage, UpdatePool: false})
 		} else {
-			o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: served, T0: t0, Status: "error", ErrStr: err.Error(), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: usage, UpdatePool: false})
+			o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: "chat", Model: model, Acc: served, T0: t0, Status: "error", Failure: err, ErrStr: err.Error(), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: usage, UpdatePool: false})
 		}
 		if st == 429 && IsLocalOverload(detail) {
 			w.Header().Set("Retry-After", "2")
@@ -300,7 +300,7 @@ func (o *Runtime) serveConverted(w http.ResponseWriter, r *http.Request, payload
 		return nil
 	}
 	served, err := o.OpenUpstreamScoped(r.Context(), acc, chatBody, model, sessionKey, sink, func(fa *pool.Account, e *upstream.UpstreamError) {
-		o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: protocol, Model: model, Acc: fa, T0: t0, Status: "error", ErrStr: UpstreamErrorText(e.StatusCode, e.Raw), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, UpdatePool: false})
+		o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: protocol, Model: model, Acc: fa, T0: t0, Status: "error", Failure: e, ErrStr: UpstreamErrorText(e.StatusCode, e.Raw), Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, UpdatePool: false})
 	}, principal.AccountScope)
 	if err != nil {
 		setRetryHints(w, err)
@@ -310,7 +310,7 @@ func (o *Runtime) serveConverted(w http.ResponseWriter, r *http.Request, payload
 			errStr = UpstreamErrorText(ue.StatusCode, ue.Raw)
 		}
 		// 账号池处罚已在 openUpstream 统一处理，这里只记日志（UpdatePool:false）。
-		o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: protocol, Model: model, Acc: served, T0: t0, Status: "error", ErrStr: errStr, Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: conv.Usage(), UpdatePool: false})
+		o.LogUsage(LogArgs{Ctx: r.Context(), Protocol: protocol, Model: model, Acc: served, T0: t0, Status: "error", Failure: err, ErrStr: errStr, Input: input, AppName: principal.AppName, UserID: principal.UserID, AppID: principal.AppID, Quota: provider.CurrentInvocation(r.Context()).UsageObserver, Effort: effort, Usage: conv.Usage(), UpdatePool: false})
 		if streamMode && opened {
 			if fault, ok := detail["error"].(map[string]any); ok {
 				if protocol == "anthropic" {

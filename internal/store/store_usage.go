@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -166,6 +167,8 @@ type UsageCacheReuse struct {
 }
 
 type UsageDiagnostics struct {
+	ErrorHTTPStatus      int                        `json:"error_http_status,omitempty"`
+	ErrorCode            int                        `json:"error_code,omitempty"`
 	InvalidTokens        bool                       `json:"invalid_tokens,omitempty"`
 	Queue                *provider.QueueDiagnostics `json:"queue,omitempty"`
 	UpstreamRoute        string                     `json:"upstream_route,omitempty"`
@@ -202,6 +205,27 @@ type UsageTokenDetails struct {
 func (p *UsageParams) BoundMetadata() {
 	p.Model = provider.ObservationLabel(p.Model)
 	p.ReasoningEffort = provider.ObservationLabel(p.ReasoningEffort)
+	if p.UserID > 0 {
+		p.InputContent, p.OutputContent, p.ReasoningContent = "", "", ""
+		if p.Error != "" {
+			// An upstream error can quote the prompt even on a failed intermediate
+			// attempt. Build the persisted summary only from typed diagnostics.
+			p.Error = "请求未完成"
+			if d := p.Diagnostics; d != nil {
+				status := d.ErrorHTTPStatus
+				if status == 0 {
+					status = d.StreamErrorStatus
+				}
+				if status >= 400 && status <= 599 {
+					p.Error = "HTTP " + strconv.Itoa(status)
+				}
+				if d.ErrorCode > 0 && d.ErrorCode <= 999999999 {
+					p.Error += " code=" + strconv.Itoa(d.ErrorCode)
+				}
+			}
+		}
+		return
+	}
 	p.Error = provider.ObservationError(p.Error)
 }
 
@@ -213,6 +237,12 @@ func (d *UsageDiagnostics) BoundMetadata() {
 	d.PhysicalModel = provider.ObservationLabel(d.PhysicalModel)
 	d.FinishReason = provider.ObservationLabel(d.FinishReason)
 	d.Compatibility = provider.ObservationLabel(d.Compatibility)
+	if d.ErrorCode < 0 || d.ErrorCode > 999999999 {
+		d.ErrorCode = 0
+	}
+	if d.ErrorHTTPStatus < 400 || d.ErrorHTTPStatus > 599 {
+		d.ErrorHTTPStatus = 0
+	}
 	d.ErrorKind = provider.ObservationLabel(d.ErrorKind)
 	d.MediaTaskID = provider.ObservationLabel(d.MediaTaskID)
 	d.ImageRecovery = provider.ObservationLabel(d.ImageRecovery)

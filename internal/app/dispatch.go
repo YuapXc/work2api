@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -188,19 +190,31 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 	if !report.Recorded {
 		report.RequestedLimits = requestedLimits
 		diagnostics := requestdiag.UsageDiagnostics(ctx)
+		if principal.UserID > 0 && writer.status >= 400 {
+			if diagnostics == nil {
+				diagnostics = &store.UsageDiagnostics{}
+			}
+			diagnostics.ErrorHTTPStatus = writer.status
+		}
 		var api *provider.APIError
-		if rt.Name() == "trae" && errors.As(err, &api) && report.Status == "error" {
+		if report.Status == "error" && (principal.UserID > 0 || rt.Name() == "trae") && errors.As(err, &api) {
 			if diagnostics == nil {
 				diagnostics = &store.UsageDiagnostics{}
 			}
 			detail, _ := api.Body["error"].(map[string]any)
-			switch detail["type"] {
-			case "channel_rejected":
-				diagnostics.ErrorKind = "channel_denied"
-			case "rate_limit_exceeded":
-				diagnostics.ErrorKind = "soft_rate"
-			case "model_cooldown", "account_cooldown":
-				diagnostics.ErrorKind, _ = detail["type"].(string)
+			if principal.UserID > 0 {
+				diagnostics.ErrorHTTPStatus = api.Status
+				diagnostics.ErrorCode, _ = strconv.Atoi(fmt.Sprint(detail["code"]))
+			}
+			if rt.Name() == "trae" {
+				switch detail["type"] {
+				case "channel_rejected":
+					diagnostics.ErrorKind = "channel_denied"
+				case "rate_limit_exceeded":
+					diagnostics.ErrorKind = "soft_rate"
+				case "model_cooldown", "account_cooldown":
+					diagnostics.ErrorKind, _ = detail["type"].(string)
+				}
 			}
 		}
 		s.o.logRuntimeUsageDiagnostic(report, string(proto), resolved, t0, principal.AppName, principal.UserID, principal.AppID, diagnostics, usageCtx)
@@ -359,11 +373,13 @@ type cancelWriter struct {
 	cancel    context.CancelFunc
 	committed bool
 	failed    bool
+	status    int
 }
 
 func (w *cancelWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (w *cancelWriter) WriteHeader(status int) {
-	if status >= 200 {
+	if status >= 200 && !w.committed {
+		w.status = status
 		w.committed = true
 	}
 	w.ResponseWriter.WriteHeader(status)

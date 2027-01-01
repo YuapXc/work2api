@@ -15,6 +15,7 @@ import (
 	"work2api/internal/tokenusage"
 	"work2api/internal/workbuddy/pool"
 	"work2api/internal/workbuddy/siterouting"
+	"work2api/internal/workbuddy/upstream"
 )
 
 type LogArgs struct {
@@ -23,6 +24,7 @@ type LogArgs struct {
 	Acc             *pool.Account
 	T0              time.Time
 	Status, ErrStr  string
+	Failure         error
 	Usage           map[string]any
 	Cooldown        float64
 	Input, Output   string
@@ -85,6 +87,18 @@ func (o *Runtime) LogUsage(a LogArgs) {
 		effort = "default"
 	}
 	diagnostics := requestdiag.UsageDiagnostics(a.Ctx)
+	if a.UserID > 0 && a.Failure != nil {
+		if diagnostics == nil {
+			diagnostics = &store.UsageDiagnostics{}
+		}
+		switch e := a.Failure.(type) {
+		case *upstream.UpstreamError:
+			diagnostics.ErrorHTTPStatus = e.StatusCode
+			diagnostics.ErrorCode, _ = strconv.Atoi(upstream.ParseBusinessFault(e.Raw).Code)
+		case *provider.APIError:
+			diagnostics.ErrorHTTPStatus = e.Status
+		}
+	}
 	if counts.Invalid {
 		if diagnostics == nil {
 			diagnostics = &store.UsageDiagnostics{}

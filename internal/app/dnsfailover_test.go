@@ -1923,3 +1923,60 @@ func TestWorkBuddyModelFaultCannotWidenRouteGrant(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedUsageErrorsDoNotStorePrompt(t *testing.T) {
+	for _, shared := range []bool{true, false} {
+		o, a := newDNSFailoverOrch(t, &failingUpstream{})
+		mgr := o.wb.Managers[a.UID]
+		o.wb.Managers["alt"] = mgr
+		o.wb.Pool.AddAccount("alt", mgr)
+		o.wb.Catalog = models.NewWithCatalogClient(o.wb.Pool, o.db, &http.Client{Transport: catalogTransport{}})
+		o.wb.Catalog.Refresh()
+		up := &preambleFailureUpstream{fault: &upstream.UpstreamError{StatusCode: 400, Raw: []byte(`{"code":11158,"msg":"invalid SYNTHETIC_MARKER"}`)}}
+		o.wb.UpstreamClient = up
+		w := httptest.NewRecorder()
+		var caller provider.Caller
+		if shared {
+			caller = provider.Caller{UserID: 1, AccountScope: map[string]bool{a.UID: true, "alt": true}}
+		}
+		_, e := o.wb.Serve(t.Context(), provider.ServeRequest{Protocol: provider.ProtocolChat, Caller: caller, Writer: w, Headers: http.Header{}, Payload: map[string]any{"model": "test-model", "messages": []any{map[string]any{"role": "user", "content": "SYNTHETIC_MARKER"}}}})
+		rows, er := o.db.UsageRecent(3, "", "", nil, "", false, 0, "")
+		if w.Code != 200 || e != nil || up.calls != 2 || len(rows) != 2 || er != nil {
+			t.Fatal(w.Code, e, up.calls, len(rows), er)
+		}
+		found := false
+		for _, row := range rows {
+			if shared && strings.Contains(fmt.Sprint(row), "SYNTHETIC_MARKER") {
+				t.Fatal("shared body in usage log")
+			}
+			if row["status"] == "error" {
+				found = true
+				msg := fmt.Sprint(row["error"])
+				if !strings.Contains(msg, "11158") || strings.Contains(msg, "SYNTHETIC_MARKER") == shared {
+					t.Fatal(msg, shared)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("failed attempt was not recorded")
+		}
+	}
+}
+
+func TestSharedErrorStorageUsesOnlyStructuredMetadata(t *testing.T) {
+	o, _ := newDNSFailoverOrch(t, &failingUpstream{})
+	for _, shared := range []int64{0, 2} {
+		params := store.UsageParams{Model: "demo", UserID: shared, Status: "error", Error: "vendor echoed PRIVATE_MARKER code=123", InputContent: "PRIVATE_MARKER", OutputContent: "PRIVATE_MARKER", ReasoningContent: "PRIVATE_MARKER", Diagnostics: &store.UsageDiagnostics{ErrorCode: 4011, ErrorHTTPStatus: 429, ErrorKind: "soft_rate"}}
+		if err := o.db.LogUsage(params); err != nil {
+			t.Fatal(err)
+		}
+		rows, e := o.db.UsageRecent(1, "", "", nil, "", false, 0, "")
+		if e != nil || len(rows) != 1 {
+			t.Fatal(e, rows)
+		}
+		row := rows[0]
+		if shared > 0 && (strings.Contains(fmt.Sprint(row), "PRIVATE_MARKER") || row["error"] != "HTTP 429 code=4011") || shared == 0 && row["error"] != params.Error {
+			t.Fatal(row)
+		}
+	}
+}
