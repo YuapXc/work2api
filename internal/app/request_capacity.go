@@ -78,9 +78,89 @@ func (b *bodyBudget) reserve(n int64) bool {
 func (b *bodyBudget) release(n int64) { b.mu.Lock(); b.used -= n; b.mu.Unlock() }
 func (b *bodyBudget) usage() int64    { b.mu.Lock(); defer b.mu.Unlock(); return b.used }
 
-// Charges allocated capacity, including both buffers during growth. The tiny
-// reader scratch space is separately bounded by BODY_READ_CONCURRENCY.
+const bodyBlockSize = 64 << 10
+
+var bodyBlocks = sync.Pool{New: func() any { return new([bodyBlockSize]byte) }}
+
+// Wait for a quarter of a large declared body before committing to its full
+// size. Keep both allocations charged while joining, including on cancellation.
+func (b *bodyBudget) readLarge(r io.Reader, length int64) ([]byte, int64, error) {
+	target := length / 4
+	if b.limit > 0 {
+		// A configured budget may fit exactly one complete body.
+		target = min(target, b.limit-length)
+	}
+	// When the budget fits the request exactly, use only the same scratch
+	// allowance as the small reader until the first 32 KiB has arrived.
+	var prefix []byte
+	if target < bodyBlockSize {
+		if target < 0 {
+			return nil, 0, localOverload("body_budget_exhausted")
+		}
+		prefix = make([]byte, 32<<10)
+		if _, err := io.ReadFull(r, prefix); err != nil {
+			return nil, 0, err
+		}
+	}
+	var blocks []*[bodyBlockSize]byte
+	var reserved int64
+	releaseBlocks := func() {
+		for _, block := range blocks {
+			bodyBlocks.Put(block)
+		}
+		b.release(reserved)
+		blocks, reserved = nil, 0
+	}
+	defer func() {
+		if blocks != nil {
+			releaseBlocks()
+		}
+	}()
+	for reserved+bodyBlockSize <= target {
+		if !b.reserve(bodyBlockSize) {
+			return nil, 0, localOverload("body_budget_exhausted")
+		}
+		reserved += bodyBlockSize
+		block := bodyBlocks.Get().(*[bodyBlockSize]byte)
+		blocks = append(blocks, block)
+		if _, err := io.ReadFull(r, block[:]); err != nil {
+			return nil, 0, err
+		}
+	}
+	if !b.reserve(length) {
+		return nil, 0, localOverload("body_budget_exhausted")
+	}
+	defer func() {
+		if v := recover(); v != nil {
+			b.release(length)
+			panic(v)
+		}
+	}()
+	body := make([]byte, length)
+	offset := copy(body, prefix)
+	for _, block := range blocks {
+		offset += copy(body[offset:], block[:])
+	}
+	releaseBlocks()
+	if _, err := io.ReadFull(r, body[offset:]); err != nil {
+		return nil, length, err
+	}
+	// Let MaxBytesReader and transport errors surface even on the last byte.
+	var extra [1]byte
+	if n, err := r.Read(extra[:]); n != 0 || !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("request exceeds declared length")
+		}
+		return nil, length, err
+	}
+	return body, length, nil
+}
+
+// Charge allocated capacity, including both buffers during growth, apart from the 32 KiB read scratch.
 func (b *bodyBudget) read(r io.Reader, length int64) ([]byte, int64, error) {
+	if length >= 4*bodyBlockSize {
+		return b.readLarge(r, length)
+	}
 	var body []byte
 	var reserved int64
 	defer func() {

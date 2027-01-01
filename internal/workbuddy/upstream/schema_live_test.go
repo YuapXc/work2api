@@ -797,3 +797,44 @@ func TestChat401InterruptedBody(t *testing.T) {
 		}
 	}
 }
+
+func TestPreparedStreamReleaseAfterOutput(t *testing.T) {
+	body := map[string]any{"model": "test", "stream": true, "messages": []any{map[string]any{"role": "user", "content": strings.Repeat("x", 1<<20)}}}
+	prepared, err := upstream.PrepareStreamBody(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		if r.Header.Get("Authorization") == "old" {
+			w.WriteHeader(401)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	client := upstream.NewClient(server.Client())
+	ctx := upstream.WithReasoningCoalescing(t.Context())
+	headers := map[string]string{"Authorization": "old", "X-IDE-Type": "CLI"}
+	if err := client.StreamPrepared(ctx, headers, prepared, server.URL, func(string) error { return nil }); err == nil || prepared.Size() < 1<<20 {
+		t.Fatal("lost pre-output retry body", err)
+	}
+	headers["Authorization"] = "renewed"
+	var done, usage bool
+	err = client.StreamPrepared(ctx, headers, prepared, server.URL, func(line string) error {
+		if strings.Contains(line, "hi") {
+			prepared.ReleaseWire()
+		}
+		if strings.Contains(line, "prompt_tokens") {
+			usage = true
+		}
+		if strings.Contains(line, "[DONE]") {
+			done = true
+		}
+		return nil
+	})
+	if err != nil || !done || !usage || prepared.Size() != 0 {
+		t.Fatal(err, done, usage, prepared.Size())
+	}
+}

@@ -168,6 +168,7 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 	preambleBytes := 0
 	var pendingUsage map[string]any
 	chatOnly := nativeBody != nil && ctx.Value(messagesRequestKey{}) == nil && ctx.Value(responsesRequestKey{}) == nil
+	var prepared *upstream.PreparedStreamBody
 	wrapped := func(line string) error {
 		var chunk map[string]any
 		if !started || chatOnly {
@@ -210,6 +211,9 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 				return nil
 			}
 			started = true // From here, a writer error also prohibits replay.
+			if prepared != nil {
+				prepared.ReleaseWire()
+			}
 			for _, prefix := range preamble {
 				if opts.Observe != nil {
 					opts.Observe(prefix)
@@ -229,7 +233,6 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 	if client == nil {
 		client = upstream.Shared()
 	}
-	var prepared *upstream.PreparedStreamBody
 	authorizationRetried := false
 	authorizationProbed := false
 	signatureRetried := false

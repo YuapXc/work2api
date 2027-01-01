@@ -212,6 +212,12 @@ func (e *UpstreamError) RejectionUsage() map[string]any {
 	return nil
 }
 
+// ReleaseWire drops retry buffers only after the runtime commits output.
+// Stream parsing still needs the tool name map and progress fields.
+func (b *PreparedStreamBody) ReleaseWire() {
+	b.payload, b.gzipWire = nil, nil
+}
+
 func (b *PreparedStreamBody) Size() int {
 	if b == nil {
 		return 0
@@ -265,6 +271,14 @@ func (c *Client) StreamPrepared(ctx context.Context, headers map[string]string, 
 		return readChatRejection(ctx, resp)
 	}
 	defer resp.Body.Close()
+
+	// Stream readers need the request context, not the transport's GetBody
+	// closure or its copy of the (possibly compressed) request bytes.
+	if body.Size() >= 1<<20 {
+		stream := *resp
+		stream.Request = (&http.Request{}).WithContext(resp.Request.Context())
+		resp = &stream
+	}
 
 	// Upstream sometimes answers a stream request with a single JSON object.
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json") {

@@ -2968,6 +2968,39 @@ func TestResponseObjectArgumentsKeepWireNumbers(t *testing.T) {
 	}
 }
 
+func TestBodyBudgetStagedRead(t *testing.T) {
+	const size = 4 << 20
+	b := &bodyBudget{limit: 2 * size}
+	for _, n := range []int{1, bodyBlockSize, size/4 - 1, size/4 + 1} {
+		_, reserved, err := b.read(strings.NewReader(strings.Repeat("a", n)), size)
+		if err == nil || reserved != b.usage() || n < size/4 && reserved != 0 {
+			t.Fatal(n, reserved, b.usage(), err)
+		}
+		b.release(reserved)
+	}
+	data := strings.Repeat("abcd", size/4) + "end"
+	for _, limit := range []int64{0, int64(len(data)), 2 * size} {
+		b.limit = limit
+		if _, reserved, err := b.read(strings.NewReader("a"), int64(len(data))); err == nil || reserved != 0 || b.usage() != 0 {
+			t.Fatal("short read held a full body", limit, reserved, err)
+		}
+		body, n, err := b.read(strings.NewReader(data), int64(len(data)))
+		if err != nil || !bytes.Equal(body, []byte(data)) || n != int64(len(data)) || b.usage() != n {
+			t.Fatal(n, limit, err)
+		}
+		b.release(n)
+	}
+	_, n, err := b.read(http.MaxBytesReader(nil, io.NopCloser(strings.NewReader(data)), size), size)
+	var tooLarge *http.MaxBytesError
+	if !errors.As(err, &tooLarge) {
+		t.Fatal(err)
+	}
+	b.release(n)
+	if b.usage() != 0 {
+		t.Fatal("leaked read budget")
+	}
+}
+
 func TestToolSelectionRejectedBeforeDispatch(t *testing.T) {
 	o, _ := newDNSFailoverOrch(t, &failingUpstream{})
 	s := NewServer(o)
