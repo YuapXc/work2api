@@ -168,6 +168,12 @@ func (r *Runtime) startV5(ctx context.Context, identity *auth.Auth, info upstrea
 				return nil, nil, refusal, err
 			}
 			if first.Event != "error" {
+				// A rejected continuation can be replaced by a full turn with
+				// a new message ID. Only the accepted request owns this bill.
+				if prev != nil && prev.turn["user_message_id"] == v.messageID {
+					v.billContinuation = true
+					v.baseline = prev.bill
+				}
 				handedOff = true
 				return v, first, nil, nil
 			}

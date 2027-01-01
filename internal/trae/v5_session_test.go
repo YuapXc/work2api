@@ -3,6 +3,7 @@ package trae
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -40,7 +41,7 @@ func TestV5Conversation(t *testing.T) {
 			var sends atomic.Int32
 			r, _ := v5Fixture(t, func(w http.ResponseWriter, q *http.Request) {
 				if mode == "settled" && q.URL.Path == "/api/v1/commercial/get_session_usage" {
-					io.WriteString(w, `{"credits_float":0.01}`)
+					fmt.Fprintf(w, `{"credits_float":%d}`, sends.Load())
 					return
 				}
 				n := sends.Add(1)
@@ -51,7 +52,7 @@ func TestV5Conversation(t *testing.T) {
 				}
 				wantDelta := n == 2
 				switch mode {
-				case "caller", "session", "history", "answer", "system", "tool-change", "no-session", "expired", "settled":
+				case "caller", "session", "history", "answer", "system", "tool-change", "no-session", "expired":
 					wantDelta = false
 				}
 				if n == 3 && mode == "normal" {
@@ -424,6 +425,102 @@ func TestV5DroppedSlotDoesNotKeepContext(t *testing.T) {
 				}
 			} else if !strings.Contains(out, `"name":"`+name+`"`) || strings.Contains(out, `"index":1`) {
 				t.Fatal(out)
+			}
+		})
+	}
+}
+
+func TestV5ContinuationSettlement(t *testing.T) {
+	for _, mode := range []string{"delta", "rejected", "no-baseline", "rollback", "overlap"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls, reads atomic.Int32
+			var firstID atomic.Value
+			r, _ := v5Fixture(t, func(w http.ResponseWriter, q *http.Request) {
+				if q.URL.Path == v5Path {
+					n := calls.Add(1)
+					if n == 2 && mode == "rejected" {
+						w.WriteHeader(409)
+						return
+					}
+					history := strings.Replace(v5History, `"history_id":"h"`, fmt.Sprintf(`"history_id":"h%d"`, n), 1)
+					io.WriteString(w, history+"event: token_usage\ndata: {\"prompt_tokens\":100,\"completion_tokens\":8}\n\n"+v5Answer)
+					return
+				}
+				var body map[string]string
+				if q.URL.Path != "/api/v1/commercial/get_session_usage" || json.NewDecoder(q.Body).Decode(&body) != nil || body["session_id"] == "" {
+					t.Error("wrong billing request")
+					return
+				}
+				if reads.Add(1) == 1 {
+					firstID.Store(body["session_id"])
+					if mode == "no-baseline" {
+						w.WriteHeader(403)
+						return
+					}
+					io.WriteString(w, `{"credits_float":6,"extra_info":{"input_token":200,"cache_read_token":80}}`)
+					return
+				}
+				if (body["session_id"] == firstID.Load()) == (mode == "rejected") {
+					t.Error("wrong accepted request ID")
+				}
+				if mode == "no-baseline" && reads.Load() == 3 {
+					io.WriteString(w, `{"credits_float":9,"extra_info":{"input_token":400,"cache_read_token":150}}`)
+					return
+				}
+				if mode == "rollback" {
+					io.WriteString(w, `{"credits_float":8,"extra_info":{"input_token":100,"cache_read_token":20}}`)
+					return
+				}
+				io.WriteString(w, `{"credits_float":8,"extra_info":{"input_token":300,"cache_read_token":130}}`)
+			})
+			if err := r.db.SaveSettings(map[string]string{"trae_settled_usage": "1"}); err != nil {
+				t.Fatal(err)
+			}
+			first, e := r.Serve(t.Context(), v5Round(1))
+			if e != nil {
+				t.Fatal(e)
+			}
+			if mode == "overlap" {
+				for key := range r.v5Sessions {
+					ex, prev := r.reserveV5(key)
+					r.reserveV5(key)
+					lease := settlementLease{r: r, v5: &v5Turn{billContinuation: true, baseline: prev.bill, exchange: ex}}
+					if lease.settle(t.Context(), r.accounts[key.account].Auth, prev.turn["user_message_id"], map[string]any{}) != nil {
+						t.Fatal("replaced session published a bill")
+					}
+					return
+				}
+				t.Fatal("no session")
+			}
+			second, e := r.Serve(t.Context(), v5Round(2))
+			if e != nil {
+				t.Fatal(e)
+			}
+			if mode == "no-baseline" {
+				if reads.Load() != 2 || first.Credits != nil || second.Credits != nil {
+					t.Fatal("invented bill")
+				}
+				third, err := r.Serve(t.Context(), v5Round(3))
+				if err != nil || third.Credits == nil || *third.Credits != 1 || reads.Load() != 3 {
+					t.Fatal("baseline did not recover", err, third, reads.Load())
+				}
+				return
+			}
+			if first.Credits == nil || *first.Credits != 6 || first.CachedTokens == nil || *first.CachedTokens != 40 {
+				t.Fatal(first)
+			}
+			if mode == "rollback" {
+				if second.Credits != nil {
+					t.Fatal("counter reset billed")
+				}
+				return
+			}
+			want, cache := 2., 50
+			if mode == "rejected" {
+				want, cache = 8, 43
+			}
+			if second.Credits == nil || *second.Credits != want || second.CachedTokens == nil || *second.CachedTokens != cache || reads.Load() != 2 {
+				t.Fatal(second, reads.Load())
 			}
 		})
 	}

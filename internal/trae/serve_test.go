@@ -2881,3 +2881,39 @@ func TestPartialBillIsNotSettled(t *testing.T) {
 		t.Fatal(n.Load(), usage)
 	}
 }
+
+func TestCatalogConcurrentRefreshUsesOneReadPerProduct(t *testing.T) {
+	var calls atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	r := fixtureRuntime(t, func(w http.ResponseWriter, q *http.Request) {
+		if calls.Add(1) == 2 {
+			close(started)
+		}
+		<-release
+		io.WriteString(w, `{"function_configs":[{"function":"chat_v3","config_info_list":[{"config_name":"updated","config_switch":true,"display_config":{"display_name":"Updated"}}]}]}`)
+	})
+	defer unblock()
+	a := &auth.Auth{UID: "fixture", Variant: "cn", AccessToken: "fixture", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	id := accountID(a.UID)
+	r.accounts[id] = taskAccount(a, "initial")
+	done := make(chan error, 1)
+	go func() { done <- r.RefreshAccount(t.Context(), id) }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatal("catalog did not start", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("catalog timeout")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := r.RefreshAccount(ctx, id); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("waiter did not cancel", err)
+	}
+	unblock()
+	if err := <-done; err != nil || calls.Load() != 2 || r.accounts[id].Catalogs["cn"][0].ConfigName != "updated" {
+		t.Fatal("overlapping refresh", err, calls.Load())
+	}
+}

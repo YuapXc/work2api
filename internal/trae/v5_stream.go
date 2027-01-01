@@ -56,6 +56,9 @@ type v5Turn struct {
 	historyBytes   int
 	historyUpdated bool
 	historySeen    map[string]bool
+
+	billContinuation bool
+	baseline         *settledRecord
 }
 
 func (v *v5Turn) canReplay() bool {

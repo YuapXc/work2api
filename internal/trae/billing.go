@@ -28,7 +28,7 @@ type settlementFlight struct {
 }
 type settlementLease struct {
 	r      *Runtime
-	fresh  bool
+	v5     *v5Turn
 	key    string
 	state  *settlementFlight
 	before settlementEntry
@@ -217,6 +217,9 @@ func (l *settlementLease) settle(ctx context.Context, a *auth.Auth, session stri
 		return value != nil && *value > 0 && (before == nil || *value > *before)
 	}
 	baseline := l.before.record
+	if l.v5 != nil && l.v5.baseline != nil {
+		baseline = *l.v5.baseline
+	}
 	var record *settledRecord
 	complete := false
 	delays := [...]time.Duration{150, 300, 550, 800, 900}
@@ -227,7 +230,7 @@ func (l *settlementLease) settle(ctx context.Context, a *auth.Auth, session stri
 		}
 		if next != nil {
 			record = next
-			if !l.fresh && (l.before.version == 0 && !own(*next) || settlementTotal(*next) < settlementTotal(baseline)) {
+			if l.v5 == nil && (l.before.version == 0 && !own(*next) || settlementTotal(*next) < settlementTotal(baseline)) {
 				break
 			}
 			if increased(next.cache, baseline.cache) || increased(next.credits, baseline.credits) {
@@ -248,16 +251,37 @@ func (l *settlementLease) settle(ctx context.Context, a *auth.Auth, session stri
 	if record == nil || parent.Err() != nil {
 		return nil
 	}
-	if l.fresh {
+	if l.v5 != nil {
 		if !complete {
 			return nil
 		}
-		// A v5 bill combines all rounds; the client sees only the first prompt.
-		if record.cache != nil && asked != nil && *asked > 0 && record.input != nil && *record.input > *asked {
-			cache := math.Round(*record.cache * *asked / *record.input)
-			record.cache = &cache
+		share := *record
+		if l.v5.billContinuation && l.v5.baseline != nil {
+			var ok bool
+			share, ok = settlementDelta(*record, baseline)
+			if !ok {
+				return nil
+			}
 		}
-		return applySettlement(*record, asked, usage)
+		if ex := l.v5.exchange; ex != nil {
+			l.r.mu.Lock()
+			defer l.r.mu.Unlock()
+			if l.r.v5Sessions[ex.key] != ex.next {
+				return nil
+			}
+			ex.next.bill = record
+		}
+		// A missing baseline must not disable billing for the rest of a
+		// session. Keep this observation but never charge its cumulative total.
+		if l.v5.billContinuation && l.v5.baseline == nil {
+			return nil
+		}
+		// Scale only the client's share. The next baseline stays cumulative.
+		if share.cache != nil && asked != nil && *asked > 0 && share.input != nil && *share.input > *asked {
+			cache := math.Round(*share.cache * *asked / *share.input)
+			share.cache = &cache
+		}
+		return applySettlement(share, asked, usage)
 	}
 	if !complete && l.before.version > 0 && settlementTotal(*record) >= settlementTotal(baseline) {
 		return nil
@@ -284,17 +308,25 @@ func (l *settlementLease) settle(ctx context.Context, a *auth.Auth, session stri
 	}
 	share := *record
 	if l.before.version > 0 {
-		for _, pair := range [][2]*float64{{record.credits, l.before.record.credits}, {record.cache, l.before.record.cache}, {record.input, l.before.record.input}, {record.output, l.before.record.output}} {
-			if pair[0] != nil && pair[1] != nil && *pair[0] < *pair[1] {
-				return nil
-			}
+		var ok bool
+		share, ok = settlementDelta(*record, baseline)
+		if !ok {
+			return nil
 		}
-		share = settledRecord{settlementDifference(record.credits, l.before.record.credits), settlementDifference(record.cache, l.before.record.cache), settlementDifference(record.input, l.before.record.input), settlementDifference(record.output, l.before.record.output)}
 	}
 	if l.state.overlap || !own(share) {
 		return nil
 	}
 	return applySettlement(share, asked, usage)
+}
+
+func settlementDelta(now, before settledRecord) (settledRecord, bool) {
+	for _, pair := range [][2]*float64{{now.credits, before.credits}, {now.cache, before.cache}, {now.input, before.input}, {now.output, before.output}} {
+		if pair[0] != nil && pair[1] != nil && *pair[0] < *pair[1] {
+			return settledRecord{}, false
+		}
+	}
+	return settledRecord{settlementDifference(now.credits, before.credits), settlementDifference(now.cache, before.cache), settlementDifference(now.input, before.input), settlementDifference(now.output, before.output)}, true
 }
 
 func applySettlement(share settledRecord, asked *float64, usage map[string]any) *float64 {

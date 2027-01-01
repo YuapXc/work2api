@@ -24,6 +24,8 @@ type v5SavedTool struct {
 }
 
 type v5Session struct {
+	// Raw cumulative bill, published with this exact session reservation.
+	bill         *settledRecord
 	at           time.Time
 	contextID    string
 	history      []string

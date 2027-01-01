@@ -522,7 +522,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 			report.EffectiveLimits = map[string]int{}
 			asked := r.rateAsked(ref.LocalID, identity)
 			scope := session
-			if image || invocation.Diagnostic || settledUsage && !consoleRoute {
+			if image || invocation.Diagnostic {
 				scope = ""
 			}
 			turn, first, fail, openErr := r.startV5(ctx, identity, identityInfo, body, ref, model, scope, &attempt)
@@ -538,7 +538,7 @@ func (r *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (report 
 				report.NoRouteReplay = true
 				if settledUsage && !consoleRoute && turn.messageID != "" {
 					billSession = turn.messageID
-					settlement = &settlementLease{r: r, fresh: true}
+					settlement = &settlementLease{r: r, v5: turn}
 				}
 				out, err := deliver(turn, &eventReader{v5: turn}, first, nil)
 				r.finishV5Session(turn, err == nil && out.Status == "ok" && ctx.Err() == nil)

@@ -24,6 +24,7 @@ import (
 )
 
 type accountState struct {
+	catalogRefresh           map[string]*provider.RefreshGate
 	task                     taskRoute
 	checkID                  string
 	ModelCooldowns           map[*auth.Auth]map[string]time.Time
@@ -430,49 +431,69 @@ func (r *Runtime) modelsLocked(requested map[string]bool) []provider.CatalogMode
 func (r *Runtime) RefreshAccount(ctx context.Context, id string) error {
 	r.mu.Lock()
 	a := r.accounts[id]
-	r.mu.Unlock()
 	if a == nil {
+		r.mu.Unlock()
 		return errors.New("账号不存在")
 	}
-	r.mu.Lock()
-	identities := make(map[string]*auth.Auth, len(a.Identities))
+	// Catalog refreshes can originate from the periodic job and the account
+	// page at once. Serialize publication per product and authorization.
+	if a.catalogRefresh == nil {
+		a.catalogRefresh = make(map[string]*provider.RefreshGate)
+	}
+	type target struct {
+		product  string
+		identity *auth.Auth
+		gate     *provider.RefreshGate
+	}
+	targets := make([]target, 0, len(a.Identities))
 	for product, identity := range a.Identities {
-		identities[product] = identity
+		if a.catalogRefresh[product] == nil {
+			a.catalogRefresh[product] = &provider.RefreshGate{}
+		}
+		targets = append(targets, target{product, identity, a.catalogRefresh[product]})
 	}
 	r.mu.Unlock()
 	var failures []error
-	for product, identity := range identities {
-		if err := r.ensureMaintenance(ctx, identity); err != nil {
-			r.markCatalogFailure(id, product, a)
-			failures = append(failures, err)
-			continue
-		}
-		fetch := func(ctx context.Context) error {
-			fingerprint := identity.MaintenanceIdentity()
-			models, err := r.client(ctx).FetchModels(identity)
-			r.observeMaintenance(identity, "catalog", fingerprint, err)
-			if err != nil {
-				return err
-			}
-			if identity.MaintenanceIdentity() != fingerprint {
-				return provider.ErrMaintenancePaused
-			}
-			return r.commitCatalog(id, product, identity, models)
-		}
-		ran, err := r.authGuard().Recover(ctx, id+":"+product+":catalog", identity.MaintenanceIdentity(), fetch)
-		if err == nil && !ran {
-			err = fetch(ctx)
-		}
+	for _, t := range targets {
+		identity, product := t.identity, t.product
+		err := t.gate.Do(ctx, identity.MaintenanceIdentity(), func(ctx context.Context) error {
+			return r.refreshCatalogProduct(ctx, id, product, a, identity)
+		})
 		if err != nil {
-			r.markCatalogFailure(id, product, a)
-			failures = append(failures, errors.New("Trae 模型目录刷新失败；保留上次成功目录"))
-			continue
+			failures = append(failures, err)
 		}
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	return errors.Join(failures...)
 }
+
+func (r *Runtime) refreshCatalogProduct(ctx context.Context, id, product string, a *accountState, identity *auth.Auth) error {
+	if err := r.ensureMaintenance(ctx, identity); err != nil {
+		r.markCatalogFailure(id, product, a)
+		return err
+	}
+	fetch := func(ctx context.Context) error {
+		fingerprint := identity.MaintenanceIdentity()
+		models, err := r.client(ctx).FetchModels(identity)
+		r.observeMaintenance(identity, "catalog", fingerprint, err)
+		if err != nil {
+			return err
+		}
+		if identity.MaintenanceIdentity() != fingerprint {
+			return provider.ErrMaintenancePaused
+		}
+		return r.commitCatalog(id, product, identity, models)
+	}
+	ran, err := r.authGuard().Recover(ctx, id+":"+product+":catalog", identity.MaintenanceIdentity(), fetch)
+	if err == nil && !ran {
+		err = fetch(ctx)
+	}
+	if err != nil {
+		r.markCatalogFailure(id, product, a)
+		return errors.New("Trae 模型目录刷新失败；保留上次成功目录")
+	}
+	return nil
+}
+
 func (r *Runtime) RefreshModels(ctx context.Context) error {
 	r.mu.Lock()
 	ids := []string{}
@@ -592,6 +613,13 @@ func (r *Runtime) importAccount(ctx context.Context, token string, opts map[stri
 	if previous != nil {
 		for product, identity := range previous.Identities {
 			state.Identities[product] = identity
+			// Preserve in-flight ownership for products whose login did not change.
+			if gate := previous.catalogRefresh[product]; product != a.Variant && gate != nil {
+				if state.catalogRefresh == nil {
+					state.catalogRefresh = make(map[string]*provider.RefreshGate)
+				}
+				state.catalogRefresh[product] = gate
+			}
 		}
 		for product, catalog := range previous.Catalogs {
 			state.Catalogs[product] = catalog
