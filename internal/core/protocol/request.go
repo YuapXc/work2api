@@ -584,8 +584,16 @@ func decodeBridgeRequest(protocol Protocol, input map[string]any, targets ...Pro
 			if !ok || jsonutil.StringAt(tool, "type") != "function" {
 				return request, fmt.Errorf("tools[%d] must be a function tool", i)
 			}
+			name := jsonutil.StringAt(tool, "name")
+			if name == "" {
+				tool = jsonutil.MapAt(tool, "function")
+				name = jsonutil.StringAt(tool, "name")
+				if name == "" {
+					return request, fmt.Errorf("tools[%d] must specify a function name", i)
+				}
+			}
 			request.Tools = append(request.Tools, bridgeTool{
-				Name:        jsonutil.StringAt(tool, "name"),
+				Name:        name,
 				Description: jsonutil.StringAt(tool, "description"),
 				Schema:      tool["parameters"],
 				Strict:      jsonutil.BoolAt(tool, "strict"),
@@ -1203,6 +1211,15 @@ func FunctionToolSubset(input map[string]any, from Protocol) (map[string]any, er
 	if from != Chat && from != Responses {
 		return input, nil
 	}
+	// The gateway already prepares Responses tools. Direct bridge callers
+	// may still supply a nested choice or an allowlist.
+	if choice, ok := input["tool_choice"].(map[string]any); from == Responses && ok && (choice["type"] == "allowed_tools" || choice["function"] != nil) {
+		var err error
+		input, _, err = normalizeResponseTools(input)
+		if err != nil {
+			return nil, err
+		}
+	}
 	rawTools, exists := input["tools"]
 	tools, ok := rawTools.([]any)
 	if exists && rawTools != nil && !ok {
@@ -1248,7 +1265,7 @@ func FunctionToolSubset(input map[string]any, from Protocol) (map[string]any, er
 			for _, raw := range tools {
 				tool, _ := raw.(map[string]any)
 				candidate := jsonutil.StringAt(tool, "name")
-				if from == Chat {
+				if from == Chat || candidate == "" {
 					candidate = jsonutil.StringAt(tool, "function", "name")
 				}
 				if tool["type"] == "function" && name != "" && name == candidate {

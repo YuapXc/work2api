@@ -56,10 +56,9 @@ func (g *toolGroup) describe(b *strings.Builder, flat string) int {
 
 // PrepareClientTools lowers request-local identities without mutating history.
 func PrepareClientTools(body map[string]any) (map[string]any, map[string]bool, map[string]NamespaceName, error) {
-	needsNamespace := false
-	for _, raw := range jsonutil.SliceAt(body, "tools") {
-		item, _ := raw.(map[string]any)
-		needsNamespace = needsNamespace || jsonutil.StringAt(item, "type") == "namespace"
+	body, needsNamespace, err := normalizeResponseTools(body)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	aliasMax := 0
 	for _, raw := range jsonutil.SliceAt(body, "input") {
