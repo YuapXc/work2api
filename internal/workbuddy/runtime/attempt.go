@@ -9,9 +9,9 @@ import (
 	"maps"
 	"reflect"
 	"strings"
-	"syscall"
 	"time"
 	"work2api/internal/core/provider"
+	"work2api/internal/httpx"
 	"work2api/internal/requestdiag"
 	"work2api/internal/streamwatch"
 	"work2api/internal/tokenusage"
@@ -420,7 +420,7 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 		meterDenied, bareMeter := false, false
 		if !started && !authorizationRetried && !authorizationProbed && ctx.Err() == nil && recoveryAvailable(ctx) &&
 			(rejected != nil && rejected.StatusCode == 550 && strings.TrimSpace(string(rejected.Raw)) == "" ||
-				err != nil && prepared.Size() >= 2<<20 && errors.Is(err, syscall.ECONNRESET)) {
+				err != nil && prepared.Size() >= 2<<20 && httpx.ConnectionReset(err)) {
 			if mgr := r.Manager(acc.UID); mgr != nil {
 				authorizationProbed = true
 				probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)

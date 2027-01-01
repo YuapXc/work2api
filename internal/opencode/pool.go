@@ -16,9 +16,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
+	"work2api/internal/httpx"
 	"work2api/internal/taskguard"
 )
 
@@ -337,7 +337,7 @@ func isProxyFailure(err error) bool {
 	if err == nil || isLocalDNSFailure(err) {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, syscall.ECONNREFUSED) {
+	if errors.Is(err, context.DeadlineExceeded) || httpx.ConnectionTimeout(err) || httpx.ConnectionRefused(err) {
 		return true
 	}
 	var timeout interface{ Timeout() bool }

@@ -14,10 +14,10 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"work2api/internal/core/provider"
+	"work2api/internal/httpx"
 	"work2api/internal/statebackup"
 	"work2api/internal/trae/auth"
 	"work2api/internal/trae/upstream"
@@ -41,7 +41,7 @@ func (r *Runtime) sendPreparedChat(ctx context.Context, identity *auth.Auth, bod
 
 func transientConnectError(err error) bool {
 	var timeout net.Error
-	return errors.As(err, &timeout) && timeout.Timeout() || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET)
+	return errors.As(err, &timeout) && timeout.Timeout() || httpx.ConnectionTimeout(err) || httpx.ConnectionRefused(err) || httpx.ConnectionReset(err)
 }
 
 func retryable(kind upstream.ErrKind) bool {
