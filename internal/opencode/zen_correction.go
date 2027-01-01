@@ -21,6 +21,7 @@ import (
 
 // Only the successful Zen attempt can supply the client and wire identity.
 type zenCorrection struct {
+	native    map[string]bool
 	client    *http.Client
 	req       *http.Request
 	attempts  int
@@ -36,7 +37,7 @@ func (rt *Runtime) correctZen(ctx context.Context, resp *http.Response, route Ro
 	if resp.Request != nil && resp.Request.URL != nil && *resp.Request.URL != *z.req.URL {
 		return resp, nil
 	}
-	turn := zenStubTurn(ctx, resp, route)
+	turn := zenStubTurn(ctx, resp, route, z.native)
 	if turn == nil {
 		return resp, nil
 	}
@@ -93,7 +94,7 @@ func (rt *Runtime) correctZen(ctx context.Context, resp *http.Response, route Ro
 	reply, err := doInferenceAttempt(&client, next, route.Protocol, time.Duration(rt.cfg.Performance.AttemptTimeoutSeconds)*time.Second)
 	streamwatch.AttemptResult(ctx, upstreamStatus(reply))
 	if err == nil && reply.StatusCode/100 == 2 {
-		z.repeated = zenStubTurn(ctx, reply, route)
+		z.repeated = zenStubTurn(ctx, reply, route, z.native)
 	}
 	return reply, err
 }
@@ -108,7 +109,7 @@ var errNotStub = errors.New("not a placeholder-only turn")
 
 // Stop peeking on the first answer, thought or ordinary tool. Replay the
 // exact prefix (including scanner read-ahead) if the turn is not eligible.
-func zenStubTurn(ctx context.Context, resp *http.Response, route Route) *stubTurn {
+func zenStubTurn(ctx context.Context, resp *http.Response, route Route, native map[string]bool) *stubTurn {
 	head := resp.Body
 	if b, ok := head.(*attemptBody); ok {
 		head = b.ReadCloser
@@ -137,7 +138,7 @@ func zenStubTurn(ctx context.Context, resp *http.Response, route Route) *stubTur
 		_, err = io.Copy(io.Discard, input)
 		raw = prefix.Bytes()
 	} else {
-		guard := stubGuard{proto: route.Protocol}
+		guard := stubGuard{proto: route.Protocol, native: native}
 		raw, usage, _, err = protocol.CollapseStreamWithRewrite(context.Background(), input, route.Protocol, route.ID, guard.check)
 		if !guard.stopped {
 			return nil
@@ -154,7 +155,7 @@ func zenStubTurn(ctx context.Context, resp *http.Response, route Route) *stubTur
 		return nil
 	}
 	turn := &stubTurn{usage: usage}
-	turn.history = turn.results(route.Protocol, obj)
+	turn.history = turn.results(route.Protocol, obj, native)
 	if len(turn.history) == 0 {
 		return nil
 	}
@@ -162,6 +163,7 @@ func zenStubTurn(ctx context.Context, resp *http.Response, route Route) *stubTur
 }
 
 type stubGuard struct {
+	native  map[string]bool
 	proto   protocol.Protocol
 	stopped bool
 	names   map[int]string
@@ -199,7 +201,7 @@ func (g *stubGuard) check(o map[string]any) error {
 					g.names = map[int]string{}
 				}
 				name := g.names[index] + jsonutil.StringAt(call, "function", "name")
-				if !slices.ContainsFunc(anonymousCoreTools, func(tool string) bool { return strings.HasPrefix(tool, name) }) {
+				if !slices.ContainsFunc(anonymousCoreTools, func(tool string) bool { return !g.native[tool] && strings.HasPrefix(tool, name) }) {
 					return errNotStub
 				}
 				g.names[index] = name
@@ -220,7 +222,8 @@ func (g *stubGuard) check(o map[string]any) error {
 		switch o["type"] {
 		case "message_start", "ping", "content_block_stop", "message_stop":
 		case "content_block_start":
-			if jsonutil.StringAt(o, "content_block", "type") != "tool_use" || !slices.Contains(anonymousCoreTools, jsonutil.StringAt(o, "content_block", "name")) {
+			name := jsonutil.StringAt(o, "content_block", "name")
+			if g.native[name] || jsonutil.StringAt(o, "content_block", "type") != "tool_use" || !slices.Contains(anonymousCoreTools, name) {
 				return errNotStub
 			}
 		case "content_block_delta":
@@ -237,7 +240,8 @@ func (g *stubGuard) check(o map[string]any) error {
 		switch o["type"] {
 		case "response.created", "response.in_progress", "response.function_call_arguments.delta", "response.function_call_arguments.done":
 		case "response.output_item.added", "response.output_item.done":
-			if jsonutil.StringAt(o, "item", "type") != "function_call" || !slices.Contains(anonymousCoreTools, jsonutil.StringAt(o, "item", "name")) {
+			name := jsonutil.StringAt(o, "item", "name")
+			if g.native[name] || jsonutil.StringAt(o, "item", "type") != "function_call" || !slices.Contains(anonymousCoreTools, name) {
 				return errNotStub
 			}
 		case "response.completed":
@@ -258,7 +262,7 @@ func stubOnlyFields(m map[string]any) bool {
 	return true
 }
 
-func (turn *stubTurn) results(proto protocol.Protocol, o map[string]any) []any {
+func (turn *stubTurn) results(proto protocol.Protocol, o map[string]any, native map[string]bool) []any {
 	var calls, results []any
 	switch proto {
 	case protocol.Chat:
@@ -306,7 +310,7 @@ func (turn *stubTurn) results(proto protocol.Protocol, o map[string]any) []any {
 			}
 			key = "call_id"
 		}
-		if !slices.Contains(anonymousCoreTools, name) {
+		if native[name] || !slices.Contains(anonymousCoreTools, name) {
 			return nil
 		}
 		id := jsonutil.StringAt(c, key)

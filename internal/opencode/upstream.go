@@ -743,12 +743,18 @@ func upstreamStatus(resp *http.Response) int {
 
 func newUpstreamRequest(ctx context.Context, baseURL string, proto protocol.Protocol, body []byte, ids RequestIDs, key string) (*http.Request, error) {
 	endpoint := strings.TrimRight(baseURL, "/") + protocol.Path(proto)
-	if strings.TrimRight(baseURL, "/") == "https://opencode.ai/inference" {
+	base := strings.TrimRight(baseURL, "/")
+	if proto == protocol.SystemOne {
+		switch base {
+		case "https://opencode.ai/inference", "https://opencode.ai/zen", "https://opencode.ai/zen/go", "https://opencode.ai/inference/systemone", "https://opencode.ai/inference/systemone/v1":
+			endpoint = "https://opencode.ai/inference/systemone/v1/systemone"
+		}
+	} else if base == zenInferenceBase {
 		family := "openai"
 		if proto == protocol.Anthropic {
 			family = "anthropic"
 		}
-		endpoint = strings.TrimRight(baseURL, "/") + "/" + family + protocol.Path(proto)
+		endpoint = base + "/" + family + protocol.Path(proto)
 	}
 	// The 2.x inference Messages endpoint uses the official client's beta
 	// query flag. Keep legacy Zen and custom endpoints unchanged.

@@ -33,6 +33,8 @@ type subscriptionState struct {
 	persistError bool
 	authMu       sync.Mutex
 	pending      *subscriptionPending
+	quotaGate    provider.RefreshGate
+	quota        subscriptionQuota
 }
 
 type subscriptionPending struct {
@@ -164,17 +166,86 @@ func (rt *Runtime) installSubscription(ctx context.Context, c *goauth.Connection
 	s := rt.subscription()
 	s.mu.Lock()
 	s.active, s.connection, s.loadError = c != nil, c, false
+	s.quota = subscriptionQuota{}
 	s.mu.Unlock()
 	return nil
 }
 
-func (rt *Runtime) subscriptionView() map[string]any {
+type subscriptionQuota struct {
+	owner            string
+	windows          map[string]goauth.UsageWindow
+	fetched, expires time.Time
+	failed           bool
+}
+
+// Only the administration view requests usage. Model selection and dispatch
+// never wait for a quota read, nor can an old read update a new connection.
+func (rt *Runtime) readSubscriptionQuota(ctx context.Context) error {
+	if err := rt.currentSubscriptionWriter(); err != nil {
+		return err
+	}
 	active, c := rt.subscriptionSnapshot()
-	v := map[string]any{"connected": active, "quota_known": false}
+	if !active || c == nil || c.NeedsLogin {
+		return errors.New("Go 订阅需要重新登录")
+	}
+	s := rt.subscription()
+	id := subscriptionUID(c)
+	return s.quotaGate.Do(ctx, id, func(ctx context.Context) error {
+		s.mu.RLock()
+		q := s.quota
+		current := s.connection
+		s.mu.RUnlock()
+		if current != c {
+			return errors.New("Go 订阅已变更，请重新查询")
+		}
+		if q.owner == id && time.Now().Before(q.expires) {
+			return nil
+		}
+		conn, err := rt.subscriptionConnection(ctx)
+		if err != nil || subscriptionUID(conn) != id {
+			return errors.New("请检查 Go 订阅的授权和组织")
+		}
+		client, err := rt.oauthClient()
+		if err != nil {
+			return err
+		}
+		windows, err := client.GoUsage(ctx, conn.Credential)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.connection != conn {
+			return errors.New("Go 订阅已变更，请重新查询")
+		}
+		now := time.Now()
+		if err == nil {
+			s.quota = subscriptionQuota{owner: id, windows: windows, fetched: now, expires: now.Add(time.Minute)}
+		} else {
+			if q.owner != id {
+				q = subscriptionQuota{}
+			}
+			q.owner, q.failed, q.expires = id, true, now.Add(15*time.Second)
+			s.quota = q
+		}
+		return nil
+	})
+}
+
+func (rt *Runtime) subscriptionView() map[string]any {
 	state := rt.subscription()
 	state.mu.RLock()
-	v["storage_error"] = state.persistError
-	state.mu.RUnlock()
+	defer state.mu.RUnlock()
+	active, c := state.active, state.connection
+	v := map[string]any{"connected": active, "quota_known": false, "storage_error": state.persistError}
+	if q := state.quota; c != nil && !c.NeedsLogin && q.owner != "" && q.owner == subscriptionUID(c) {
+		v["quota_known"] = len(q.windows) > 0
+		v["quota_windows"] = maps.Clone(q.windows)
+		v["quota_stale"] = q.failed || time.Now().After(q.expires)
+		if !q.fetched.IsZero() {
+			v["quota_fetched_at"] = q.fetched
+		}
+	}
 	if c != nil {
 		v["email"], v["organization"], v["expires_at"], v["models"], v["needs_login"] = c.Credential.Email, c.Credential.OrganizationName, c.Credential.ExpiresAt, len(c.Routes), c.NeedsLogin
 	} else if active {
@@ -185,6 +256,12 @@ func (rt *Runtime) subscriptionView() map[string]any {
 
 func (rt *Runtime) DeviceAuthorization(ctx context.Context, action string, body map[string]any) (map[string]any, error) {
 	s := rt.subscription()
+	if action == "quota" {
+		if err := rt.readSubscriptionQuota(ctx); err != nil {
+			return nil, err
+		}
+		return rt.subscriptionView(), nil
+	}
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
 	if err := rt.currentSubscriptionWriter(); err != nil {
@@ -297,7 +374,7 @@ func (rt *Runtime) DeviceAuthorization(ctx context.Context, action string, body 
 				return nil, errors.New("请选择本次授权允许的组织")
 			}
 		}
-		routes, err := client.Discover(ctx, credential)
+		routes, err := client.DiscoverAtLogin(ctx, credential)
 		if err != nil {
 			return nil, err
 		}

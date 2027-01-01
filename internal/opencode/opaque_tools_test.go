@@ -21,7 +21,7 @@ func TestAliasToolSearchResults(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := json.Marshal(input)
-	out, reverse := aliasClientTools(input, protocol.Anthropic, false, false)
+	out, reverse := aliasClientTools(input, protocol.Anthropic, false, false, nil)
 	alias := out["tools"].([]any)[0].(map[string]any)["name"].(string)
 	sent, _ := json.Marshal(out)
 	after, _ := json.Marshal(input)
@@ -71,7 +71,7 @@ func TestAnonymousOpaqueToolNamesPreserveContract(t *testing.T) {
 		}
 		body := map[string]any{"tools": defs, "tool_choice": choice}
 		before, _ := json.Marshal(body)
-		out, names := aliasClientTools(body, proto, true, true)
+		out, names := aliasClientTools(body, proto, true, true, nil)
 		if len(names) != 2 {
 			t.Fatal("not all tools aliased")
 		}
@@ -110,7 +110,7 @@ func TestAnonymousOpaqueToolNamesPreserveContract(t *testing.T) {
 				t.Fatal(response)
 			}
 		}
-		_, privateNames := aliasClientTools(body, proto, false, false)
+		_, privateNames := aliasClientTools(body, proto, false, false, nil)
 		if len(privateNames) != 0 {
 			t.Fatal("paid tool contract changed")
 		}
@@ -122,7 +122,7 @@ func TestClientToolPrefixDoesNotCollideWithReservedTool(t *testing.T) {
 		map[string]any{"type": "function", "function": map[string]any{"name": "she"}},
 		map[string]any{"type": "function", "function": map[string]any{"name": "other"}},
 	}}
-	out, names := aliasClientTools(body, protocol.Chat, false, true)
+	out, names := aliasClientTools(body, protocol.Chat, false, true, nil)
 	alias := anonymousToolName(protocol.Chat, out["tools"].([]any)[0])
 	if len(names) != 1 || names[alias] != "she" || anonymousToolName(protocol.Chat, out["tools"].([]any)[1]) != "other" {
 		t.Fatal("client tool prefix not isolated", names)
@@ -136,7 +136,7 @@ func TestClientToolPrefixDoesNotCollideWithReservedTool(t *testing.T) {
 	if writer.Finish() == nil {
 		t.Fatal("reserved tool became executable")
 	}
-	if _, privateNames := aliasClientTools(body, protocol.Chat, false, false); len(privateNames) != 0 {
+	if _, privateNames := aliasClientTools(body, protocol.Chat, false, false, nil); len(privateNames) != 0 {
 		t.Fatal("paid route aliased non-conflicting names", privateNames)
 	}
 }
@@ -181,7 +181,7 @@ func TestZenExactDescriptionsKeepToolContracts(t *testing.T) {
 			}
 			body := map[string]any{"tools": []any{tool}}
 			before, _ := json.Marshal(body)
-			out, _ := aliasClientTools(body, proto, false, false)
+			out, _ := aliasClientTools(body, proto, false, false, nil)
 			actual := out["tools"].([]any)[0].(map[string]any)
 			if proto == protocol.Chat {
 				actual = actual["function"].(map[string]any)
@@ -194,7 +194,7 @@ func TestZenExactDescriptionsKeepToolContracts(t *testing.T) {
 				t.Fatal("mutated input")
 			}
 			definition["description"] = description + " additional user instruction"
-			preserved, _ := aliasClientTools(body, proto, false, false)
+			preserved, _ := aliasClientTools(body, proto, false, false, nil)
 			raw, _ := json.Marshal(preserved)
 			if !strings.Contains(string(raw), "additional user instruction") {
 				t.Fatal("rewrote unknown description")
@@ -212,15 +212,15 @@ func TestFreeDescriptionsOnlyShapeTopLevel(t *testing.T) {
 		}
 		input := map[string]any{"tools": []any{tool}}
 		before, _ := json.Marshal(input)
-		shaped, _ := aliasClientTools(input, proto, false, true)
-		again, _ := aliasClientTools(shaped, proto, false, true)
+		shaped, _ := aliasClientTools(input, proto, false, true, nil)
+		again, _ := aliasClientTools(shaped, proto, false, true, nil)
 		a, _ := json.Marshal(shaped)
 		b, _ := json.Marshal(again)
 		after, _ := json.Marshal(input)
 		if string(before) != string(after) || string(a) != string(b) || !bytes.Contains(a, []byte("Read\u00a0a\u00a0file")) || !bytes.Contains(a, []byte("Keep normal spaces")) {
 			t.Fatal(string(a), string(b))
 		}
-		paid, _ := aliasClientTools(input, proto, false, false)
+		paid, _ := aliasClientTools(input, proto, false, false, nil)
 		v, _ := json.Marshal(paid)
 		if !bytes.Contains(v, []byte("Read a file")) {
 			t.Fatal(string(v))

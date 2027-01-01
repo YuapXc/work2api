@@ -212,6 +212,9 @@ func TestSubscriptionDeviceAuthorizationAndPersistence(t *testing.T) {
 		case "/console/api/orgs":
 			return subscriptionJSON(200, `[{"id":"org","name":"Org"},{"id":"other","name":"Other"}]`), nil
 		case "/console/api/v2/config":
+			if req.URL.RawQuery != "fresh=true" {
+				t.Error("stale login catalog")
+			}
 			if req.Header.Get("x-org-id") != "org" {
 				t.Error("wrong organization")
 			}
@@ -634,7 +637,7 @@ func TestOAuthOnlyConfigSurvivesDisconnectAndRestart(t *testing.T) {
 		t.Fatal("disconnected subscription active")
 	}
 	payload := map[string]any{"tools": []any{map[string]any{"type": "function", "function": map[string]any{"name": "echo", "parameters": map[string]any{"type": "object"}}}}}
-	aliased, names := aliasClientTools(payload, protocol.Chat, true, true)
+	aliased, names := aliasClientTools(payload, protocol.Chat, true, true, nil)
 	if len(names) != 1 {
 		t.Fatal(names)
 	}
@@ -644,4 +647,114 @@ func TestOAuthOnlyConfigSurvivesDisconnectAndRestart(t *testing.T) {
 		}
 	}
 	_ = aliased
+}
+
+func TestSystemOneOfficialPaths(t *testing.T) {
+	for base, want := range map[string]string{
+		"https://opencode.ai/inference":              "/inference/systemone/v1/systemone",
+		"https://opencode.ai/zen/":                   "/inference/systemone/v1/systemone",
+		"https://opencode.ai/zen/go":                 "/inference/systemone/v1/systemone",
+		"https://opencode.ai/inference/systemone/v1": "/inference/systemone/v1/systemone",
+		"https://example.invalid/zen":                "/zen/v1/systemone",
+	} {
+		req, err := newUpstreamRequest(t.Context(), base, protocol.SystemOne, nil, RequestIDs{}, "")
+		if err != nil || req.URL.Path != want || !strings.HasPrefix(base, req.URL.Scheme+"://"+req.URL.Host+"/") {
+			t.Fatal(req, err)
+		}
+	}
+}
+
+const goUsageFixture = `{"usage":{"rolling":{"status":"ok","percent":0,"resetsAt":"2030-01-02T03:04:05Z"},"weekly":{"status":"ok","percent":50.5,"resetsAt":"2030-01-03T03:04:05Z"},"monthly":{"status":"rate-limited","percent":100,"resetsAt":"2030-02-02T03:04:05Z"}}}`
+
+func TestSubscriptionQuotaScopeAndFailure(t *testing.T) {
+	var calls atomic.Int32
+	rt := subscriptionTestRuntime(t, func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != "https://opencode.ai/zen/go/v1/usage" || req.Header.Get("x-org-id") != "" || req.Header.Get("x-opencode-org-id") != "org" || req.Header.Get("Authorization") != "Bearer access-fixture" {
+			t.Error("wrong OAuth usage destination or headers")
+		}
+		if calls.Add(1) > 1 {
+			return subscriptionJSON(200, strings.Replace(goUsageFixture, "50.5", "101", 1)), nil
+		}
+		return subscriptionJSON(200, goUsageFixture), nil
+	})
+	if err := rt.installSubscription(t.Context(), subscriptionFixtureConnection()); err != nil {
+		t.Fatal(err)
+	}
+	if rt.subscriptionView()["quota_known"] != false || calls.Load() != 0 {
+		t.Fatal("unexpected request")
+	}
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			q, e := rt.DeviceAuthorization(t.Context(), "quota", nil)
+			if e != nil || q["quota_known"] != true || q["quota_stale"] != false {
+				t.Error(e, q)
+				return
+			}
+			if q["quota_windows"].(map[string]goauth.UsageWindow)["weekly"].Percent != 50.5 {
+				t.Error("wrong percent")
+			}
+		}()
+	}
+	wg.Wait()
+	if calls.Load() != 1 {
+		t.Fatal("duplicate reads", calls.Load())
+	}
+	s := rt.subscription()
+	s.mu.Lock()
+	s.quota.expires = time.Time{}
+	s.mu.Unlock()
+	for range 2 {
+		q, e := rt.DeviceAuthorization(t.Context(), "quota", nil)
+		if e != nil || q["quota_known"] != true || q["quota_stale"] != true || calls.Load() != 2 {
+			t.Fatal(q, e, calls.Load())
+		}
+	}
+	if _, e := rt.DeviceAuthorization(t.Context(), "disconnect", nil); e != nil || rt.subscriptionView()["quota_known"] != false {
+		t.Fatal("stale workspace usage", e)
+	}
+}
+
+func TestSubscriptionQuotaDiscardAfterReplacement(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	rt := subscriptionTestRuntime(t, func(req *http.Request) (*http.Response, error) {
+		close(started)
+		<-release
+		return subscriptionJSON(200, goUsageFixture), nil
+	})
+	if e := rt.installSubscription(t.Context(), subscriptionFixtureConnection()); e != nil {
+		t.Fatal(e)
+	}
+	done := make(chan error, 1)
+	go func() { done <- rt.readSubscriptionQuota(t.Context()) }()
+	<-started
+	other := subscriptionFixtureConnection()
+	other.Credential.OrganizationID = "other"
+	e := rt.installSubscription(t.Context(), other)
+	close(release)
+	if e != nil || <-done == nil || rt.subscriptionView()["quota_known"] != false {
+		t.Fatal("old usage survived replacement", e)
+	}
+}
+
+func TestSubscriptionDiscoveryAliases(t *testing.T) {
+	for _, path := range []string{"/zen/go", "/zen/go/v1", "/zen/go/other", "/zen/go?next=other"} {
+		rt := subscriptionTestRuntime(t, func(req *http.Request) (*http.Response, error) {
+			if req.URL.RawQuery != "" {
+				t.Error("refresh unexpectedly forced")
+			}
+			return subscriptionJSON(200, `{"providers":{"go":{"package":"@ai-sdk/openai-compatible","settings":{"baseURL":"https://opencode.ai`+path+`"},"models":{"m":{"modelID":"remote-m"}}}}}`), nil
+		})
+		c, e := rt.oauthClient()
+		if e != nil {
+			t.Fatal(e)
+		}
+		routes, e := c.Discover(t.Context(), subscriptionFixtureConnection().Credential)
+		want := path == "/zen/go" || path == "/zen/go/v1"
+		if (e == nil) != want || want && routes["m"].BaseURL != "https://opencode.ai/zen/go" {
+			t.Fatal(path, e, routes)
+		}
+	}
 }

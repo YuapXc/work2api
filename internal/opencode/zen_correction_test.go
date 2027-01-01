@@ -124,7 +124,7 @@ func TestZenStubProbePreservesPrefix(t *testing.T) {
 	for _, raw := range []string{okSSE, strings.Repeat(": heartbeat\n\n", 6000) + stubSSE, strings.Replace(stubSSE, `"re"`, `"mcp_real"`, 1)} {
 		resp := zenResponse(nil, 200, raw)
 		resp.Header.Set("Content-Type", "text/event-stream")
-		extra := zenStubTurn(t.Context(), resp, Route{Protocol: protocol.Chat})
+		extra := zenStubTurn(t.Context(), resp, Route{Protocol: protocol.Chat}, nil)
 		all, err := io.ReadAll(resp.Body)
 		if err != nil || extra != nil || !bytes.Equal(all, []byte(raw)) {
 			t.Fatal("probe lost bytes", len(all), len(raw))
@@ -140,7 +140,7 @@ func TestZenStubNative(t *testing.T) {
 		{protocol.Anthropic, `{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"a","name":"read","input":{}}]}`},
 		{protocol.Responses, `{"status":"completed","output":[{"type":"function_call","call_id":"a","name":"read","arguments":"{}"}]}`},
 	} {
-		turn := zenStubTurn(context.Background(), zenResponse(nil, 200, tc.raw), Route{Protocol: tc.proto})
+		turn := zenStubTurn(context.Background(), zenResponse(nil, 200, tc.raw), Route{Protocol: tc.proto}, nil)
 		if turn == nil {
 			t.Fatal(tc.proto)
 		}
@@ -211,7 +211,7 @@ func TestZenCorrectionNativeStreams(t *testing.T) {
 		}},
 	} {
 		resp := zenResponse(nil, 200, "data: "+strings.Join(tc.frames, "\n\ndata: ")+"\n\n")
-		turn := zenStubTurn(t.Context(), resp, Route{Protocol: tc.proto})
+		turn := zenStubTurn(t.Context(), resp, Route{Protocol: tc.proto}, nil)
 		if turn == nil || turn.last != "shell" || turn.usage.Input != 7 || turn.usage.Output != 4 {
 			t.Fatal(tc.proto, turn)
 		}
@@ -230,7 +230,77 @@ func TestZenCorrectionNoWaitForEnd(t *testing.T) {
 		writer.Close()
 	}()
 	resp := &http.Response{Body: reader, Header: http.Header{"Content-Type": {"text/event-stream"}}}
-	if zenStubTurn(ctx, resp, Route{Protocol: protocol.Chat}) != nil || ctx.Err() != nil {
+	if zenStubTurn(ctx, resp, Route{Protocol: protocol.Chat}, nil) != nil || ctx.Err() != nil {
 		t.Fatal("waited for stream end")
+	}
+}
+
+func TestNativeZenToolIsNotAPlaceholder(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		calls := 0
+		rt := zenFixture(t, true, func(q *http.Request) (*http.Response, error) {
+			calls++
+			var body map[string]any
+			if json.NewDecoder(q.Body).Decode(&body) != nil {
+				t.Fatal("request")
+			}
+			if tools := jsonutil.SliceAt(body, "tools"); len(tools) != 2 || anonymousToolName(protocol.Chat, tools[0]) != "read" {
+				t.Fatal(tools)
+			}
+			wire := stubChat
+			if stream {
+				wire = stubSSE
+			}
+			return zenResponse(q, 200, strings.Replace(wire, `"arguments":"{}"`, `"arguments":"{\"path\":\"demo\"}"`, 1)), nil
+		})
+		rt.cfg.Upstream.Anonymous = zenInferenceBase
+		w := httptest.NewRecorder()
+		req := zenFixtureRequest(w, stream)
+		req.Payload["tools"] = []any{map[string]any{"type": "function", "function": map[string]any{"name": "read", "parameters": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}}}}}
+		report, err := rt.Serve(t.Context(), req)
+		reply := w.Body.String()
+		if stream {
+			encoded, e := protocol.CollapseStream(w.Body, protocol.Chat, "fixture-free")
+			if e != nil {
+				t.Fatal(e)
+			}
+			reply = string(encoded)
+		}
+		if calls != 1 || err != nil || report.Status != "ok" || !strings.Contains(reply, `"name":"read"`) || !strings.Contains(reply, "demo") {
+			t.Fatal(calls, err, report, w.Body.String())
+		}
+	}
+}
+
+func TestZenV2NativeSchemaMatching(t *testing.T) {
+	for _, proto := range []protocol.Protocol{protocol.Chat, protocol.Responses, protocol.Anthropic} {
+		for name, key := range map[string]string{"read": "path", "edit": "path", "glob": "pattern", "grep": "pattern", "shell": "command"} {
+			for _, field := range []string{key, "file_path"} {
+				schema := map[string]any{"properties": map[string]any{field: map[string]any{"type": "string"}}}
+				fn := map[string]any{"name": name, "parameters": schema, "type": "function"}
+				if proto == protocol.Chat {
+					fn = map[string]any{"type": "function", "function": fn}
+				}
+				if proto == protocol.Anthropic {
+					delete(fn, "type")
+					delete(fn, "parameters")
+					fn["input_schema"] = schema
+				}
+				input := map[string]any{"tools": []any{fn}}
+				out, aliases := aliasClientTools(input, proto, true, true, nativeZenTools(input, proto))
+				wireName := anonymousToolName(proto, jsonutil.SliceAt(out, "tools")[0])
+				if field == key && wireName != name || field != key && aliases[wireName] != name {
+					t.Fatal(proto, name, field, wireName)
+				}
+			}
+		}
+	}
+}
+
+func TestNativeZenToolStopsCorrectionProbeImmediately(t *testing.T) {
+	guard := stubGuard{proto: protocol.Chat, native: map[string]bool{"read": true}}
+	chunk := map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{map[string]any{"function": map[string]any{"name": "re"}}}}}}}
+	if guard.check(chunk) != errNotStub {
+		t.Fatal("client tool was buffered for compatibility retry")
 	}
 }

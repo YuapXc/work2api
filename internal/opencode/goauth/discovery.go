@@ -30,10 +30,19 @@ type remoteProvider struct {
 }
 
 func (client *Client) Discover(ctx context.Context, credential Credential) (map[string]Route, error) {
+	return client.discover(ctx, credential, "/api/v2/config")
+}
+
+// A newly subscribed workspace can still have a cached pre-subscription catalog.
+func (client *Client) DiscoverAtLogin(ctx context.Context, credential Credential) (map[string]Route, error) {
+	return client.discover(ctx, credential, "/api/v2/config?fresh=true")
+}
+
+func (client *Client) discover(ctx context.Context, credential Credential, path string) (map[string]Route, error) {
 	if err := credential.Validate(); err != nil {
 		return nil, err
 	}
-	body, err := client.request(ctx, http.MethodGet, "/api/v2/config", nil, &credential)
+	body, err := client.request(ctx, http.MethodGet, path, nil, &credential)
 	if err != nil {
 		return nil, err
 	}
@@ -127,6 +136,8 @@ func normalizeBase(raw string, wireProtocol protocol.Protocol) (string, bool) {
 		}
 	}
 	switch path {
+	case "/zen/go", "/zen/go/v1":
+		return "https://opencode.ai/zen/go", true
 	case "/inference/go/openai", "/inference/go/openai/v1":
 		if wireProtocol == protocol.Anthropic {
 			return "", false

@@ -9,6 +9,7 @@ const state = ref<Record<string, any>>({})
 const busy = ref(false)
 const error = ref('')
 const organization = ref('')
+const windows = { rolling: '滚动窗口', weekly: '每周窗口', monthly: '每月窗口' }
 let timer: ReturnType<typeof setTimeout> | undefined
 let request: AbortController | undefined
 let alive = true
@@ -35,7 +36,7 @@ async function perform(action: string) {
     if (!alive) return
     if (result.pending?.id !== pendingID) organization.value = ''
     state.value = result
-    if (!result.pending && action !== 'status') emit('changed')
+    if (!result.pending && action !== 'status' && action !== 'quota') emit('changed')
   } catch (e: any) {
     if (alive && !controller.signal.aborted) error.value = e.response?.data?.error?.message || 'Go 订阅授权暂不可用，请重试'
   } finally {
@@ -69,7 +70,20 @@ onUnmounted(() => {
       <span class="text-micro text-muted">{{ state.needs_login ? '需要重新登录' : state.connected ? '已连接' : '未连接' }}</span>
     </div>
     <p v-if="state.connected" class="break-words text-small text-muted">{{ state.organization || state.email }}<span v-if="state.models"> · {{ state.models }} 个模型</span></p>
-    <p class="text-micro text-faint">订阅登录期间暂停手动 Go Key 备用；断开后恢复。只使用官方订阅通道，不自动转按量付费，额度显示为未知。</p>
+    <p class="text-micro text-faint">订阅登录期间暂停手动 Go Key 备用；断开后恢复。只使用官方订阅通道，不自动转按量付费。</p>
+    <div v-if="state.connected && !state.needs_login && !state.pending" class="space-y-1 text-micro text-muted">
+      <div class="flex flex-wrap items-center gap-2">
+        <WButton size="sm" variant="ghost" :disabled="busy" @click="perform('quota')">查询工作区用量</WButton>
+        <span v-if="state.quota_fetched_at">更新于 {{ new Date(state.quota_fetched_at).toLocaleString() }}</span>
+        <span v-if="state.quota_stale" class="text-warn">{{ state.quota_known ? '上次读数，仅供参考' : '暂时无法获取用量' }}</span>
+      </div>
+      <template v-if="state.quota_known">
+        <p v-for="(label, key) in windows" :key="key">
+          {{ label }}已用 {{ state.quota_windows[key].percent }}% · {{ new Date(state.quota_windows[key].resets_at).toLocaleString() }} 重置
+          <span v-if="state.quota_windows[key].status === 'rate-limited'" class="text-warn">已限流</span>
+        </p>
+      </template>
+    </div>
     <p v-if="state.storage_error" class="text-micro text-warn">授权已续期，但凭据保存失败，请检查服务器目录权限。</p>
     <template v-if="state.pending">
       <div class="flex flex-wrap items-center gap-3 text-small">

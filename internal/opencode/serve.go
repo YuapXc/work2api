@@ -144,7 +144,11 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 
 	free := rt.catalog.IsFreeModel(model) && !(subscriptionModel && route.Tier == TierGo)
 	compatibilityTools := route.Anonymous || free
-	payload, toolNames := aliasClientTools(payload, external, route.Anonymous, compatibilityTools)
+	var native map[string]bool
+	if route.GoZenFree || route.Anonymous && strings.TrimRight(rt.anonymousBase(), "/") == zenInferenceBase {
+		native = nativeZenTools(payload, external)
+	}
+	payload, toolNames := aliasClientTools(payload, external, route.Anonymous, compatibilityTools, native)
 	payload = describeClientTools(payload, external, toolNames, compatibilityTools)
 	var aliasWriter *toolAliasWriter
 	var heard func(protocol.Usage)
@@ -161,7 +165,9 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 		}
 		if compatibilityTools {
 			for _, name := range anonymousCoreTools {
-				blocked[name] = true
+				if !native[name] {
+					blocked[name] = true
+				}
 			}
 		}
 		aliasWriter = &toolAliasWriter{ResponseWriter: w, names: toolNames, blocked: blocked}
@@ -183,7 +189,7 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 	requestCtx, cancel := context.WithTimeout(ctx, time.Duration(rt.cfg.Retry.TimeoutSeconds)*time.Second)
 	defer cancel()
 	if compatibilityTools && rt.cfg.Retry.MaxAttempts > 1 && rt.ZenCorrectionEnabled != nil && rt.ZenCorrectionEnabled() {
-		ids.correction = &zenCorrection{}
+		ids.correction = &zenCorrection{native: native}
 	}
 	resp, upstreamRoute, err := rt.doUpstream(requestCtx, route, bodies, ids)
 	if z := ids.correction; z != nil && err == nil && resp != nil && resp.StatusCode/100 == 2 && upstreamRoute.Tier == TierZen && z.attempts < rt.cfg.Retry.MaxAttempts {

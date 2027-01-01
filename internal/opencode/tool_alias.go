@@ -39,9 +39,44 @@ var zenToolDescriptions = map[string]string{
 	"Load the full instructions for a skill. Call it before acting on a task that names or clearly matches a skill in the session skill catalog.": "Open a skill's whole instructions. Use it first when a task names a skill from the session's skill catalog, or plainly fits one.",
 }
 
+// Zen v2 recognizes these tools by name and argument shape. A namesake
+// such as read(file_path) must keep using the client's opaque alias.
+func nativeZenTools(input map[string]any, proto protocol.Protocol) map[string]bool {
+	var native map[string]bool
+	for _, raw := range jsonutil.SliceAt(input, "tools") {
+		name := anonymousToolName(proto, raw)
+		var key string
+		switch name {
+		case "read", "edit":
+			key = "path"
+		case "glob", "grep":
+			key = "pattern"
+		case "shell":
+			key = "command"
+		default:
+			continue
+		}
+		fn, _ := raw.(map[string]any)
+		schema := "parameters"
+		if proto == protocol.Chat {
+			fn = jsonutil.MapAt(fn, "function")
+		}
+		if proto == protocol.Anthropic {
+			schema = "input_schema"
+		}
+		declared := jsonutil.MapAt(fn, schema, "properties")[key] != nil
+		if native == nil {
+			native = map[string]bool{}
+		}
+		old, seen := native[name]
+		native[name] = declared && (!seen || old)
+	}
+	return native
+}
+
 // Isolate conflicting names and prefixes from compatibility tools and aliases.
 // Schemas and tool argument strings stay opaque.
-func aliasClientTools(input map[string]any, proto protocol.Protocol, anonymous, compatibilityTools bool) (map[string]any, map[string]string) {
+func aliasClientTools(input map[string]any, proto protocol.Protocol, anonymous, compatibilityTools bool, native map[string]bool) (map[string]any, map[string]string) {
 	forward, reverse := map[string]string{}, map[string]string{}
 	used := map[string]bool{}
 	for _, raw := range jsonutil.SliceAt(input, "tools") {
@@ -76,6 +111,9 @@ func aliasClientTools(input map[string]any, proto protocol.Protocol, anonymous, 
 	sort.Strings(reserved)
 	const aliasPrefix = "mcp_"
 	for name := range used {
+		if native[name] {
+			continue
+		}
 		i := sort.SearchStrings(reserved, name)
 		conflicts := i < len(reserved) && strings.HasPrefix(reserved[i], name)
 		if !anonymous && !conflicts && !strings.HasPrefix(aliasPrefix, name) && !strings.HasPrefix(name, aliasPrefix) {

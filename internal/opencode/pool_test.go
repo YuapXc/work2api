@@ -40,7 +40,7 @@ func TestUpstreamCompatibilityAndToolAliases(t *testing.T) {
 			}
 			body := map[string]any{"tools": []any{definition}, "messages": []any{map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"function": map[string]any{"name": "read", "arguments": `{"name":"read"}`}}}}}}
 			original, _ := json.Marshal(body)
-			lowered, names := aliasClientTools(body, proto, false, false)
+			lowered, names := aliasClientTools(body, proto, false, false, nil)
 			if len(names) != 1 {
 				t.Fatal("client tool not aliased")
 			}
@@ -506,7 +506,7 @@ func TestLiveOpenCodeCompatibility(t *testing.T) {
 		payload["model"] = "opencode/" + model
 		payload["stream"] = true
 		streamed := invoke(payload)
-		_, aliases := aliasClientTools(payload, external, false, false)
+		_, aliases := aliasClientTools(payload, external, false, false, nil)
 		for _, line := range strings.Split(streamed.Body.String(), "\n") {
 			if !strings.HasPrefix(line, "data:") {
 				continue
