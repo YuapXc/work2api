@@ -609,14 +609,15 @@ func estimateInputTokens(body map[string]any) int {
 	if tools := body["tools"]; tools != nil {
 		textBytes += estimateJSONBytes(tools)
 	}
-	// Restore the old byte/4 baseline rather than reducing CJK estimates using
-	// an uncalibrated coefficient. Images/audio require a model-specific counter.
+	// Keep the text byte/4 baseline. Media is estimated in equivalent bytes.
 	return textBytes/4 + nMsg*4 + 4
 }
-func estimateJSONBytes(v any) int { b, _ := json.Marshal(v); return len(b) }
 func estimateContentBytes(v any) int {
 	switch x := v.(type) {
 	case string:
+		if mediaURI(x) {
+			return mediaEstimateBytes
+		}
 		return len(x)
 	case []any:
 		n := 0
@@ -626,8 +627,11 @@ func estimateContentBytes(v any) int {
 		return n
 	case map[string]any:
 		switch x["type"] {
-		case "image", "image_url", "input_image", "audio", "input_audio":
-			return 0
+		case "image", "document", "image_url", "input_image", "audio", "input_audio":
+			if mediaBlock(x) {
+				return mediaEstimateBytes
+			}
+			return estimateContentBytes(x["text"]) + estimateContentBytes(x["content"])
 		case "tool_use":
 			return len(toStrLoose(x["name"])) + estimateJSONBytes(x["input"])
 		case "tool_result":

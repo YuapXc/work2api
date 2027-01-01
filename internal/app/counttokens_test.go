@@ -26,7 +26,32 @@ func TestCountTokensCJKBaselineAndMissingFields(t *testing.T) {
 		t.Fatalf("nested tool result changed text count: %d != %d", got, withTools)
 	}
 	image := map[string]any{"type": "image", "source": map[string]any{"type": "base64", "data": strings.Repeat("a", 10000)}}
-	if estimateContentBytes(image) != 0 {
-		t.Fatal("image base64 must not be counted as text")
+	if estimateContentBytes(image) != mediaEstimateBytes {
+		t.Fatal("image base64 must use the fixed media estimate")
+	}
+}
+
+func TestMediaTokenBudget(t *testing.T) {
+	data := strings.Repeat("A", 1<<20)
+	uri := "data:image/png;base64," + data
+	for _, block := range []any{
+		map[string]any{"type": "input_image", "image_url": uri},
+		map[string]any{"type": "image_url", "image_url": map[string]any{"url": uri}},
+		map[string]any{"type": "input_audio", "input_audio": map[string]any{"data": data}},
+		map[string]any{"type": "document", "source": map[string]any{"type": "base64", "data": data[:256] + "\r\n" + data[256:]}},
+		map[string]any{"type": "tool_result", "content": uri},
+	} {
+		if got := estimateContentBytes(block); got != mediaEstimateBytes {
+			t.Fatal(got)
+		}
+	}
+	args := map[string]any{"attachments": []any{uri, uri}}
+	if n := estimateContentBytes(map[string]any{"type": "tool_use", "input": args}); n != 2*mediaEstimateBytes+len(`{"attachments":["",""]}`) || args["attachments"].([]any)[0] != uri {
+		t.Fatal(n)
+	}
+	for _, s := range []string{"data:image/png;base64,abc", uri + " invalid", data, "data:text/plain;base64," + data, "example: " + uri, uri + "=AA=", "data:,a"} {
+		if estimateContentBytes(s) != len(s) {
+			t.Fatal("ordinary text miscounted")
+		}
 	}
 }
