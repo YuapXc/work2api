@@ -199,6 +199,11 @@ func (rt *Runtime) Serve(ctx context.Context, req provider.ServeRequest) (result
 			aliasWriter.ResponseWriter = &toolAliasWriter{ResponseWriter: aliasWriter.ResponseWriter, prior: &z.first, external: external}
 		}
 	}
+	// No further correction can be sent. Don't keep GetBody (and the
+	// encoded conversation it closes over) alive while the reply streams.
+	if z := ids.correction; z != nil {
+		z.req = nil
+	}
 	if err != nil {
 		if errors.Is(err, streamwatch.ErrResponseTooLarge) {
 			return responseTooLarge(w, external, ids.Request, provider.UsageReport{}), err
