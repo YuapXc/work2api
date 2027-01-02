@@ -9,6 +9,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 	"work2api/internal/core/provider"
 	"work2api/internal/requestdiag"
 	"work2api/internal/streamwatch"
@@ -376,6 +377,7 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 	if o.cfg.ChannelMetadataCompat {
 		maxCompatLevel = 2
 	}
+	hold := holdScope(ctx)
 	for attempt := 0; ; attempt++ {
 
 		SessionPhase(ctx, false)
@@ -422,6 +424,11 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 				acc = selected
 				if acc == nil {
 					return acc, errBody(503, "账号暂不可用", "model_unavailable")
+				}
+				if hold != "" {
+					if paused := o.ended.check(hold+"|"+siterouting.ProfileSite(acc.Profile), "", time.Now()); paused != nil {
+						return acc, paused
+					}
 				}
 				// A private account may be moved to shared-only while this request
 				// waits. Recheck ownership after waiting, before reading credentials.
@@ -515,6 +522,12 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 			d.BillingDomain = siterouting.ProfileSite(acc.Profile)
 			d.BillingCoefficient = price
 		}
+		var holdKey string
+		if hold != "" {
+			holdKey = hold + "|" + siterouting.ProfileSite(acc.Profile)
+		}
+		budget.holdKey = holdKey
+		budget.newRevocation = false
 		attemptManager := o.Manager(acc.UID)
 		started, err := o.RunOnce(ctx, acc, attemptBody, sink)
 		if started && err != nil {
@@ -556,7 +569,7 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return acc, err
 		}
-		if aerr, ok := err.(*apiError); ok && (aerr.Status == 429 || aerr.Status == 401 || aerr.Status == 403 || aerr.Status == 503) {
+		if aerr, ok := err.(*apiError); ok && (aerr.Status == 429 || aerr.Status == 401 || aerr.Status == 403 || aerr.Status == 451 || aerr.Status == 503) {
 			return acc, err
 		}
 		if upstreamErr && ue.StatusCode == 429 && ClassifyUpstream(ue.StatusCode, ue.Raw, ue.Header) == ErrModelQueue {
@@ -659,6 +672,17 @@ func (o *Runtime) OpenUpstreamScoped(ctx context.Context, acc *pool.Account, bod
 
 		// 分类并对该账号施加处罚（禁用/负缓存/冷却/不罚），返回是否应换号。
 		act := o.penalizeAccount(acc, model, ue, attemptManager, free)
+		if holdKey != "" && budget.newRevocation {
+			// The manager already retired this credential. Preserve normal
+			// first-account handover, without disabling a replacement login.
+			act.Rotate, act.FailFast = true, false
+		}
+		if holdKey != "" && o.Manager(acc.UID) == attemptManager && (budget.newRevocation || act.Disable && ClassifyUpstream(ue.StatusCode, ue.Raw, ue.Header) == ErrSessionDead) {
+			if paused := o.ended.check(holdKey, acc.UID, time.Now()); paused != nil {
+				o.Sessions.unbindAttempt(sessionKey, acc.UID, call)
+				return acc, paused
+			}
+		}
 		if act.FailFast || !act.Rotate {
 			return acc, err
 		}

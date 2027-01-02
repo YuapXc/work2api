@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -111,6 +112,9 @@ type refreshTask struct {
 }
 
 var ErrLoginRequired = errors.New("账号登录态失效，请重新授权")
+
+// Only the caller that initiated a newly revoked refresh receives this marker.
+var ErrNewRevocation = fmt.Errorf("%w", ErrLoginRequired)
 var ErrCredentialsChanged = errors.New("账号凭据已变更，请重试")
 
 // NewManager returns a credential manager for one *.info file.
@@ -760,6 +764,7 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 		m.refusal = renewalRefusal{}
 	}
 	task := m.flight
+	owner := task == nil
 	var rejectedHash [32]byte
 	if len(rejected) > 0 {
 		token, _ := s.Auth["accessToken"].(string)
@@ -882,6 +887,14 @@ func (m *Manager) ensureFresh(ctx context.Context, force bool, rejected ...strin
 			m.mu.Unlock()
 			if usable {
 				return nil
+			}
+		}
+		if owner && errors.Is(task.err, ErrLoginRequired) {
+			m.mu.Lock()
+			revoked := m.revokedIdentity == identity && !m.retired
+			m.mu.Unlock()
+			if revoked {
+				return ErrNewRevocation
 			}
 		}
 		return task.err

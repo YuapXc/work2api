@@ -28,9 +28,11 @@ import (
 
 type recoveryBudgetKey struct{}
 type recoveryBudget struct {
-	remaining    int
-	noReplay     bool
-	pendingUsage map[string]any
+	holdKey       string
+	newRevocation bool
+	remaining     int
+	noReplay      bool
+	pendingUsage  map[string]any
 }
 
 const maxFailoverAttempts = 5
@@ -60,6 +62,11 @@ type AttemptOptions struct {
 }
 
 func (r *Runtime) headers(ctx context.Context, acc *pool.Account, localNetwork func(error) bool) (map[string]string, error) {
+	if b, _ := ctx.Value(recoveryBudgetKey{}).(*recoveryBudget); b != nil && b.holdKey != "" {
+		if paused := r.ended.check(b.holdKey, "", time.Now()); paused != nil {
+			return nil, paused
+		}
+	}
 	mgr := r.Manager(acc.UID)
 	if mgr == nil {
 		return nil, &provider.DispatchError{Status: 503, Message: "账号凭据不可用", Type: "auth_error"}
@@ -73,6 +80,11 @@ func (r *Runtime) headers(ctx context.Context, acc *pool.Account, localNetwork f
 			return nil, ctx.Err()
 		}
 		if errors.Is(err, credentials.ErrLoginRequired) || errors.Is(err, credentials.ErrRenewalPaused) {
+			if errors.Is(err, credentials.ErrNewRevocation) {
+				if b, _ := ctx.Value(recoveryBudgetKey{}).(*recoveryBudget); b != nil {
+					b.newRevocation = true
+				}
+			}
 			return nil, &upstream.UpstreamError{StatusCode: 401, Raw: []byte(`{"error":{"message":"账号凭据失效，请重新授权","type":"auth_error"}}`)}
 		}
 		if localNetwork != nil && localNetwork(err) {
@@ -452,6 +464,11 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 		if mgr == nil {
 			return started, err
 		}
+		if b, _ := ctx.Value(recoveryBudgetKey{}).(*recoveryBudget); b != nil && b.holdKey != "" {
+			if paused := r.ended.check(b.holdKey, "", time.Now()); paused != nil {
+				return started, paused
+			}
+		}
 		recoverAuth := mgr.RecoverChatAuthorization
 		if bareMeter || !meterDenied && bareChatDenial(rejected) {
 			recoverAuth = mgr.RecoverBareAuthorization
@@ -464,6 +481,11 @@ func (r *Runtime) Stream(ctx context.Context, acc *pool.Account, body map[string
 				return started, ctx.Err()
 			}
 			if errors.Is(refreshErr, credentials.ErrLoginRequired) || errors.Is(refreshErr, credentials.ErrRenewalPaused) {
+				if errors.Is(refreshErr, credentials.ErrNewRevocation) {
+					if b, _ := ctx.Value(recoveryBudgetKey{}).(*recoveryBudget); b != nil {
+						b.newRevocation = true
+					}
+				}
 				return started, chatAuthorizationError("账号登录态失效，请重新授权")
 			}
 			return started, chatAuthorizationError("凭据暂时续期失败，请稍后重试")

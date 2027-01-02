@@ -927,6 +927,9 @@ func (w *routeWriter) canTryNext(model string) bool {
 	}
 	channel, _, _ := strings.Cut(physicalModel(model), "/")
 	code := strings.Trim(string(body.Error.Code), `"`)
+	if channel == "workbuddy" && w.status == 451 {
+		return code == "conversation_held" && body.Error.Type == "invalid_request_error"
+	}
 	if channel == "workbuddy" && (w.status == 403 || w.status == 404) {
 		return w.status == 403 && code == "11158" && body.Error.Type == "model_not_allowed" ||
 			w.status == 404 && code == "11102" && body.Error.Type == "model_unavailable"

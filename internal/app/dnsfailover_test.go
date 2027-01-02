@@ -1980,3 +1980,64 @@ func TestSharedErrorStorageUsesOnlyStructuredMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkBuddyConversationHandover(t *testing.T) {
+	var chats, renewals int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "refresh") {
+			renewals++
+			io.WriteString(w, `{"code":12153,"msg":"refresh token revoked"}`)
+			return
+		}
+		chats++
+		if chats <= 2 {
+			w.WriteHeader(401)
+			io.WriteString(w, `{"code":12153}`)
+			return
+		}
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
+	}))
+	defer srv.Close()
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig.ServerName = "example.com"
+	tr.DialContext = func(ctx context.Context, n, a string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, n, srv.Listener.Addr().String())
+	}
+	old := http.DefaultTransport
+	http.DefaultTransport = tr
+	defer func() { http.DefaultTransport = old; tr.CloseIdleConnections() }()
+	o, _ := newDNSFailoverOrch(t, &failingUpstream{})
+	creds := map[string]pool.Credential{}
+	for _, uid := range []string{"one", "two", "three"} {
+		path := filepath.Join(t.TempDir(), "account.info")
+		raw, _ := json.Marshal(map[string]any{"auth": map[string]any{"accessToken": uid, "refreshToken": "r-" + uid, "domain": "www.workbuddy.cn", "expiresAt": time.Now().Add(time.Hour).UnixMilli()}, "account": map[string]any{"uid": uid}})
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		m := credentials.NewManager(path)
+		o.wb.Managers[uid] = m
+		creds[uid] = m
+	}
+	o.wb.Pool = pool.New(creds, "")
+	o.wb.Catalog = models.NewWithCatalogClient(o.wb.Pool, o.db, &http.Client{Transport: catalogTransport{}})
+	o.wb.Catalog.Refresh()
+	o.wb.UpstreamClient = upstream.NewClient(&http.Client{Transport: tr})
+	s := NewServer(o)
+	call := func(id string) *httptest.ResponseRecorder {
+		body := map[string]any{"model": "test-model", "session_id": id, "messages": []any{map[string]any{"role": "user", "content": "test"}}}
+		r := wbruntime.WithRequestSessionIdentity(httptest.NewRequest("POST", "/v1/chat/completions", nil), body)
+		w := httptest.NewRecorder()
+		s.dispatchRuntimeTo(w, r, provider.ProtocolChat, body, &Principal{AppID: 7})
+		return w
+	}
+	for range 2 {
+		w := call("held")
+		if w.Code != 451 || !strings.Contains(w.Body.String(), "conversation_held") || chats != 2 || renewals != 2 {
+			t.Fatal(w.Code, w.Body.String(), chats, renewals)
+		}
+	}
+	if w := call("other"); w.Code != 200 || chats != 3 || renewals != 2 {
+		t.Fatal(w.Code, w.Body.String(), chats, renewals)
+	}
+}

@@ -139,8 +139,8 @@ func TestRevokedRefreshTokenIsNotUsedAgain(t *testing.T) {
 		attempts.Add(1)
 		return refreshResponse(req, `{"code":12153,"msg":"invalid_grant: refresh token revoked"}`), nil
 	})}
-	for range 2 {
-		if _, err := m.GetChatHeadersContext(t.Context()); !errors.Is(err, ErrLoginRequired) {
+	for i := range 2 {
+		if _, err := m.GetChatHeadersContext(t.Context()); !errors.Is(err, ErrLoginRequired) || errors.Is(err, ErrNewRevocation) != (i == 0) {
 			t.Fatal(err)
 		}
 	}
