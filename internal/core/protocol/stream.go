@@ -489,6 +489,12 @@ func forwardStream(ctx context.Context, w http.ResponseWriter, reader io.Reader,
 	var copyErr error
 	var encoded []byte
 	var rewriteErr error
+	if protocol == Responses {
+		var completed completedItems
+		observer.parser.captureResponsesEvent = func(kind string, event map[string]any) {
+			encoded = completed.fill(kind, event, observer.frameBytes)
+		}
+	}
 	if protocol == Chat && rewrite != nil {
 		observer.parser.rewrite = func(value map[string]any) error {
 			var changed bool
@@ -667,10 +673,11 @@ func ReplaceSSEData(frame, payload []byte) []byte {
 }
 
 type streamUsageObserver struct {
-	onFrame func([]byte) error
-	empty   bool
-	loop    bool
-	parser  *bridgeStreamParser
+	frameBytes int
+	onFrame    func([]byte) error
+	empty      bool
+	loop       bool
+	parser     *bridgeStreamParser
 	SSEBuffer
 	usage    Usage
 	reported bool
@@ -801,6 +808,7 @@ func (observer *streamUsageObserver) ErrorTermination() bool { return observer.e
 func (observer *streamUsageObserver) ParseError() error { return observer.parseErr }
 
 func (observer *streamUsageObserver) consume(frame []byte) {
+	observer.frameBytes = len(frame)
 	handle := func(eventName, data string) error {
 		events, err := observer.parser.Parse(eventName, data)
 		if err != nil {

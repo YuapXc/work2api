@@ -120,7 +120,7 @@ func (s *Server) Handler() http.Handler {
 	s.mountAdmin(mux)
 	s.mountPortal(mux)
 	s.mountWebUI(mux)
-	return s.hostGuard(s.stateGuard(s.observeCalls(s.adminGuard(s.portalGuard(s.requestGuard(mux))))))
+	return messagesErrors(s.hostGuard(s.stateGuard(s.observeCalls(s.adminGuard(s.portalGuard(s.requestGuard(mux)))))))
 }
 
 func (s *Server) stateGuard(next http.Handler) http.Handler {
