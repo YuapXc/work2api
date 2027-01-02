@@ -17,6 +17,7 @@ type TextToolPart struct {
 	Calls []any
 }
 type TextToolParser struct {
+	Allowed            map[string]bool // nil preserves unrestricted text recovery
 	prefix             string
 	headerPosition     int
 	pending            []byte
@@ -31,6 +32,12 @@ type TextToolParser struct {
 }
 
 func (p *TextToolParser) Feed(text string, final bool) ([]TextToolPart, error) {
+	if p.Allowed != nil && len(p.Allowed) == 0 {
+		if text == "" {
+			return nil, nil
+		}
+		return []TextToolPart{{Text: text}}, nil
+	}
 	if !p.initialized {
 		p.start = true
 		p.initialized = true
@@ -139,7 +146,11 @@ func (p *TextToolParser) Feed(text string, final bool) ([]TextToolPart, error) {
 		if !end {
 			continue
 		}
+		before := p.next
 		calls, err := p.calls(p.pending)
+		if len(calls) == 0 {
+			p.next = before
+		}
 		if err != nil {
 			return parts, err
 		}
@@ -225,6 +236,9 @@ func (p *TextToolParser) calls(raw []byte) ([]any, error) {
 			if json.Unmarshal(rawFunction, &fn) != nil {
 				return fail()
 			}
+		}
+		if p.Allowed != nil && !p.Allowed[strings.TrimSpace(fn.Name)] {
+			return nil, nil // preserve the entire JSON if any call is outside the contract
 		}
 		args := bytes.TrimSpace(fn.Arguments)
 		if len(args) > 0 && args[0] == '"' {

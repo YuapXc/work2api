@@ -28,9 +28,11 @@ func callableTools(w http.ResponseWriter, req map[string]any, from protocol.Prot
 		return reject(err.Error())
 	}
 	opts := requestCallOpts(body)
+	opts.restrictTextTools = jsonutil.StringAt(req, "tool_choice", "type") == "allowed_tools"
 	choice := jsonutil.MapAt(body, "tool_choice")
 	mode := jsonutil.FirstString(jsonutil.StringAt(body, "tool_choice"), jsonutil.StringAt(choice, "type"))
 	if mode == "none" {
+		opts.restrictTextTools = true
 		return nil, opts, nil
 	}
 	tools := body["tools"]
@@ -43,6 +45,7 @@ func callableTools(w http.ResponseWriter, req map[string]any, from protocol.Prot
 	name := ""
 	switch mode {
 	case "function", "tool":
+		opts.restrictTextTools = true
 		name = jsonutil.StringAt(choice, "name")
 		if from == protocol.Chat || name == "" {
 			name = jsonutil.StringAt(choice, "function", "name")

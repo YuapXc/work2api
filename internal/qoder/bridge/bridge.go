@@ -480,13 +480,15 @@ func DeepCopyMap(m map[string]interface{}) map[string]interface{} {
 
 // CallOpts 控制单次 CallQoder 的可选行为。
 type CallOpts struct {
-	format          responseFormat
-	requireFunction bool
-	Stream          bool
-	ReasoningSet    bool
-	ReasoningEffort string
-	IsReasoning     bool // 是否启用推理模式（对应上游 model_config.is_reasoning）
-	MaxTokens       int  // 客户端请求的 max_tokens，0 表示使用模板默认值
+	restrictTextTools bool
+	allowedTextTools  map[string]bool
+	format            responseFormat
+	requireFunction   bool
+	Stream            bool
+	ReasoningSet      bool
+	ReasoningEffort   string
+	IsReasoning       bool // 是否启用推理模式（对应上游 model_config.is_reasoning）
+	MaxTokens         int  // 客户端请求的 max_tokens，0 表示使用模板默认值
 }
 
 func requestCallOpts(req map[string]interface{}) CallOpts {
@@ -517,9 +519,13 @@ func (b *Bridge) CallQoder(ctx context.Context, agent string, messages []interfa
 // 让 openStreamLines 及时退出——上游发出错误帧后若不关流，否则重开闸门
 // 永不触发、请求挂起；错误由 CallQoder 在流结束后统一返回。
 func deltaDispatcher(onDelta func(Delta), upstreamErr *error) func(string) bool {
+	return dispatchWithTools(onDelta, upstreamErr, nil)
+}
+
+func dispatchWithTools(onDelta func(Delta), upstreamErr *error, allowed map[string]bool) func(string) bool {
 	var toolIndexes protocol.ToolCallIndexes
 	var argumentsGuard protocol.ToolArgumentGuard
-	var textTools protocol.TextToolParser
+	textTools := protocol.TextToolParser{Allowed: allowed}
 	var kept streamwatch.ReplyBudget
 	normalize := func(calls []any) bool {
 		toolIndexes.NormalizeTools(0, calls)
@@ -611,7 +617,23 @@ func (b *Bridge) CallQoderWithOpts(ctx context.Context, agent string, messages [
 		remaining := time.Minute
 		ctx = context.WithValue(ctx, queueBudgetKey{}, &remaining)
 	}
+	var allowed map[string]bool
+	if opts.restrictTextTools || provider.CurrentInvocation(ctx).ToolAllowlist {
+		allowed = make(map[string]bool)
+		list, _ := tools.([]any)
+		for _, raw := range list {
+			tool, _ := raw.(map[string]any)
+			fn, _ := tool["function"].(map[string]any)
+			if name, _ := fn["name"].(string); name != "" {
+				allowed[name] = true
+			}
+		}
+	}
 	tools, instruction, internalTool := opts.format.prepare(tools)
+	if internalTool && allowed != nil {
+		allowed[formatTool] = true
+	}
+	opts.allowedTextTools = allowed
 	if opts.requireFunction && !internalTool {
 		instruction = strings.TrimSpace(requireFunction + "\n\n" + instruction)
 	}
@@ -860,7 +882,7 @@ func (b *Bridge) callQoderWithOpts(ctx context.Context, messages []interface{}, 
 			}
 			onDelta(d)
 		}
-		dispatch := deltaDispatcher(onDeltaWrapped, &upstreamErr)
+		dispatch := dispatchWithTools(onDeltaWrapped, &upstreamErr, opts.allowedTextTools)
 		streamErr := b.client.openStreamLines(ctx, qurl, body, streamHeaders, dispatch)
 		if streamErr == nil && upstreamErr == nil {
 			dispatch("data: [DONE]")

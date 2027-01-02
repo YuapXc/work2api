@@ -72,6 +72,7 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 	}
 	// Hand the runtime the alias-resolved, still-namespaced id; the runtime
 	// strips its own prefix before talking to its upstream.
+	choice, _ := payload["tool_choice"].(map[string]any)
 	var customNames map[string]bool
 	var namespaceNames map[string]protocol.NamespaceName
 	if proto == provider.ProtocolResponses {
@@ -92,6 +93,7 @@ func (s *Server) dispatchRuntimeTo(w http.ResponseWriter, r *http.Request, proto
 	defer cancel()
 	call := provider.CurrentInvocation(ctx)
 	call.Provider = rt.Name()
+	call.ToolAllowlist = choice["type"] == "allowed_tools"
 	call.UsageObserver = principal.quota
 	if route, ok := ctx.Value(routeAttemptResultKey{}).(*routeAttemptResult); ok {
 		call.RouteFallback = route.fallback

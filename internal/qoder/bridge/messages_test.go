@@ -1075,3 +1075,74 @@ func TestQoderToolChoiceWire(t *testing.T) {
 		}
 	}
 }
+
+func TestQoderTextSelection(t *testing.T) {
+	for _, tc := range []struct {
+		allowed map[string]bool
+		recover bool
+	}{
+		{nil, true}, {map[string]bool{}, false}, {map[string]bool{"other": true}, false}, {map[string]bool{"lookup": true}, true},
+	} {
+		var failure error
+		var plain, finish string
+		calls := 0
+		dispatch := dispatchWithTools(func(d Delta) {
+			plain += d.Content
+			calls += len(d.ToolCalls)
+			if d.FinishReason != "" {
+				finish = d.FinishReason
+			}
+		}, &failure, tc.allowed)
+		const content = `{"tool_calls":[{"name":"lookup","arguments":{"q":1}}]}`
+		for i := 0; i <= len(content); i++ {
+			chunk := map[string]any{"delta": map[string]any{"content": content[i:min(i+1, len(content))]}}
+			if i == len(content) {
+				chunk["finish_reason"] = "stop"
+			}
+			raw, _ := json.Marshal(map[string]any{"choices": []any{chunk}})
+			msg, _ := json.Marshal(map[string]any{"body": string(raw), "statusCodeValue": 200})
+			dispatch("data: " + string(msg))
+		}
+		if failure != nil || tc.recover && (calls != 1 || plain != "" || finish != "tool_calls") || !tc.recover && (calls != 0 || plain != content || finish != "stop") {
+			t.Fatal(tc, plain, finish, calls, failure)
+		}
+	}
+}
+
+func TestQoderExplicitSelectionResponse(t *testing.T) {
+	const raw = `{"tool_calls":[{"name":"other","arguments":{"q":1}}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": raw}, "finish_reason": "stop"}}})
+		event, _ := json.Marshal(map[string]any{"statusCodeValue": 200, "body": string(body)})
+		fmt.Fprintf(w, "data: %s\n\n", event)
+	}))
+	defer srv.Close()
+	sess, err := cosy.NewSession(cosy.AuthIdentity{Uid: "fixture", UserType: "personal_standard"}, "fixture", "fixture", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Bridge{sess: sess, client: NewBearerClient(sess), templateBase: map[string]any{}, chatStreamURL: srv.URL}
+	fn := map[string]any{"type": "function", "function": map[string]any{"name": "lookup", "parameters": map[string]any{"type": "object"}}}
+	for _, choice := range []any{"none", fn, map[string]any{"type": "allowed_tools", "allowed_tools": map[string]any{"mode": "auto", "tools": []any{fn}}}, "auto"} {
+		req := map[string]any{"messages": []any{map[string]any{"role": "user", "content": "hi"}}, "tools": []any{fn}, "tool_choice": choice}
+		w := httptest.NewRecorder()
+		if _, err := b.ServeChat(t.Context(), w, req); err != nil {
+			t.Fatal(err)
+		}
+		var out struct {
+			Choices []struct {
+				Message struct {
+					Content string
+					Calls   []any `json:"tool_calls"`
+				}
+			}
+		}
+		if json.Unmarshal(w.Body.Bytes(), &out) != nil || len(out.Choices) != 1 {
+			t.Fatal(w.Body.String())
+		}
+		m := out.Choices[0].Message
+		if choice == "auto" && len(m.Calls) != 1 || choice != "auto" && (m.Content != raw || len(m.Calls) != 0) {
+			t.Fatal(choice, m)
+		}
+	}
+}

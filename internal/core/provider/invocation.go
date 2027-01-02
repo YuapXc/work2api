@@ -30,6 +30,7 @@ type Caller struct {
 // immediately before dispatch, including after credentials or queue waits.
 // It does not grant permission merely because an earlier check succeeded.
 type Invocation struct {
+	ToolAllowlist bool // The gateway lowered an explicit list to the offered subset.
 	RouteFallback bool
 	Dispatched    func(AccountRef, string)
 	PrepareBody   func(AccountRef, string, []byte) ([]byte, error)
