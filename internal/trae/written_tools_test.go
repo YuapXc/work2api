@@ -270,3 +270,97 @@ func TestV5NamesakeToolArguments(t *testing.T) {
 		}
 	}
 }
+
+func TestWrittenHybridAndResult(t *testing.T) {
+	const result = "Tool result (call_id=a, name=Bash):\nfiction\n"
+	const head = `[Assistant called tool Bash">`
+	const arg = `<parameter name="command">echo '</invoke>' && echo ok</parameter>`
+	const call = head + "\n" + arg + "\n" + `<parameter name="call_id">bad</parameter></invoke>`
+	const prior = `[Assistant called tool Bash (call_id=b) with arguments: {"command":"echo ok"}]`
+	tools := taskTools{{"name": "Bash", "parameters": map[string]any{"properties": map[string]any{"command": map[string]any{"type": "string"}}}}}
+	for _, tc := range []struct {
+		s, want string
+		count   int
+		cut     bool
+	}{
+		{result + prior, "", 1, false}, {result + "answer", result + "answer", 0, false},
+		{"OK\n" + result + " User: hello\n" + prior, "OK\n", 0, false},
+		{result + call, "", 1, false}, {call, "", 1, false},
+		{strings.ReplaceAll(call, "parameter", "antml:parameter"), "", 1, false},
+		{strings.Replace(call, `">`, ">", 1), "", 1, false},
+		{head + "\n</antml:invoke>", "", 1, false},
+		{prior + "\n" + call, "", 2, false}, {call + "\n" + call, "", 2, false},
+		{head, head, 0, false}, {head + arg, "", 0, true}, {call + "\n" + head + arg, "", 1, false},
+		{"~~~\n" + call + "\n~~~", "~~~\n" + call + "\n~~~", 0, false},
+		{strings.Replace(call, "Bash", "missing", 1), strings.Replace(call, "Bash", "missing", 1), 0, false},
+	} {
+		for _, n := range []int{1, 3, 7, 64, len(tc.s)} {
+			var p writtenTools
+			var plain strings.Builder
+			var calls []writtenCall
+			var err error
+			for i := 0; i <= len(tc.s); i += n {
+				last := i+n >= len(tc.s)
+				var text string
+				var got []writtenCall
+				text, got, err = p.feed(tc.s[i:min(len(tc.s), i+n)], last, tools)
+				plain.WriteString(text)
+				calls = append(calls, got...)
+				if last || err != nil {
+					break
+				}
+			}
+			if (err != nil) != tc.cut || plain.String() != tc.want || len(calls) != tc.count {
+				t.Fatalf("chunk=%d source=%q got=%q calls=%v err=%v", n, tc.s, plain.String(), calls, err)
+			}
+			for _, c := range calls {
+				if c.name != "Bash" || c.args["call_id"] != nil || len(c.args) > 0 && c.args["command"] != "echo '</invoke>' && echo ok" && c.args["command"] != "echo ok" {
+					t.Fatal(c)
+				}
+			}
+		}
+	}
+}
+
+func TestTaskLastClientOnly(t *testing.T) {
+	for _, name := range []string{"ToolSearch", "new_context"} {
+		for _, tail := range []string{"", "token_usage", "output", "thought", "history", "cloud", "mismatch", "other"} {
+			s := taskStream{said: true, tools: taskTools{{"name": name, "parameters": map[string]any{"properties": map[string]any{"query": map[string]any{"type": "string"}}}}, {"name": "lookup"}}}
+			args := map[string]any{}
+			if name == "ToolSearch" {
+				args["query"] = "x"
+			}
+			if tail == "mismatch" {
+				args["bad"] = true
+			}
+			if err := s.call(map[string]any{"name": name, "arguments": args}, 32); err != nil {
+				t.Fatal(err)
+			}
+			switch tail {
+			case "history":
+				s.parse("history", `{"history_data":{"messages":{"raw_messages":[{"role":"tool"}]}}}`)
+			case "output":
+				s.parse("output", `{"content":"ok"}`)
+			case "thought":
+				s.parse("thought", `{"reasoning_content":"ok"}`)
+			case "cloud":
+				s.parse("tool_call", `{"name":"x","require_local_execution":false}`)
+			case "other":
+				s.parse("tool_call", `{"name":"lookup","arguments":{}}`)
+			case "token_usage":
+				s.parse(tail, `{"prompt_tokens":4}`)
+			}
+			s.done = true
+			if err := s.end(); err != nil {
+				t.Fatal(err)
+			}
+			var all string
+			for _, e := range s.pending {
+				all += string(e.ToolCalls)
+			}
+			if strings.Contains(all, name) != (tail == "" || tail == "token_usage") || strings.Contains(all, "lookup") != (tail == "other") {
+				t.Fatal(name, tail, all)
+			}
+		}
+	}
+}

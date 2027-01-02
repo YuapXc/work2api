@@ -861,7 +861,8 @@ func TestTaskDroppedSlots(t *testing.T) {
 		{"slot-only", direct, "lookup", ""},
 		{"slot-no-usage", direct, "", ""},
 		{"consumed", "", "lookup", ""},
-		{"made-up-result", say("Tool result (call_id=a, name=lookup):\nfiction"), "lookup", ""},
+		{"made-up-result", say("Tool result (call_id=a, name=lookup):\nfiction"), "lookup", "stop"},
+		{"made-up-user", say("Tool result (call_id=a, name=lookup):\nfiction\nUser: more"), "lookup", ""},
 		{"text-only", say(textSlot), "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -891,7 +892,7 @@ func TestTaskDroppedSlots(t *testing.T) {
 			if sends.Load() != 1 || report.UpstreamRoute != "agent_task" || !report.NoRouteReplay || tc.name != "slot-no-usage" && (report.InputTokens != 17 || report.OutputTokens != 2) {
 				t.Fatalf("requests=%d route=%s noReplay=%v usage=%d/%d err=%v", sends.Load(), report.UpstreamRoute, report.NoRouteReplay, report.InputTokens, report.OutputTokens, err)
 			}
-			if !strings.Contains(tc.tool, slot) && strings.Contains(out, slot) || strings.Contains(out, "fiction") {
+			if !strings.Contains(tc.tool, slot) && strings.Contains(out, slot) || strings.Contains(out, "fiction") != (tc.name == "made-up-result") {
 				t.Fatal(out)
 			}
 			if tc.want == "" {
@@ -900,7 +901,7 @@ func TestTaskDroppedSlots(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || report.FinishReason != tc.want || strings.Count(out, "[DONE]") != 1 || tc.want == "stop" && !strings.Contains(out, "Hi") || tc.want == "tool_calls" && strings.Count(out, `"name":"`+tc.tool+`"`) != 1 {
+			if err != nil || report.FinishReason != tc.want || strings.Count(out, "[DONE]") != 1 || tc.want == "stop" && tc.name != "made-up-result" && !strings.Contains(out, "Hi") || tc.want == "tool_calls" && strings.Count(out, `"name":"`+tc.tool+`"`) != 1 {
 				t.Fatal(err, report.FinishReason, out)
 			}
 		})

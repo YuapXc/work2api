@@ -18,6 +18,9 @@ type writtenCall struct {
 }
 
 type writtenTools struct {
+	made          *strings.Builder
+	hadCall       bool
+	userPos       int
 	buf           []byte
 	end           string
 	plain, fenced bool
@@ -94,6 +97,7 @@ func parseWritten(s string) []writtenCall {
 // the model omits the outer ']' or writes another call in the same chunk.
 // Scan only new bytes; arrays and quoted braces can span many deltas.
 type copiedArguments struct {
+	hybrid            *hybridCall
 	name              string
 	start, pos, depth int
 	quoted, escaped   bool
@@ -160,6 +164,11 @@ func (p *writtenTools) readCopied(tools taskTools, complete bool, calls []writte
 					if fn := tools.find(string(head[m[2]:m[3]]), false); fn != nil {
 						p.copyArgs = &copiedArguments{name: text(fn["name"]), pos: len(line) - len(head) + m[1]}
 					}
+				} else if m := hybridHeader.FindSubmatchIndex(head); m != nil {
+					if fn := tools.find(string(head[m[2]:m[3]]), false); fn != nil {
+						pos := len(line) - len(head) + m[1]
+						p.copyArgs = &copiedArguments{name: text(fn["name"]), pos: pos, start: pos, hybrid: &hybridCall{props: asBillingMap(taskObject(fn["parameters"])["properties"]), args: map[string]any{}}}
+					}
 				} else if !complete && len(p.buf) < copiedHeaderLimit {
 					return calls, true, nil
 				}
@@ -175,7 +184,12 @@ func (p *writtenTools) readCopied(tools taskTools, complete bool, calls []writte
 			}
 		}
 		a := p.copyArgs
-		done, prose := a.scan(p.buf)
+		var done, prose bool
+		if a.hybrid != nil {
+			done, prose = a.hybrid.scan(p.buf, &a.pos)
+		} else {
+			done, prose = a.scan(p.buf)
+		}
 		if !done && !prose {
 			return calls, true, nil
 		}
@@ -191,7 +205,9 @@ func (p *writtenTools) readCopied(tools taskTools, complete bool, calls []writte
 			return calls, true, streamwatch.ErrReplyLimit
 		}
 		args := map[string]any{}
-		if a.start > 0 && jsonutil.UnmarshalPayload(p.buf[a.start:a.pos], &args) != nil {
+		if a.hybrid != nil {
+			args = a.hybrid.args
+		} else if a.start > 0 && jsonutil.UnmarshalPayload(p.buf[a.start:a.pos], &args) != nil {
 			return calls, true, errors.New("Trae 返回的文本工具参数格式无效")
 		}
 		calls = append(calls, writtenCall{a.name, args})
@@ -216,7 +232,9 @@ func (p *writtenTools) candidate(line []byte) bool {
 	}
 	if strings.HasPrefix(resultPrefix, head) || strings.HasPrefix(head, resultPrefix) {
 		if resultHeader.Match(line) {
-			p.over = true
+			if p.made == nil {
+				p.made = &strings.Builder{}
+			}
 		}
 		return true
 	}
@@ -279,11 +297,15 @@ func (p *writtenTools) feed(delta string, final bool, tools taskTools) (string, 
 	if p.over {
 		return "", nil, nil
 	}
-	if !p.copied && p.json == nil && len(p.buf) == 0 && len(delta) > 0 && (p.plain || !strings.ContainsAny(delta[:1], " \t<0123456789TD[`~{")) && !strings.Contains(delta, "\n") {
+	if p.made == nil && !p.copied && p.json == nil && len(p.buf) == 0 && len(delta) > 0 && (p.plain || !strings.ContainsAny(delta[:1], " \t<0123456789TD[`~{")) && !strings.Contains(delta, "\n") {
 		p.plain = true
 		return delta, nil, nil
 	}
-	var sent strings.Builder
+	var visible strings.Builder
+	sent := &visible
+	if p.made != nil {
+		sent = p.made
+	}
 	var calls []writtenCall
 	flush := func() {
 		raw := string(p.buf)
@@ -325,7 +347,16 @@ func (p *writtenTools) feed(delta string, final bool, tools taskTools) (string, 
 			line = delta[:len(line)+1]
 		}
 		delta = rest
+		if p.made != nil && p.made.Len()+len(line) > streamwatch.DefaultMaxLineBytes {
+			return "", nil, streamwatch.ErrSSEEventTooLarge
+		}
 		if p.over {
+			break
+		}
+		if p.made != nil && p.copyArgs == nil && p.end == "" && p.json == nil && !p.fenced && p.userLine(line) {
+			p.over = true
+			p.made = nil
+			p.buf = nil
 			break
 		}
 		if p.copied && len(p.buf) == 0 && len(line) > 0 && !strings.ContainsAny(line[:1], "[ ]\r\n\t") {
@@ -380,6 +411,17 @@ func (p *writtenTools) feed(delta string, final bool, tools taskTools) (string, 
 				}
 			}
 			possible := p.candidate(head)
+			if p.made != nil && sent == &visible {
+				sent = p.made
+				p.userPos = -1
+				if complete {
+					p.userPos = 0
+				}
+				sent.Write(p.buf)
+				p.buf = nil
+				p.plain = !complete
+				continue
+			}
 			if p.over {
 				p.buf = nil
 				break
@@ -399,7 +441,16 @@ func (p *writtenTools) feed(delta string, final bool, tools taskTools) (string, 
 		}
 	}
 	if final && p.copyArgs != nil {
-		return sent.String(), calls, errors.New("Trae 返回的文本工具参数被截断")
+		a := p.copyArgs
+		switch {
+		case a.hybrid != nil && !a.hybrid.started:
+			p.copyArgs = nil
+		case a.hybrid != nil && (p.hadCall || len(calls) > 0):
+			p.buf = nil
+			p.copyArgs = nil
+		default:
+			return visible.String(), calls, errors.New("Trae 返回的文本工具参数被截断")
+		}
 	}
 	if final && len(p.buf) > 0 && !p.copied {
 		flush()
@@ -409,7 +460,15 @@ func (p *writtenTools) feed(delta string, final bool, tools taskTools) (string, 
 			return "", nil, err
 		}
 	}
-	return sent.String(), calls, nil
+	p.hadCall = p.hadCall || len(calls) > 0
+	if p.made != nil {
+		if p.hadCall {
+			p.made.Reset()
+		} else if final && !p.over {
+			visible.WriteString(p.made.String())
+		}
+	}
+	return visible.String(), calls, nil
 }
 
 func (tools taskTools) ownsCall(name string, args map[string]any, keys ...string) bool {

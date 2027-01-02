@@ -16,11 +16,13 @@ import (
 )
 
 type taskCall struct {
+	epoch    int
 	id, name string
 	args     map[string]any
 	pieces   map[string]*strings.Builder
 }
 type taskStream struct {
+	epoch                              int // Increment when the cloud answers or continues a turn.
 	ctx                                context.Context
 	body                               io.Closer
 	tail                               *time.Timer
@@ -138,6 +140,7 @@ func (s *taskStream) call(d map[string]any, size int) error {
 		s.calls[key] = c
 		s.order = append(s.order, c)
 	}
+	c.epoch = s.epoch
 	if name != "" {
 		c.name = name
 	}
@@ -218,6 +221,9 @@ func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
 		if name == "thought" {
 			e.Response = text(d["thought"])
 		}
+		if e.Response != "" || e.Reasoning != "" {
+			s.epoch++
+		}
 		if s.done && (e.Response != "" || e.Reasoning != "") {
 			s.done = false
 			s.finish = ""
@@ -250,6 +256,7 @@ func (s *taskStream) parse(name, data string) (*upstream.SOLOEvent, error) {
 	case "tool_call":
 		s.historyCandidate = nil
 		if d["require_local_execution"] == false {
+			s.epoch++
 			return e, nil
 		}
 		return e, s.call(d, len(data))
@@ -301,6 +308,9 @@ func (s *taskStream) history(data map[string]any) {
 		m = asBillingMap(msgs[0])
 	}
 	role := text(m["role"])
+	if role == "tool" {
+		s.epoch++
+	}
 	calls := taskList(m["tool_calls"])
 	search, deferTool := role == "assistant" && len(calls) > 0, false
 	for _, call := range calls {
@@ -375,6 +385,13 @@ func (s *taskStream) end() error {
 	for _, c := range s.order {
 		for k, v := range c.pieces {
 			c.args[k] = v.String()
+		}
+		last := c.name == "ToolSearch" || c.name == "new_context"
+		if last {
+			if fn := s.tools.find(c.name, false); c.epoch == s.epoch && fn != nil && fn["name"] == c.name && taskFits(c.args, taskObject(fn["parameters"])) {
+				bare = append(bare, map[string]any{"id": c.id, "type": "function", "function": map[string]any{"name": c.name, "arguments": taskJSON(c.args)}})
+			}
+			continue
 		}
 		name, args := s.tools.resolve(c.name, c.args)
 		if name == "" {
